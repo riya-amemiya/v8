@@ -978,13 +978,12 @@ class WasmFXSuspendDescriptor final
     : public StaticCallInterfaceDescriptor<WasmFXSuspendDescriptor> {
   INTERNAL_DESCRIPTOR()
   SANDBOXING_MODE(kSandboxed)
-  DEFINE_RESULT_AND_PARAMETERS(1, kTag, kContinuation, kArgBuffer, kSig)
+  DEFINE_RESULT_AND_PARAMETERS(1, kTag, kContinuation, kArgBuffer)
   DEFINE_RESULT_AND_PARAMETER_TYPES(
       MachineType::IntPtr(),         // Result: arg buffer
       MachineType::TaggedPointer(),  // Param 0: tag.
       MachineType::TaggedPointer(),  // Param 1: continuation.
-      MachineType::IntPtr(),         // Param 2: arg buffer.
-      MachineType::Int32())          // Param 3: canonical sig index.
+      MachineType::IntPtr())         // Param 2: arg buffer.
   DECLARE_DESCRIPTOR(WasmFXSuspendDescriptor)
 
   static constexpr bool kNoStackScan = true;
@@ -2648,14 +2647,13 @@ class OnStackReplacementDescriptor
  public:
   INTERNAL_DESCRIPTOR()
   SANDBOXING_MODE(kSandboxed)
-  DEFINE_PARAMETERS(kMaybeTargetCode, kExpectedParameterCount)
-  DEFINE_PARAMETER_TYPES(
-      MachineType::AnyTagged(),     // kMaybeTargetCode
-      MachineType::TaggedSigned())  // kExpectedParameterCount
+  DEFINE_PARAMETERS(kMaybeTargetCode, kExpectedOsrOffset)
+  DEFINE_PARAMETER_TYPES(MachineType::AnyTagged(),     // kMaybeTargetCode
+                         MachineType::TaggedSigned())  // kExpectedOsrOffset
   DECLARE_DESCRIPTOR(OnStackReplacementDescriptor)
 
   static constexpr inline Register MaybeTargetCodeRegister();
-  static constexpr inline Register ExpectedParameterCountRegister();
+  static constexpr inline Register ExpectedOsrOffsetRegister();
 
   static constexpr inline auto registers();
 };

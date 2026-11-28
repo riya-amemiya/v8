@@ -30,7 +30,9 @@
 #include "src/base/platform/time.h"
 #include "src/base/platform/wrappers.h"
 #include "src/base/unique-array.h"
+#ifdef V8_ENABLE_PROMISE_HOOKS
 #include "src/d8/async-hooks-wrapper.h"
+#endif
 // For V8_ENABLE_HARDWARE_WATCHPOINT_SUPPORT.
 #include "src/d8/hardware-watchpoints.h"
 #include "src/handles/global-handles.h"
@@ -436,7 +438,9 @@ class PerIsolateData {
     int previous_index_;
   };
 
+#ifdef V8_ENABLE_PROMISE_HOOKS
   AsyncHooks* GetAsyncHooks() { return async_hooks_wrapper_; }
+#endif
 
   void RemoveUnhandledPromise(Local<Promise> promise);
   void AddUnhandledPromise(Local<Promise> promise, Local<Message> message,
@@ -487,7 +491,9 @@ class PerIsolateData {
   std::vector<std::tuple<Global<Promise>, Global<Message>, Global<Value>>>
       unhandled_promises_;
   std::vector<int> realm_stack_;
+#ifdef V8_ENABLE_PROMISE_HOOKS
   AsyncHooks* async_hooks_wrapper_;
+#endif
   std::unordered_set<DynamicImportData*> import_data_;
   Global<FunctionTemplate> test_api_object_ctor_;
   Global<FunctionTemplate> dom_node_ctor_;
@@ -730,8 +736,9 @@ class Shell : public i::AllStatic {
   static void ReportException(Isolate* isolate, const TryCatch& try_catch);
   static MaybeLocal<String> ReadFile(Isolate* isolate, const char* name,
                                      bool should_throw = true);
-  static std::unique_ptr<base::OS::MemoryMappedFile> ReadFileData(
-      Isolate* isolate, const char* name, bool should_throw = true);
+  static std::optional<std::string> ReadFileData(
+      Isolate* isolate, const char* name, bool should_throw = true,
+      std::optional<size_t> max_size = std::nullopt);
   // Returns std::nullopt if the file cannot be read.
   static std::optional<std::string> ReadFileToString(const char* name);
   static Local<String> WasmLoadSourceMapCallback(Isolate* isolate,
@@ -1137,20 +1144,6 @@ class Shell : public i::AllStatic {
   static base::LazyMutex cached_code_mutex_;
   static CodeCacheMap cached_code_map_;
   static std::atomic<int> unhandled_promise_rejections_;
-
-#if V8_ENABLE_WEBASSEMBLY
-  // The `d8.wasm.serializeModule` and `d8.wasm.deserializeModule` APIs are
-  // constrained to only allow deserializing bytes that were previously produced
-  // via serialization. This is how embedders will use the API as well, and
-  // deserialization can not safely handle manipulated bytes.
-  // This check prevents fuzzers from creating all kinds of crashes by
-  // manipulating serialized bytes.
-  // Note that this is prone to hash collisions; if we get occasional (maybe
-  // external) reports here, this is fine. It's not a vulnerability.
-  static base::LazyMutex wasm_serialized_bytes_mutex_;
-  // Stores a hash of concatenated wire bytes plus serialized bytes.
-  static std::unordered_set<size_t> wasm_serialized_bytes_hashes_;
-#endif  // V8_ENABLE_WEBASSEMBLY
 };
 
 class FuzzerMonitor : public i::AllStatic {

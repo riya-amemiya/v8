@@ -147,7 +147,10 @@
 #endif  // defined(V8_OS_WIN)
 
 #if V8_ENABLE_WEBASSEMBLY
+#include <set>
+
 #include "src/trap-handler/trap-handler.h"
+#include "src/utils/sha-256.h"
 #include "src/wasm/wasm-code-manager.h"
 #include "src/wasm/wasm-engine.h"
 #include "src/wasm/wasm-js.h"
@@ -653,11 +656,6 @@ base::LazyMutex Shell::cached_code_mutex_;
 Shell::CodeCacheMap Shell::cached_code_map_;
 std::atomic<int> Shell::unhandled_promise_rejections_{0};
 bool Shell::fuzzilli_reprl_failed_ = false;
-
-#if V8_ENABLE_WEBASSEMBLY
-base::LazyMutex Shell::wasm_serialized_bytes_mutex_;
-std::unordered_set<size_t> Shell::wasm_serialized_bytes_hashes_;
-#endif  // V8_ENABLE_WEBASSEMBLY
 
 Global<Context> Shell::evaluation_context_;
 ArrayBuffer::Allocator* Shell::array_buffer_allocator;
@@ -1533,7 +1531,8 @@ MaybeLocal<Object> Shell::FetchModuleSource(Local<Module> referrer,
     return MaybeLocal<Object>();
   }
 
-  auto file = ReadFileData(isolate, module_specifier.c_str());
+  std::optional<std::string> file =
+      ReadFileData(isolate, module_specifier.c_str());
   if (!file) {
     std::ostringstream msg;
     msg << "d8: Error reading module from "
@@ -1551,9 +1550,9 @@ MaybeLocal<Object> Shell::FetchModuleSource(Local<Module> referrer,
   switch (module_type) {
     case ModuleType::kWebAssembly: {
       if (!v8::WasmModuleObject::Compile(
-               isolate,
-               std::span<const uint8_t>(static_cast<uint8_t*>(file->memory()),
-                                        file->size()))
+               isolate, std::span<const uint8_t>(
+                            reinterpret_cast<const uint8_t*>(file->data()),
+                            file->size()))
                .ToLocal(&module_source)) {
         return MaybeLocal<Object>();
       }
@@ -1594,7 +1593,7 @@ MaybeLocal<Module> Shell::FetchModuleTree(Local<Module> referrer,
       GetModuleDataFromContext(context);
   DCHECK_IMPLIES(referrer.IsEmpty(), module_data->inserted_modules.empty());
   MaybeLocal<String> source_text;
-  std::unique_ptr<base::OS::MemoryMappedFile> raw_file;
+  std::optional<std::string> raw_file;
 
   bool found_in_bundle = false;
   if (options.bundle) {
@@ -1706,11 +1705,11 @@ MaybeLocal<Module> Shell::FetchModuleTree(Local<Module> referrer,
         isolate, resource_name, export_names, Shell::TextModuleEvaluationSteps,
         source_text.ToLocalChecked());
   } else if (module_type == ModuleType::kBytes) {
-    CHECK(raw_file);
+    CHECK(raw_file.has_value());
     Local<v8::ArrayBuffer> buffer =
         v8::ArrayBuffer::New(isolate, raw_file->size());
-    if (raw_file->size() > 0) {
-      memcpy(buffer->GetBackingStore()->Data(), raw_file->memory(),
+    if (!raw_file->empty()) {
+      memcpy(buffer->GetBackingStore()->Data(), raw_file->data(),
              raw_file->size());
     }
     i::DirectHandle<i::JSArrayBuffer> i_buffer =
@@ -2447,17 +2446,21 @@ bool Shell::LoadJSON(Isolate* isolate, const char* file_name) {
 
 PerIsolateData::PerIsolateData(Isolate* isolate) : isolate_(isolate) {
   isolate->SetData(0, this);
+#ifdef V8_ENABLE_PROMISE_HOOKS
   if (i::v8_flags.expose_async_hooks) {
     async_hooks_wrapper_ = new AsyncHooks(isolate);
   }
+#endif
   ignore_unhandled_promises_ = false;
 }
 
 PerIsolateData::~PerIsolateData() {
   isolate_->SetData(0, nullptr);  // Not really needed, just to be sure...
+#ifdef V8_ENABLE_PROMISE_HOOKS
   if (i::v8_flags.expose_async_hooks) {
     delete async_hooks_wrapper_;  // This uses the isolate
   }
+#endif
   for (DynamicImportData* data : import_data_) {
     delete data;
   }
@@ -3410,29 +3413,41 @@ void Shell::InstallConditionalFeatures(
 // lifetime events of each async operation.
 void Shell::AsyncHooksCreateHook(
     const v8::FunctionCallbackInfo<v8::Value>& info) {
+#ifdef V8_ENABLE_PROMISE_HOOKS
   Local<Object> wrap =
       PerIsolateData::Get(info.GetIsolate())->GetAsyncHooks()->CreateHook(info);
   info.GetReturnValue().Set(wrap);
+#else
+  ThrowError(info.GetIsolate(), "async_hooks requires v8_enable_promise_hooks");
+#endif
 }
 
 // async_hooks.executionAsyncId() returns the asyncId of the current execution
 // context.
 void Shell::AsyncHooksExecutionAsyncId(
     const v8::FunctionCallbackInfo<v8::Value>& info) {
+#ifdef V8_ENABLE_PROMISE_HOOKS
   Isolate* isolate = info.GetIsolate();
   HandleScope handle_scope(isolate);
   info.GetReturnValue().Set(v8::Number::New(
       isolate,
       PerIsolateData::Get(isolate)->GetAsyncHooks()->GetExecutionAsyncId()));
+#else
+  ThrowError(info.GetIsolate(), "async_hooks requires v8_enable_promise_hooks");
+#endif
 }
 
 void Shell::AsyncHooksTriggerAsyncId(
     const v8::FunctionCallbackInfo<v8::Value>& info) {
+#ifdef V8_ENABLE_PROMISE_HOOKS
   Isolate* isolate = info.GetIsolate();
   HandleScope handle_scope(isolate);
   info.GetReturnValue().Set(v8::Number::New(
       isolate,
       PerIsolateData::Get(isolate)->GetAsyncHooks()->GetTriggerAsyncId()));
+#else
+  ThrowError(info.GetIsolate(), "async_hooks requires v8_enable_promise_hooks");
+#endif
 }
 
 static v8::debug::DebugDelegate dummy_delegate;
@@ -3546,6 +3561,35 @@ void Shell::SerializerDeserialize(
 
 #if V8_ENABLE_WEBASSEMBLY
 
+namespace {
+
+using WasmSerializedBytesHash = std::array<uint8_t, kSizeOfSha256Digest>;
+
+// The `d8.wasm.serializeModule` and `d8.wasm.deserializeModule` APIs are
+// constrained to only allow deserializing bytes that were previously produced
+// via serialization. This is how embedders will use the API as well, and
+// deserialization cannot safely handle manipulated bytes.
+// Use SHA-256 instead of a non-cryptographic hash so neither fuzzers nor
+// automated tools can forge second preimages to feed manipulated bytes into
+// deserialization.
+base::LazyMutex wasm_serialized_bytes_mutex = LAZY_MUTEX_INITIALIZER;
+std::set<WasmSerializedBytesHash> wasm_serialized_bytes_hashes;
+
+WasmSerializedBytesHash ComputeWasmSerializedBytesHash(
+    std::span<const uint8_t> wire_bytes,
+    std::span<const uint8_t> serialized_bytes) {
+  i::Sha256Stream sha256;
+  uint64_t wire_bytes_size = wire_bytes.size();
+  sha256.Update(&wire_bytes_size, sizeof(wire_bytes_size));
+  sha256.Update(wire_bytes.data(), wire_bytes.size());
+  sha256.Update(serialized_bytes.data(), serialized_bytes.size());
+  WasmSerializedBytesHash digest;
+  sha256.Final(digest.data());
+  return digest;
+}
+
+}  // namespace
+
 void Shell::WasmSerializeModule(
     const v8::FunctionCallbackInfo<v8::Value>& info) {
   Isolate* isolate = info.GetIsolate();
@@ -3582,16 +3626,14 @@ void Shell::WasmSerializeModule(
     return;
   }
 
-  // Remember a hash of the serialized bytes. This will be used to check that
-  // only serialized bytes are accepted when deserializing.
+  // Remember a SHA-256 hash of the wire bytes and serialized bytes. This will
+  // be used to check that only previously serialized bytes are accepted when
+  // deserializing.
   {
-    size_t hash = base::Hasher{}
-                      .Add(native_module->wire_bytes().size())
-                      .AddRange(native_module->wire_bytes())
-                      .AddRange(byte_buffer.as_span())
-                      .hash();
-    base::MutexGuard mutex_guard(Shell::wasm_serialized_bytes_mutex_.Pointer());
-    Shell::wasm_serialized_bytes_hashes_.insert(hash);
+    WasmSerializedBytesHash hash = ComputeWasmSerializedBytesHash(
+        native_module->wire_bytes(), byte_buffer.as_span());
+    base::MutexGuard mutex_guard(wasm_serialized_bytes_mutex.Pointer());
+    wasm_serialized_bytes_hashes.insert(hash);
   }
 
   Local<ArrayBuffer> array_buffer = ArrayBuffer::New(isolate, byte_length);
@@ -3660,21 +3702,17 @@ void Shell::WasmDeserializeModule(
       serialized_bytes_buffer->ByteLength());
 
   // Check that we only try to deserialize bytes that we previously produced via
-  // serialization.
-  // This is prone to hash collisions, but this check sufficiently prevents
-  // fuzzers from passing manipulated bytes (or bytes that do not match the wire
-  // bytes) in regular fuzzing.
+  // serialization (matching the exact wire bytes).
+  bool is_known_hash = false;
   {
-    size_t hash = base::Hasher{}
-                      .Add(wire_bytes_vec.size())
-                      .AddRange(wire_bytes_vec.as_span())
-                      .AddRange(serialized_bytes_vec.as_span())
-                      .hash();
-    base::MutexGuard mutex_guard(Shell::wasm_serialized_bytes_mutex_.Pointer());
-    if (!Shell::wasm_serialized_bytes_hashes_.count(hash)) {
-      ThrowError(isolate, "Trying to deserialize manipulated bytes");
-      return;
-    }
+    WasmSerializedBytesHash hash = ComputeWasmSerializedBytesHash(
+        wire_bytes_vec.as_span(), serialized_bytes_vec.as_span());
+    base::MutexGuard mutex_guard(wasm_serialized_bytes_mutex.Pointer());
+    is_known_hash = wasm_serialized_bytes_hashes.contains(hash);
+  }
+  if (!is_known_hash) {
+    ThrowError(isolate, "Trying to deserialize manipulated bytes");
+    return;
   }
 
   i::DirectHandle<i::WasmModuleObject> module_object;
@@ -5413,8 +5451,10 @@ Local<ObjectTemplate> Shell::CreateD8Template(Isolate* isolate) {
   {
     Local<ObjectTemplate> test_template = ObjectTemplate::New(isolate);
     // For different runs of correctness fuzzing the bytecode of a function
-    // might get flushed, resulting in spurious errors.
-    if (!i::v8_flags.correctness_fuzzer_suppressions) {
+    // might get flushed, resulting in spurious errors. With the memory
+    // corruption API, in-sandbox state can't be expected to be consistent.
+    if (!i::v8_flags.correctness_fuzzer_suppressions &&
+        !i::v8_flags.expose_memory_corruption_api) {
       test_template->Set(
           isolate, "verifySourcePositions",
           FunctionTemplate::New(isolate, TestVerifySourcePositions));
@@ -6154,27 +6194,73 @@ V8_NOINLINE void FuzzerMonitor::UseOfUninitializedValue() {
 #endif
 }
 
+namespace {
+
+std::optional<std::string> ReadFileFromDisk(
+    const char* name, std::optional<size_t> max_size = std::nullopt) {
+  FILE* file = base::OS::FOpen(name, "rb");
+  if (file == nullptr) return std::nullopt;
+
+  constexpr size_t kDefaultChunkSize = 4 * i::KB;
+  constexpr size_t kMaxChunkSize = 1 * i::MB;
+  size_t next_chunk_size = kDefaultChunkSize;
+
+  if (fseek(file, 0, SEEK_END) == 0) {
+    long size_hint = ftell(file);  // NOLINT(runtime/int)
+    rewind(file);
+    if (size_hint > 0) {
+      size_t unsigned_hint = static_cast<size_t>(size_hint);
+      if (max_size && unsigned_hint > *max_size) {
+        base::Fclose(file);
+        FATAL("Input file too large (%zu bytes)", unsigned_hint);
+      }
+      // Read `unsigned_hint + 1` (capped) so unmodified regular files hit
+      // EOF in a single fread() without a second read syscall.
+      next_chunk_size =
+          std::clamp(unsigned_hint + 1, kDefaultChunkSize, kMaxChunkSize);
+    }
+  } else {
+    clearerr(file);
+  }
+
+  std::string result;
+  while (true) {
+    size_t offset = result.size();
+    if (max_size) {
+      next_chunk_size = std::min(next_chunk_size, *max_size - offset + 1);
+    }
+    result.resize(offset + next_chunk_size);
+    size_t bytes_read = fread(result.data() + offset, 1, next_chunk_size, file);
+    result.resize(offset + bytes_read);
+    if (max_size && result.size() > *max_size) {
+      base::Fclose(file);
+      FATAL("Input file too large (> %zu bytes)", *max_size);
+    }
+    if (bytes_read < next_chunk_size) {
+      if (ferror(file)) {
+        base::Fclose(file);
+        return std::nullopt;
+      }
+      break;
+    }
+    next_chunk_size = kMaxChunkSize;
+  }
+  base::Fclose(file);
+  return result;
+}
+
+}  // namespace
+
 std::optional<base::UniqueArray<char>> Shell::ReadChars(const char* name) {
   if (options.read_from_tcp_port >= 0) {
     return ReadCharsFromTcpPort(name);
   }
-
-  FILE* file = base::OS::FOpen(name, "rb");
-  if (file == nullptr) return std::nullopt;
-
-  fseek(file, 0, SEEK_END);
-  size_t size = ftell(file);
-  rewind(file);
-
-  auto chars = base::UniqueArray<char>::NewForOverwrite(size);
-  for (size_t i = 0; i < size;) {
-    i += fread(&chars[i], 1, size - i, file);
-    if (ferror(file)) {
-      base::Fclose(file);
-      return std::nullopt;
-    }
+  std::optional<std::string> content = ReadFileFromDisk(name);
+  if (!content) return std::nullopt;
+  auto chars = base::UniqueArray<char>::NewForOverwrite(content->size());
+  if (!content->empty()) {
+    base::MemCopy(chars.data(), content->data(), content->size());
   }
-  base::Fclose(file);
   return chars;
 }
 
@@ -6244,47 +6330,37 @@ void Shell::ReadLine(const v8::FunctionCallbackInfo<v8::Value>& info) {
 }
 
 // Reads a file into a memory blob.
-std::unique_ptr<base::OS::MemoryMappedFile> Shell::ReadFileData(
-    Isolate* isolate, const char* name, bool should_throw) {
-  std::unique_ptr<base::OS::MemoryMappedFile> file(
-      base::OS::MemoryMappedFile::open(
-          name, base::OS::MemoryMappedFile::FileMode::kReadOnly));
-  if (!file) {
+std::optional<std::string> Shell::ReadFileData(Isolate* isolate,
+                                               const char* name,
+                                               bool should_throw,
+                                               std::optional<size_t> max_size) {
+  std::optional<std::string> data = ReadFileFromDisk(name, max_size);
+  if (!data) {
     if (should_throw) {
       std::ostringstream oss;
       oss << "Error loading file: " << TruncateForError(name);
       ThrowError(isolate, oss.view());
     }
-    return nullptr;
+    return std::nullopt;
   }
-  return file;
+  return data;
 }
 
 // Reads a file into a v8 string.
 MaybeLocal<String> Shell::ReadFile(Isolate* isolate, const char* name,
                                    bool should_throw) {
-  auto file = ReadFileData(isolate, name, should_throw);
+  std::optional<std::string> file =
+      ReadFileData(isolate, name, should_throw, size_t{String::kMaxLength});
   if (!file) {
     return MaybeLocal<String>();
   }
-  size_t full_file_size = file->size();
-  if (full_file_size > size_t{String::kMaxLength}) {
-    FATAL("Input file too large (%zu bytes)", full_file_size);
-  }
   static_assert(String::kMaxLength <= i::kMaxInt);
-  int size = static_cast<int>(full_file_size);
-  char* chars = static_cast<char*>(file->memory());
-  return CreateStringFromExternalData(isolate, std::string_view(chars, size));
+  return CreateStringFromExternalData(isolate, *file);
 }
 
 // Reads a file into a std::string.
 std::optional<std::string> Shell::ReadFileToString(const char* name) {
-  std::unique_ptr<base::OS::MemoryMappedFile> file(
-      base::OS::MemoryMappedFile::open(
-          name, base::OS::MemoryMappedFile::FileMode::kReadOnly));
-  if (!file) return std::nullopt;
-  if (file->size() == 0) return std::string();
-  return std::string(static_cast<const char*>(file->memory()), file->size());
+  return ReadFileFromDisk(name);
 }
 
 void Shell::WriteChars(const char* name, uint8_t* buffer, size_t buffer_size) {
@@ -6298,7 +6374,17 @@ void Shell::RunShell(Isolate* isolate) {
   Global<Context> context;
   {
     HandleScope scope(isolate);
-    context.Reset(isolate, Local<Context>::New(isolate, evaluation_context_));
+    Local<Context> local_context =
+        Local<Context>::New(isolate, evaluation_context_);
+    if (local_context.IsEmpty()) {
+      if (!CreateEvaluationContext(isolate).ToLocal(&local_context)) {
+        DCHECK(isolate->IsExecutionTerminating());
+        return;
+      }
+      evaluation_context_.Reset(isolate, local_context);
+      stringify_function_.Reset();
+    }
+    context.Reset(isolate, local_context);
   }
   PerIsolateData::RealmScope realm_scope(isolate, context);
   printf("V8 version %s\n", V8::GetVersion());
@@ -7666,6 +7752,7 @@ bool Shell::SetOptions(int argc, char* argv[]) {
   handle_unsafe_d8_flag(options.enable_os_system);
   handle_unsafe_d8_flag(options.snapshot_blob);
   handle_unsafe_d8_flag(options.icu_data_file);
+  handle_unsafe_d8_flag(options.interactive_shell);
 #ifdef V8_OS_LINUX
   handle_unsafe_d8_flag(options.perf_ctl_fd);
   handle_unsafe_d8_flag(options.perf_ack_fd);
@@ -7749,6 +7836,12 @@ bool Shell::SetOptions(int argc, char* argv[]) {
   if (i::v8_flags.stress_snapshot && options.expose_fast_api &&
       check_d8_flag_contradictions) {
     FATAL("Flag --expose-fast-api is incompatible with --stress-snapshot.");
+  }
+
+  if (!i::v8_flags.turbo_fast_api_calls && options.expose_fast_api &&
+      check_d8_flag_contradictions) {
+    ReportFlagError("Flag --%s is incompatible with --no-turbo-fast-api-calls.",
+                    options.expose_fast_api.name());
   }
 
   if (options.trace_enabled && i::v8_flags.predictable) {

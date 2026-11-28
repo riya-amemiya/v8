@@ -662,7 +662,7 @@ class JSObjectRef : public JSReceiverRef {
   //
   // This is *not* allowed to be a double representation field. Those should use
   // GetOwnFastDoubleProperty, to avoid unnecessary HeapNumber allocation.
-  OptionalObjectRef GetOwnFastConstantDataProperty(
+  V8_EXPORT_PRIVATE OptionalObjectRef GetOwnFastConstantDataProperty(
       JSHeapBroker* broker, Representation field_representation,
       FieldIndex index, CompilationDependencies* dependencies) const;
 
@@ -1379,6 +1379,10 @@ class V8_EXPORT_PRIVATE ModuleRef : public HeapObjectRef {
   IndirectHandle<Module> object() const;
 
   Module::Status status() const;
+
+  // See Module::IsSCCEvaluatedSuccessfully. Once this returns true it holds
+  // forever, so optimized code relying on it needs no compilation dependency.
+  bool IsSCCEvaluatedSuccessfully() const;
 
   // Returns the cell for the export [name], or nullopt if there is no such
   // export, it is not resolved to a cell, or the module's exports are not

@@ -3314,7 +3314,7 @@ enum class OsrSourceTier {
 
 void OnStackReplacement(MacroAssembler* masm, OsrSourceTier source,
                         Register maybe_target_code,
-                        Register expected_param_count) {
+                        Register expected_osr_offset) {
   Label jump_to_optimized_code;
   {
     // If maybe_target_code is not null, no need to call into runtime. A
@@ -3328,13 +3328,13 @@ void OnStackReplacement(MacroAssembler* masm, OsrSourceTier source,
   {
     FrameScope scope(masm, StackFrame::INTERNAL);
     // Preserve arguments
-    __ Push(expected_param_count);
+    __ Push(expected_osr_offset);
     // 16-byte stack alignment: pad the single saved slot.
     if constexpr (ShouldPadArguments(1)) __ PushTaggedStackPadding();
     __ CallRuntime(Runtime::kCompileOptimizedOSR);
     DCHECK_EQ(maybe_target_code, rax);
     if constexpr (ShouldPadArguments(1)) __ DropStackPadding();
-    __ Pop(expected_param_count);
+    __ Pop(expected_osr_offset);
   }
 
   // If the code object is null, just return to the caller.
@@ -3353,7 +3353,7 @@ void OnStackReplacement(MacroAssembler* masm, OsrSourceTier source,
   }
 
   const Register scratch(rcx);
-  CHECK(!AreAliased(maybe_target_code, expected_param_count, scratch));
+  CHECK(!AreAliased(maybe_target_code, expected_osr_offset, scratch));
 
   // OSR entry tracing.
   {
@@ -3368,9 +3368,9 @@ void OnStackReplacement(MacroAssembler* masm, OsrSourceTier source,
       FrameScope scope(masm, StackFrame::INTERNAL);
       // Preserve arguments
       __ Push(maybe_target_code);
-      __ Push(expected_param_count);
+      __ Push(expected_osr_offset);
       __ CallRuntime(Runtime::kLogOrTraceOptimizedOSREntry, 0);
-      __ Pop(expected_param_count);
+      __ Pop(expected_osr_offset);
       __ Pop(maybe_target_code);
     }
 
@@ -3383,23 +3383,30 @@ void OnStackReplacement(MacroAssembler* masm, OsrSourceTier source,
     __ leave();
   }
 
-  // Check we are actually jumping to an OSR code object. This among other
-  // things ensures that the object contains deoptimization data below.
+  // Check we are jumping to an OSR code object compiled for this exact
+  // JumpLoop bytecode offset. Since expected_osr_offset >= 0, this also
+  // guarantees osr_offset != BytecodeOffset::None() (-1), ensuring
+  // deoptimization data is present below.
   __ movl(scratch, FieldOperand(maybe_target_code, Code::kOsrOffsetOffset));
-  __ cmpl(scratch, Immediate(BytecodeOffset::None().ToInt()));
-  __ SbxCheck(Condition::not_equal, AbortReason::kExpectedOsrCode);
-
-  // Check the target has a matching parameter count. This ensures that the OSR
-  // code will correctly tear down our frame when leaving.
-  __ movzxwq(scratch,
-             FieldOperand(maybe_target_code, Code::kParameterCountOffset));
-  __ SmiUntag(expected_param_count);
-  __ cmpq(scratch, expected_param_count);
-  __ SbxCheck(Condition::equal, AbortReason::kOsrUnexpectedStackSize);
+  __ SmiUntag(expected_osr_offset);
+  __ cmpl(scratch, expected_osr_offset);
+  __ SbxCheck(Condition::equal, AbortReason::kExpectedOsrCode);
 
   __ LoadProtectedPointerField(
       scratch, FieldOperand(maybe_target_code,
                             Code::kDeoptimizationDataOrInterpreterDataOffset));
+
+  // Check the target OSR code object was compiled for the same BytecodeArray
+  // currently executing on the unoptimized frame. This also guarantees matching
+  // parameter count and frame layout.
+  const Register osr_bytecode = expected_osr_offset;
+  __ LoadProtectedPointerField(
+      osr_bytecode,
+      FieldOperand(scratch, TrustedFixedArray::OffsetOfElementAt(
+                                DeoptimizationData::kOsrBytecodeArrayIndex)));
+  __ cmpq(osr_bytecode,
+          Operand(rbp, UnoptimizedFrameConstants::kBytecodeArrayFromFp));
+  __ SbxCheck(Condition::equal, AbortReason::kOsrUnexpectedBytecodeArray);
 
   // Load the OSR entrypoint offset from the deoptimization data.
   __ SmiUntagField(
@@ -3423,7 +3430,7 @@ void Builtins::Generate_InterpreterOnStackReplacement(MacroAssembler* masm) {
   static_assert(D::kParameterCount == 2);
   OnStackReplacement(masm, OsrSourceTier::kInterpreter,
                      D::MaybeTargetCodeRegister(),
-                     D::ExpectedParameterCountRegister());
+                     D::ExpectedOsrOffsetRegister());
 }
 
 void Builtins::Generate_BaselineOnStackReplacement(MacroAssembler* masm) {
@@ -3433,7 +3440,7 @@ void Builtins::Generate_BaselineOnStackReplacement(MacroAssembler* masm) {
           MemOperand(rbp, BaselineFrameConstants::kContextOffset));
   OnStackReplacement(masm, OsrSourceTier::kBaseline,
                      D::MaybeTargetCodeRegister(),
-                     D::ExpectedParameterCountRegister());
+                     D::ExpectedOsrOffsetRegister());
 }
 
 #ifdef V8_ENABLE_MAGLEV
@@ -3986,7 +3993,7 @@ void SwitchToAllocatedStack(MacroAssembler* masm, Register wasm_instance,
   __ LoadRootRelative(stack, IsolateData::active_suspender_offset());
   __ movq(stack, FieldOperand(stack, offsetof(WasmSuspenderObject, stack_)));
   SwitchStacks(masm, ExternalReference::wasm_start_stack(), stack, suspend,
-               no_reg, {kWasmImplicitArgRegister, wrapper_buffer});
+               no_reg, {wasm_instance, wrapper_buffer});
   Register target_stack = scratch;
   __ LoadRootRelative(target_stack, IsolateData::active_stack_offset());
   // Save the old stack's rbp in r9, and use it to access the parameters in
@@ -4713,33 +4720,28 @@ void Builtins::Generate_WasmFXSuspend(MacroAssembler* masm) {
   Register tag = WasmFXSuspendDescriptor::GetRegisterParameter(0);
   Register cont = WasmFXSuspendDescriptor::GetRegisterParameter(1);
   Register arg_buffer = WasmFXSuspendDescriptor::GetRegisterParameter(2);
-  MemOperand sig(rbp, 2 * kSystemPointerSize);
   Label resume;
   __ Push(arg_buffer);
   __ Push(cont);
   __ Push(kContextRegister);
   {
     FrameScope scope(masm, StackFrame::MANUAL);
-    __ PrepareCallCFunction(8);
+    __ PrepareCallCFunction(7);
 #ifdef V8_TARGET_OS_WIN
     __ movq(MemOperand(rsp, 4 * kSystemPointerSize), tag);
     __ movq(MemOperand(rsp, 5 * kSystemPointerSize), cont);
     __ movq(MemOperand(rsp, 6 * kSystemPointerSize), arg_buffer);
-    __ Move(kScratchRegister, sig);
-    __ movq(MemOperand(rsp, 7 * kSystemPointerSize), kScratchRegister);
 #else
     DCHECK_NE(kCArgRegs[4], cont);
     __ Move(kCArgRegs[4], tag);
     __ Move(kCArgRegs[5], cont);
     __ movq(MemOperand(rsp, 0), arg_buffer);
-    __ Move(kScratchRegister, sig);
-    __ movq(MemOperand(rsp, kSystemPointerSize), kScratchRegister);
 #endif
     __ Move(kCArgRegs[0], ExternalReference::isolate_address());
     __ Move(kCArgRegs[1], rsp);
     __ Move(kCArgRegs[2], rbp);
     __ leaq(kCArgRegs[3], MemOperand(&resume, 0));
-    __ CallCFunction(ExternalReference::wasm_suspend_wasmfx_stack(), 8);
+    __ CallCFunction(ExternalReference::wasm_suspend_wasmfx_stack(), 7);
   }
   Register target_stack = rbx;
   __ Move(target_stack, kReturnRegister0);
@@ -4763,11 +4765,8 @@ void Builtins::Generate_WasmFXSuspend(MacroAssembler* masm) {
   __ endbr64();
   __ Move(kReturnRegister0, WasmFXResumeDescriptor::GetRegisterParameter(1));
   __ LeaveFrame(StackFrame::WASM_STACK_EXIT);
-  ReturnFromStackSwitchingBuiltin(
-      masm, Builtin::kWasmFXSuspend,
-      AddArgumentPaddingSlots(
-          WasmFXSuspendDescriptor::GetStackParameterCount()) *
-          kSystemPointerSize);
+  static_assert(WasmFXSuspendDescriptor::GetStackParameterCount() == 0);
+  ReturnFromStackSwitchingBuiltin(masm, Builtin::kWasmFXSuspend, 0);
 }
 
 void Builtins::Generate_WasmFXSwitch(MacroAssembler* masm) {

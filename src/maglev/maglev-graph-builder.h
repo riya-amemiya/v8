@@ -85,8 +85,7 @@ struct MaglevCallerDetails {
   void CheckArgumentsAreUnwrapped() const {
 #ifdef DEBUG
     for (ValueNode* arg : arguments) {
-      DCHECK(!arg->is_conversion() && !arg->Is<Identity>() &&
-             !arg->Is<ReturnedValue>());
+      DCHECK(!arg->is_conversion() && !arg->Is<Identity>());
     }
 #endif
   }
@@ -1288,6 +1287,9 @@ class MaglevGraphBuilder {
 
   std::optional<ValueNode*> TryBuildLoadTaggedFieldFromAllocation(
       ValueNode* object, int offset);
+  // Returns {node} as an allocation of this graph that nothing else can have
+  // observed or modified yet, or nullptr.
+  InlinedAllocation* TryGetNonEscapingAllocation(ValueNode* node);
   V8_EXPORT_PRIVATE bool TryElideWriteBarrierForAllocation(ValueNode* object,
                                                            ValueNode* value);
   V8_EXPORT_PRIVATE VirtualObject* CreateJSObject(compiler::MapRef map);

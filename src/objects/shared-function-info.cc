@@ -17,6 +17,7 @@
 #include "src/heap/combined-heap.h"
 #include "src/objects/abstract-code-inl.h"
 #include "src/objects/shared-function-info-inl.h"
+#include "src/sandbox/check.h"
 #include "src/strings/string-builder-inl.h"
 
 #if V8_ENABLE_WEBASSEMBLY
@@ -64,10 +65,11 @@ SharedFunctionInfo::SharedFunctionInfo(const AllocationWitness& witness,
 
 SharedFunctionInfo::SharedFunctionInfo(const AllocationWitness& witness,
                                        Tagged<SharedFunctionInfo> other,
-                                       IsolateForSandbox isolate)
+                                       int unique_id, IsolateForSandbox isolate)
     : HeapObject(witness.roots().shared_function_info_map()),
       untrusted_function_data_(Smi::FromEnum(Builtin::kIllegal)),
-      name_or_scope_info_(kNoSharedNameSentinel) {
+      name_or_scope_info_(kNoSharedNameSentinel),
+      unique_id_(unique_id) {
   CopyFrom(other, isolate);
 }
 
@@ -239,7 +241,6 @@ void SharedFunctionInfo::CopyFrom(Tagged<SharedFunctionInfo> other,
   set_flags(other->flags(kRelaxedLoad), kRelaxedStore);
   set_function_literal_id(other->function_literal_id(kRelaxedLoad),
                           kRelaxedStore);
-  set_unique_id(other->unique_id());
   set_age(0);
   set_feedback_slot(other->feedback_slot());
 
@@ -252,13 +253,14 @@ void SharedFunctionInfo::CopyFrom(Tagged<SharedFunctionInfo> other,
     SetUntrustedData(other->GetUntrustedData());
   }
 #if DEBUG
-  // This should now be byte-for-byte identical to the input except for the age
-  // field (could be reset concurrently). Compare content before age field now:
+  // This should now be byte-for-byte identical to the input except for the
+  // unique id (never copied) and the age (could be reset concurrently).
+  static_assert(offsetof(SharedFunctionInfo, unique_id_) + sizeof(unique_id_) ==
+                offsetof(SharedFunctionInfo, age_));
   DCHECK_EQ(memcmp(reinterpret_cast<void*>(address()),
                    reinterpret_cast<void*>(other.address()),
-                   offsetof(SharedFunctionInfo, age_)),
+                   offsetof(SharedFunctionInfo, unique_id_)),
             0);
-  // Compare content after age field.
   constexpr Address kPastAgeOffset =
       offsetof(SharedFunctionInfo, age_) + SharedFunctionInfo::kAgeSize;
   DCHECK_EQ(memcmp(reinterpret_cast<void*>(address() + kPastAgeOffset),
@@ -831,17 +833,26 @@ void SharedFunctionInfo::EnsureSourcePositionsAvailable(
 
 // static
 void SharedFunctionInfo::InstallDebugBytecode(
-    DirectHandle<SharedFunctionInfo> shared, Isolate* isolate) {
-  DCHECK(shared->HasBytecodeArray());
+    DirectHandle<DebugInfo> debug_info, Isolate* isolate) {
+  DCHECK(!debug_info->HasInstrumentedBytecodeArray());
+  DirectHandle<SharedFunctionInfo> shared(debug_info->shared(), isolate);
+  const bool has_bytecode =
+      shared->HasBytecodeArray() && !shared->HasBaselineCode();
+  SBXCHECK(has_bytecode);
   DirectHandle<BytecodeArray> original_bytecode_array(
-      shared->GetBytecodeArray(isolate), isolate);
+      shared->GetActiveBytecodeArray(isolate), isolate);
   DirectHandle<BytecodeArray> debug_bytecode_array =
       isolate->factory()->CopyBytecodeArray(original_bytecode_array);
 
   {
     DisallowGarbageCollection no_gc;
     base::MutexGuard guard(isolate->shared_function_info_access());
-    Tagged<DebugInfo> debug_info = shared->GetDebugInfo(isolate);
+    const bool valid_data =
+        shared->HasBytecodeArray() && !shared->HasBaselineCode();
+    SBXCHECK(valid_data);
+    Tagged<BytecodeArray> active_bytecode =
+        shared->GetActiveBytecodeArray(isolate);
+    SBXCHECK_EQ(active_bytecode, *original_bytecode_array);
     debug_info->set_original_bytecode_array(*original_bytecode_array,
                                             kReleaseStore);
     debug_info->set_debug_bytecode_array(*debug_bytecode_array, kReleaseStore);
@@ -850,14 +861,21 @@ void SharedFunctionInfo::InstallDebugBytecode(
 }
 
 // static
-void SharedFunctionInfo::UninstallDebugBytecode(
-    Tagged<SharedFunctionInfo> shared, Isolate* isolate) {
+void SharedFunctionInfo::UninstallDebugBytecode(Tagged<DebugInfo> debug_info,
+                                                Isolate* isolate) {
   DisallowGarbageCollection no_gc;
   base::MutexGuard guard(isolate->shared_function_info_access());
-  Tagged<DebugInfo> debug_info = shared->GetDebugInfo(isolate);
+  Tagged<SharedFunctionInfo> shared = debug_info->shared();
   Tagged<BytecodeArray> original_bytecode_array =
       debug_info->OriginalBytecodeArray(isolate);
-  DCHECK(!shared->HasBaselineCode());
+  Tagged<BytecodeArray> debug_bytecode_array =
+      debug_info->DebugBytecodeArray(isolate);
+  const bool valid_data =
+      shared->HasBytecodeArray() && !shared->HasBaselineCode();
+  SBXCHECK(valid_data);
+  Tagged<BytecodeArray> active_bytecode =
+      shared->GetActiveBytecodeArray(isolate);
+  SBXCHECK_EQ(active_bytecode, debug_bytecode_array);
   shared->SetActiveBytecodeArray(original_bytecode_array, isolate);
   debug_info->clear_original_bytecode_array();
   debug_info->clear_debug_bytecode_array();

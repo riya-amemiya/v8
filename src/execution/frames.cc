@@ -1131,6 +1131,15 @@ StackFrame::Type StackFrame::GetCallerState(State* state) const {
   return iterator_->ComputeStackFrameType(state);
 }
 
+void StackFrame::NotifyStackSlotWritten(Tagged<Object> value) const {
+#if V8_ENABLE_WEBASSEMBLY
+  if (!IsSmi(value) && iterator_ != nullptr &&
+      iterator_->wasm_stack() != nullptr) {
+    iterator_->wasm_stack()->set_contains_only_old_pointers(false);
+  }
+#endif
+}
+
 Address CommonFrame::GetCallerStackPointer() const {
   return fp() + CommonFrameConstants::kCallerSPOffset;
 }
@@ -1142,10 +1151,6 @@ void NativeFrame::ComputeCallerState(State* state) const {
       reinterpret_cast<Address*>(fp() + CommonFrameConstants::kCallerPCOffset));
   state->callee_pc = kNullAddress;
   state->constant_pool_address = nullptr;
-}
-
-Tagged<HeapObject> EntryFrame::unchecked_code() const {
-  return isolate()->builtins()->code(Builtin::kJSEntry);
 }
 
 void EntryFrame::ComputeCallerState(State* state) const {
@@ -1182,10 +1187,6 @@ void CWasmEntryFrame::Iterate(RootVisitor* v) const {
 #endif  // V8_ENABLE_DRUMBRAKE
 
 #endif  // V8_ENABLE_WEBASSEMBLY
-
-Tagged<HeapObject> ConstructEntryFrame::unchecked_code() const {
-  return isolate()->builtins()->code(Builtin::kJSConstructEntry);
-}
 
 void ExitFrame::ComputeCallerState(State* state) const {
   // Set up the caller state.
@@ -1595,6 +1596,11 @@ void ApiIndexedAccessorExitFrame::Print(
 Address CommonFrame::GetExpressionAddress(int n) const {
   const int offset = StandardFrameConstants::kExpressionsOffset;
   return fp() + offset - n * kSystemPointerSize;
+}
+
+void CommonFrame::SetExpression(int index, Tagged<Object> value) {
+  Memory<Address>(GetExpressionAddress(index)) = value.ptr();
+  NotifyStackSlotWritten(value);
 }
 
 Address UnoptimizedJSFrame::GetExpressionAddress(int n) const {
@@ -2429,13 +2435,6 @@ bool CommonFrame::HasTaggedOutgoingParams(
 #endif  // V8_ENABLE_WEBASSEMBLY
 }
 
-Tagged<HeapObject> TurbofanStubWithContextFrame::unchecked_code() const {
-  std::optional<Tagged<GcSafeCode>> code_lookup =
-      isolate()->heap()->GcSafeTryFindCodeForInnerPointer(pc());
-  if (!code_lookup.has_value()) return {};
-  return code_lookup.value();
-}
-
 void CommonFrame::IterateTurbofanJSOptimizedFrame(RootVisitor* v) const {
   DCHECK(!iterator_->IsStackFrameIteratorForProfiler());
 
@@ -2528,13 +2527,6 @@ void TurbofanJSFrame::Iterate(RootVisitor* v) const {
   return IterateTurbofanJSOptimizedFrame(v);
 }
 
-Tagged<HeapObject> StubFrame::unchecked_code() const {
-  std::optional<Tagged<GcSafeCode>> code_lookup =
-      isolate()->heap()->GcSafeTryFindCodeForInnerPointer(pc());
-  if (!code_lookup.has_value()) return {};
-  return code_lookup.value();
-}
-
 int StubFrame::LookupExceptionHandlerInTable() {
   Tagged<Code> code;
   int pc_offset = -1;
@@ -2574,20 +2566,22 @@ FrameSummaries StubFrame::Summarize(AllowAllocation allow_allocation) const {
   return summaries;
 }
 
+void JavaScriptFrame::set_receiver(Tagged<Object> value) {
+  Memory<Address>(GetParameterSlot(-1)) = value.ptr();
+  NotifyStackSlotWritten(value);
+}
+
 void JavaScriptFrame::SetParameterValue(int index, Tagged<Object> value) const {
   CHECK_LE(-1, index);
   CHECK(index == -1 ||
         static_cast<uint32_t>(index) <
             std::max(GetActualArgumentCount(), ComputeParametersCount()));
   Memory<Address>(GetParameterSlot(index)) = value.ptr();
+  NotifyStackSlotWritten(value);
 }
 
 bool JavaScriptFrame::IsConstructor() const {
   return IsConstructFrame(caller_fp());
-}
-
-Tagged<HeapObject> CommonFrameWithJSLinkage::unchecked_code() const {
-  return function()->code(isolate());
 }
 
 uint32_t TurbofanJSFrame::ComputeParametersCount() const {
@@ -2671,13 +2665,12 @@ Tagged<JSFunction> JavaScriptFrame::function() const {
   return Cast<JSFunction>(function_slot_object());
 }
 
-Tagged<Object> JavaScriptFrame::unchecked_function() const {
+Tagged<UnionOf<JSFunction, ArgumentsMarker>>
+JavaScriptFrame::unchecked_function() const {
   // During deoptimization of an optimized function, we may have yet to
   // materialize some closures on the stack. The arguments marker object
   // marks this case.
-  DCHECK(IsJSFunction(function_slot_object()) ||
-         ReadOnlyRoots(isolate()).arguments_marker() == function_slot_object());
-  return function_slot_object();
+  return Cast<UnionOf<JSFunction, ArgumentsMarker>>(function_slot_object());
 }
 
 Tagged<Object> CommonFrameWithJSLinkage::receiver() const {
@@ -2866,6 +2859,7 @@ void JavaScriptBuiltinContinuationWithCatchFrame::SetException(
   CHECK_EQ(ReadOnlyRoots(isolate()).the_hole_value(),
            Tagged<Object>(Memory<Address>(exception_argument_slot)));
   Memory<Address>(exception_argument_slot) = exception.ptr();
+  NotifyStackSlotWritten(exception);
 }
 
 FrameSummary::JavaScriptFrameSummary::JavaScriptFrameSummary(
@@ -2905,9 +2899,11 @@ void FrameSummary::JavaScriptFrameSummary::EnsureSourcePositionsAvailable() {
 
 bool FrameSummary::JavaScriptFrameSummary::AreSourcePositionsAvailable() const {
   if (!v8_flags.enable_lazy_source_positions) return true;
-  Tagged<SharedFunctionInfo> sfi = function()->shared();
-  return sfi->HasBytecodeArray() &&
-         sfi->GetBytecodeArray(isolate())->HasSourcePositionTable();
+  if (Tagged<BytecodeArray> bytecode;
+      TryCast(abstract_code_->ToUnionType(), &bytecode)) {
+    return bytecode->HasSourcePositionTable();
+  }
+  return false;
 }
 
 bool FrameSummary::JavaScriptFrameSummary::is_subject_to_debugging() const {
@@ -3244,6 +3240,8 @@ FrameSummaries OptimizedJSFrame::Summarize(
   // would parse every value in every inlined frame.
 
   Tagged<DeoptimizationLiteralArray> literal_array = data->LiteralArray();
+  Tagged<ProtectedDeoptimizationLiteralArray> protected_literal_array =
+      data->ProtectedLiteralArray();
 
   // Lightweight walk: resolve function and receiver from live frame headers
   // and build JavaScriptFrameSummary objects directly.
@@ -3279,18 +3277,28 @@ FrameSummaries OptimizedJSFrame::Summarize(
         continue;
       }
 
-      bool is_builtin_cont =
-          (opcode == TranslationOpcode::JAVASCRIPT_BUILTIN_CONTINUATION_FRAME ||
-           opcode == TranslationOpcode::
-                         JAVASCRIPT_BUILTIN_CONTINUATION_WITH_CATCH_FRAME);
-
       int bytecode_offset = it.NextOperand();
-      int sfi_id = it.NextOperand();
-      Tagged<SharedFunctionInfo> sfi =
-          Cast<SharedFunctionInfo>(literal_array->get(sfi_id));
+      it.NextOperand();  // Skip SFI; BytecodeArray comes from protected data.
 
-      // Skip remaining header operands to reach the values.
-      it.SkipOperands(TranslationOpcodeOperandCount(opcode) - 2);
+      Tagged<AbstractCode> abstract_code;
+      int code_offset;
+      if (IsTranslationInterpreterFrameOpcode(opcode)) {
+        int bytecode_array_id = it.NextOperand();
+        abstract_code = Cast<AbstractCode>(TrustedCast<BytecodeArray>(
+            protected_literal_array->get(bytecode_array_id)));
+        code_offset = bytecode_offset;
+        it.SkipOperands(TranslationOpcodeOperandCount(opcode) - 3);
+      } else {
+        DCHECK(opcode ==
+                   TranslationOpcode::JAVASCRIPT_BUILTIN_CONTINUATION_FRAME ||
+               opcode == TranslationOpcode::
+                             JAVASCRIPT_BUILTIN_CONTINUATION_WITH_CATCH_FRAME);
+        code_offset = 0;
+        abstract_code = Cast<AbstractCode>(
+            isolate()->builtins()->code(Builtins::GetBuiltinFromBytecodeOffset(
+                BytecodeOffset(bytecode_offset))));
+        it.SkipOperands(TranslationOpcodeOperandCount(opcode) - 2);
+      }
 
       // Resolve closure and receiver from the live frame.  The closure is
       // always tagged (LITERAL or TAGGED_STACK_SLOT), but the receiver is
@@ -3307,18 +3315,6 @@ FrameSummaries OptimizedJSFrame::Summarize(
       if (!receiver_obj.has_value()) {
         needs_full_walk = true;
         break;
-      }
-
-      Tagged<AbstractCode> abstract_code;
-      int code_offset;
-      if (is_builtin_cont) {
-        code_offset = 0;
-        abstract_code = Cast<AbstractCode>(
-            isolate()->builtins()->code(Builtins::GetBuiltinFromBytecodeOffset(
-                BytecodeOffset(bytecode_offset))));
-      } else {
-        code_offset = bytecode_offset;
-        abstract_code = Cast<AbstractCode>(sfi->GetBytecodeArray(isolate()));
       }
 
       FrameSummary::JavaScriptFrameSummary summary(
@@ -3358,8 +3354,6 @@ FrameSummaries OptimizedJSFrame::SummarizeFull(
   bool is_constructor = IsConstructor();
   for (auto it = translated.begin(); it != translated.end(); it++) {
     if (TranslatedFrame::IsJavaScriptFrame(it->kind())) {
-      DirectHandle<SharedFunctionInfo> shared_info = it->shared_info();
-
       // The translation commands are ordered and the function is always
       // at the first position, and the receiver is next.
       TranslatedFrame::iterator translated_values = it->begin();
@@ -3403,8 +3397,7 @@ FrameSummaries OptimizedJSFrame::SummarizeFull(
       } else {
         DCHECK_EQ(it->kind(), TranslatedFrame::kUnoptimizedFunction);
         code_offset = it->bytecode_offset().ToInt();
-        abstract_code =
-            direct_handle(shared_info->abstract_code(isolate()), isolate());
+        abstract_code = Cast<AbstractCode>(it->bytecode_array());
       }
 
       // Append full summary of the encountered JS frame.
@@ -3600,6 +3593,13 @@ Tagged<BytecodeArray> UnoptimizedJSFrame::GetBytecodeArray() const {
   return TrustedCast<BytecodeArray>(GetExpression(index));
 }
 
+Tagged<BytecodeArray> UnoptimizedJSFrame::GetOriginalBytecodeArray() const {
+  auto bytecodes = function()->shared()->GetBytecodeArrays(isolate());
+  Tagged<BytecodeArray> frame_bytecode = GetBytecodeArray();
+  SBXCHECK_EQ(bytecodes.active, frame_bytecode);
+  return bytecodes.original;
+}
+
 namespace {
 // Validates that an interpreter register index points to a legitimate register
 // in the unoptimized frame: either a local register in the register file,
@@ -3640,12 +3640,26 @@ Tagged<Object> UnoptimizedJSFrame::ReadInterpreterRegister(
   return GetExpression(index + register_index);
 }
 
+void UnoptimizedJSFrame::SetFeedbackVector(
+    Tagged<FeedbackVector> feedback_vector) {
+  const int offset = InterpreterFrameConstants::kFeedbackVectorFromFp;
+  Memory<Address>(fp() + offset) = feedback_vector.ptr();
+  NotifyStackSlotWritten(feedback_vector);
+}
+
 FrameSummaries UnoptimizedJSFrame::Summarize(
     AllowAllocation allow_allocation) const {
+  Tagged<JSFunction> function;
+  if (!TryCast(unchecked_function(), &function)) [[unlikely]] {
+    // During deoptimization, inlined escape-analyzed closures may still hold
+    // `arguments_marker` until Deoptimizer::MaterializeHeapObjects finishes.
+    // Such frames have no meaningful summary yet, so skip them.
+    return FrameSummaries{};
+  }
   DirectHandle<AbstractCode> abstract_code(
       Cast<AbstractCode>(GetBytecodeArray()), isolate());
   FrameSummary::JavaScriptFrameSummary summary(
-      isolate(), receiver(), function(), *abstract_code, GetBytecodeOffset(),
+      isolate(), receiver(), function, *abstract_code, GetBytecodeOffset(),
       IsConstructor());
   return FrameSummaries(summary);
 }
@@ -3677,12 +3691,6 @@ void InterpretedFrame::PatchBytecodeArray(
   SetExpression(index, bytecode_array);
 }
 
-Tagged<BytecodeArray> InterpretedFrame::GetOriginalBytecodeArray() const {
-  auto bytecodes = function()->shared()->GetBytecodeArrays(isolate());
-  SBXCHECK_EQ(bytecodes.active, GetBytecodeArray());
-  return bytecodes.original;
-}
-
 int BaselineFrame::GetBytecodeOffset() const {
   Tagged<Code> code = LookupCode();
   return code->GetBytecodeOffsetForBaselinePC(this->pc(), GetBytecodeArray());
@@ -3696,6 +3704,7 @@ intptr_t BaselineFrame::GetPCForBytecodeOffset(int bytecode_offset) const {
 
 void BaselineFrame::PatchContext(Tagged<Context> value) {
   Memory<Address>(fp() + BaselineFrameConstants::kContextOffset) = value.ptr();
+  NotifyStackSlotWritten(value);
 }
 
 Tagged<JSFunction> BuiltinFrame::function() const {
@@ -4067,10 +4076,6 @@ FrameSummaries WasmInterpreterEntryFrame::Summarize(
     summaries.frames.push_back(summary);
   }
   return summaries;
-}
-
-Tagged<HeapObject> WasmInterpreterEntryFrame::unchecked_code() const {
-  return {};
 }
 
 Tagged<WasmInstanceObject> WasmInterpreterEntryFrame::wasm_instance() const {

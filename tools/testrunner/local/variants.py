@@ -277,8 +277,9 @@ INCOMPATIBLE_FLAGS_PER_VARIANT = {
         "--stress-concurrent-inlining",
     ],
     "stress_maglev_tests_with_turbofan": ["--jitless"],
-    "turbolev_future": ["--no-turbolev",],
-    "stress_turbolev_future": ["--no-turbolev",],
+    "turbolev": ["--jitless"],
+    "turbolev_future": ["--jitless", "--no-turbolev"],
+    "stress_turbolev_future": ["--jitless", "--no-turbolev"],
     "always_sparkplug": ["--jitless"],
     "always_sparkplug_and_stress_regexp_jit": ["--jitless"],
     "code_serializer": [
@@ -424,6 +425,7 @@ INCOMPATIBLE_FLAGS_PER_EXTRA_FLAG = {
     ],
     "--wasm-generate-compilation-hints": ["--single-threaded"],
     "--trace-wasm-generate-compilation-hints": ["--single-threaded"],
+    "--no-turbo-fast-api-calls": ["--expose-fast-api"],
 }
 
 SLOW_VARIANTS = set([

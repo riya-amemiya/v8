@@ -518,13 +518,13 @@ class GeneratorAnalyzer {
   ZoneVector<const maglev::BasicBlock*> visit_queue_;
 };
 
-#define GET_FRAME_STATE_MAYBE_ABORT(name, deopt_info)           \
-  auto _maybe_frame_state_##name = BuildFrameState(deopt_info); \
-  if (!_maybe_frame_state_##name.has_value()) {                 \
-    DCHECK(bailout_->has_value());                              \
-    return maglev::ProcessResult::kAbort;                       \
-  }                                                             \
-  auto name = _maybe_frame_state_##name.value();
+#define GET_FRAME_STATE_MAYBE_ABORT(name, deopt_info)    \
+  auto _maybe_frame_state = BuildFrameState(deopt_info); \
+  if (!_maybe_frame_state.has_value()) {                 \
+    DCHECK(bailout_->has_value());                       \
+    return maglev::ProcessResult::kAbort;                \
+  }                                                      \
+  auto name = _maybe_frame_state.value();
 
 constexpr bool TooManyArgumentsForCall(size_t arguments_count) {
   constexpr int kCalleeCount = 1;
@@ -3321,6 +3321,22 @@ class GraphBuildingNodeProcessor {
     SetMap(node, __ StringLength(Map(node->StringInput())));
     return maglev::ProcessResult::kContinue;
   }
+  maglev::ProcessResult Process(maglev::RegExpDataQuickCheckRejects* node,
+                                const maglev::ProcessingState& state) {
+    DCHECK_IMPLIES(V8_ENABLE_SANDBOX_BOOL,
+                   node->DataInput().node()->Is<maglev::TrustedConstant>());
+    SetMap(node, __ RegExpDataQuickCheckRejects(Map(node->DataInput()),
+                                                Map(node->SubjectInput())));
+    return maglev::ProcessResult::kContinue;
+  }
+
+  maglev::ProcessResult Process(maglev::RegExpExecQuickCheckRejects* node,
+                                const maglev::ProcessingState& state) {
+    SetMap(node, __ RegExpExecQuickCheckRejects(
+                     Map(node->RegExpInput()), Map(node->SubjectInput()),
+                     Map(node->LastIndexInput()), node->mode()));
+    return maglev::ProcessResult::kContinue;
+  }
   maglev::ProcessResult Process(maglev::StringIndexOf* node,
                                 const maglev::ProcessingState& state) {
     SetMap(node, __ StringIndexOf(Map(node->StringInput()),
@@ -4164,7 +4180,7 @@ class GraphBuildingNodeProcessor {
   }
   maglev::ProcessResult Process(maglev::BigIntBinaryOperation* node,
                                 const maglev::ProcessingState& state) {
-    GET_FRAME_STATE_MAYBE_ABORT(eager_frame_state, node->eager_deopt_info());
+    GET_FRAME_STATE_MAYBE_ABORT(frame_state, node->eager_deopt_info());
     BigIntBinopOp::Kind kind;
     switch (node->operation()) {
       case ::Operation::kAdd:
@@ -4200,14 +4216,9 @@ class GraphBuildingNodeProcessor {
       default:
         UNREACHABLE();
     }
-    OptionalV<LazyFrameState> lazy_frame_state;
-    if (BigIntBinopOp::CanTerminate(kind)) {
-      GET_FRAME_STATE_MAYBE_ABORT(lazy_fs, node->lazy_deopt_info());
-      lazy_frame_state = lazy_fs;
-    }
-    SetMap(node, __ BigIntBinop(Map<BigInt>(node->LeftInput()),
-                                Map<BigInt>(node->RightInput()),
-                                eager_frame_state, lazy_frame_state, kind));
+    SetMap(node,
+           __ BigIntBinop(Map<BigInt>(node->LeftInput()),
+                          Map<BigInt>(node->RightInput()), frame_state, kind));
     return maglev::ProcessResult::kContinue;
   }
   maglev::ProcessResult Process(maglev::BigIntCompare* node,
@@ -5650,7 +5661,7 @@ class GraphBuildingNodeProcessor {
     V<Word32> cond = RootEqual(node->ObjectInput(), RootIndex::kTheHoleValue);
     SetMap(node,
            __ Select(cond, undefined_value_, Map<Object>(node->ObjectInput()),
-                     RegisterRepresentation::Tagged(), BranchHint::kNone,
+                     RegisterRepresentation::Tagged(), BranchHint::kFalse,
                      SelectOp::Implementation::kForceBranch));
     return maglev::ProcessResult::kContinue;
   }

@@ -219,6 +219,8 @@ class ExceptionHandlerInfo;
   V(SetPrototypeHas)                \
   V(WeakMapPrototypeGet)            \
   V(ObjectIsArray)                  \
+  V(RegExpDataQuickCheckRejects)    \
+  V(RegExpExecQuickCheckRejects)    \
   V(ProcessWasmArgument)
 
 #define TURBOLEV_NON_VALUE_NODE_LIST(V) \
@@ -261,6 +263,7 @@ class ExceptionHandlerInfo;
   V(HoleyFloat64ToTagged)               \
   V(Int32ToNumber)                      \
   V(IntPtrToNumber)                     \
+  V(ReturnedValue)                      \
   V(Uint32ToNumber)                     \
   V(UnsafeFloat64ToInt32)               \
   V(UnsafeHoleyFloat64ToInt32)          \
@@ -416,7 +419,6 @@ class ExceptionHandlerInfo;
   V(UpdateJSArrayLength)                      \
   V(VirtualObject)                            \
   V(GetContinuationPreservedEmbedderData)     \
-  V(ReturnedValue)                            \
   V(StringSlice)                              \
   V(StringSubstring)                          \
   CONSTANT_VALUE_NODE_LIST(V)                 \
@@ -2827,16 +2829,12 @@ class ValueNode : public Node {
   inline void MaybeRecordUseReprHint(UseRepresentationSet repr);
   inline void MaybeRecordUseReprHint(UseRepresentation repr);
 
+  inline bool IsAlias() const;
   // Unwraps identities and single-input non-loop phis (aliases).
   ValueNode* UnwrapAliases();
   const ValueNode* UnwrapAliases() const;
 
-  ValueNode* UnwrapIdentitiesAndReturnedValues();
-
-  ValueNode* UnwrapIdentitiesReturnedValuesAndPhis();
-
-  // Unwrap identities, returned values, conversions, and single-input non-loop
-  // phis.
+  // Unwrap identities, conversions, and single-input non-loop phis.
   ValueNode* Unwrap();
 
   ValueNode* UnwrapIdentitiesAndUpdateUseCountForDeopt();
@@ -2856,9 +2854,7 @@ class ValueNode : public Node {
   int use_count_;
 
  private:
-  inline ValueNode* UnwrapIdentitiesReturnedValuesAndConversions();
   V8_EXPORT_PRIVATE ValueNode* UnwrapAliasesSlow();
-  V8_EXPORT_PRIVATE ValueNode* UnwrapIdentitiesReturnedValuesAndPhisSlow();
   V8_EXPORT_PRIVATE ValueNode* UnwrapSlow();
 };
 
@@ -2922,33 +2918,11 @@ inline const ValueNode* ValueNode::UnwrapAliases() const {
   return const_cast<ValueNode*>(this)->UnwrapAliases();
 }
 
-inline ValueNode* ValueNode::UnwrapIdentitiesAndReturnedValues() {
-  ValueNode* node = this;
-  while (node->Is<Identity>() || node->Is<ReturnedValue>()) {
-    node = node->input(0).node();
-  }
-  return node;
-}
-
-inline ValueNode* ValueNode::UnwrapIdentitiesReturnedValuesAndPhis() {
-  ValueNode* node = UnwrapIdentitiesAndReturnedValues();
-  if (V8_UNLIKELY(node->Is<Phi>() && node->input_count() == 1)) {
-    return node->UnwrapIdentitiesReturnedValuesAndPhisSlow();
-  }
-  return node;
-}
-
-inline ValueNode* ValueNode::UnwrapIdentitiesReturnedValuesAndConversions() {
-  ValueNode* node = this;
-  while (node->Is<Identity>() || node->Is<ReturnedValue>() ||
-         node->is_conversion()) {
-    node = node->input(0).node();
-  }
-  return node;
-}
-
 inline ValueNode* ValueNode::Unwrap() {
-  ValueNode* node = UnwrapIdentitiesReturnedValuesAndConversions();
+  ValueNode* node = this;
+  while (node->Is<Identity>() || node->is_conversion()) {
+    node = node->input(0).node();
+  }
   if (V8_UNLIKELY(node->Is<Phi>() && node->input_count() == 1)) {
     return node->UnwrapSlow();
   }
@@ -5349,6 +5323,7 @@ class HeapConstant : public FixedInputValueNodeT<0, HeapConstant> {
   explicit HeapConstant(uint64_t bitfield, compiler::HeapObjectRef object)
       : Base(bitfield), object_(object) {
     DCHECK(!object_.IsAnyHole());
+    DCHECK(!object_.IsUndefined());
   }
 
   bool ToBoolean(LocalIsolate* local_isolate) const {
@@ -10064,6 +10039,59 @@ class StringLength : public FixedInputValueNodeT<1, StringLength> {
   void GenerateCode(MaglevAssembler*, const ProcessingState&);
 };
 
+// Whether the quick-check filters in a RegExpData prove that its regexp cannot
+// match at index 0 of the subject string. Mirrors
+// RegExpData::QuickCheckRejects, and like it never rejects when in doubt.
+class RegExpDataQuickCheckRejects
+    : public FixedInputValueNodeT<2, RegExpDataQuickCheckRejects> {
+ public:
+  explicit RegExpDataQuickCheckRejects(uint64_t bitfield) : Base(bitfield) {}
+
+  static constexpr OpProperties kProperties =
+      OpProperties::CanRead() | OpProperties::Int32();
+  DECLARE_INPUTS(Data, Subject)
+  DECLARE_INPUT_TYPES(Tagged, Tagged)
+
+  void SetValueLocationConstraints();
+  void GenerateCode(MaglevAssembler*, const ProcessingState&);
+};
+
+// Whether the quick-check filters prove that a fast regexp builtin finds no
+// match of the regexp in the subject, given that the regexp's lastIndex is
+// {LastIndex}. On a reject, it resets the lastIndex of a global or sticky
+// regexp, as the builtin would.
+class RegExpExecQuickCheckRejects
+    : public FixedInputValueNodeT<3, RegExpExecQuickCheckRejects> {
+ public:
+  enum class Mode {
+    // RegExpBuiltinExec: starts at {LastIndex} for a global or sticky regexp
+    // and at 0 otherwise.
+    kExec,
+    // RegExpMatchFast: as kExec, except that a global regexp starts at 0.
+    kMatch,
+  };
+
+  explicit RegExpExecQuickCheckRejects(uint64_t bitfield, Mode mode)
+      : Base(bitfield | ModeField::encode(mode)) {}
+
+  static constexpr OpProperties kProperties = OpProperties::CanRead() |
+                                              OpProperties::CanWrite() |
+                                              OpProperties::Int32();
+  DECLARE_INPUTS(RegExp, Subject, LastIndex)
+  DECLARE_INPUT_TYPES(Tagged, Tagged, Int32)
+
+  void SetValueLocationConstraints();
+  void GenerateCode(MaglevAssembler*, const ProcessingState&);
+  void PrintParams(std::ostream&) const;
+
+  auto options() const { return std::tuple{mode()}; }
+
+  Mode mode() const { return ModeField::decode(bitfield()); }
+
+ private:
+  using ModeField = NextBitField<Mode, 1>;
+};
+
 class StringIndexOf : public FixedInputValueNodeT<3, StringIndexOf> {
  public:
   explicit StringIndexOf(uint64_t bitfield) : Base(bitfield) {}
@@ -10422,7 +10450,7 @@ class Phi : public ValueNodeT<Phi> {
 
   bool is_exception_phi() const { return input_count() == 0; }
   bool is_loop_phi() const;
-  bool is_unwrappable_single_input() const;
+  V8_EXPORT_PRIVATE bool is_unwrappable_single_input() const;
 
   bool is_backedge_offset(int i) const {
     return is_loop_phi() && i == backedge_index();
@@ -10517,6 +10545,14 @@ class Phi : public ValueNodeT<Phi> {
   friend base::ThreadedListTraits<Phi>;
   friend MergePointInterpreterFrameState;
 };
+
+inline bool ValueNode::IsAlias() const {
+  if (Is<Identity>()) return true;
+  if (V8_UNLIKELY(Is<Phi>() && input_count() == 1)) {
+    return Cast<Phi>()->is_unwrappable_single_input();
+  }
+  return false;
+}
 
 class Call : public VarargsValueNodeT<2, Call> {
  public:
@@ -11088,8 +11124,9 @@ class ReturnedValue : public ValueNodeT<ReturnedValue> {
  public:
   static_assert(CallKnownJSFunction::kFixedInputCount > 1);
   explicit ReturnedValue(uint64_t bitfield) : Base(bitfield) {}
-  static constexpr OpProperties kProperties =
-      OpProperties::CanAllocate() | OpProperties::DeferredCall();
+  static constexpr OpProperties kProperties = OpProperties::CanAllocate() |
+                                              OpProperties::DeferredCall() |
+                                              OpProperties::ConversionNode();
   Range range() const { return input_node(0)->GetStaticRange(); }
   void VerifyInputs() const {
     // It doesn't make sense if the input is already tagged. Otherwise it can be
