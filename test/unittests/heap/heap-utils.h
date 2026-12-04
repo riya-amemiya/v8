@@ -42,6 +42,7 @@ class HeapInternalsBase {
   void SetForceGCOnNextAllocation(Heap* heap, bool value);
   void SetDelaySweeperTasksForTesting(Heap* heap, bool value);
   int MemoryReducerStateId(Heap* heap);
+  MinorGCJob* minor_gc_job(Heap* heap);
   std::vector<Handle<FixedArray>> CreatePadding(
       Heap* heap, int padding_size, AllocationType allocation,
       int object_size = kMaxRegularHeapObjectSize);
@@ -183,6 +184,7 @@ class WithHeapInternals : public TMixin, HeapInternalsBase {
   int MemoryReducerStateId() {
     return HeapInternalsBase::MemoryReducerStateId(heap());
   }
+  MinorGCJob* minor_gc_job() { return HeapInternalsBase::minor_gc_job(heap()); }
 
   void GrowNewSpaceToMaximumCapacity() {
     IsolateSafepointScope scope(heap());
@@ -286,7 +288,6 @@ class V8_NODISCARD ManualGCScope final {
   Isolate* const isolate_;
   const bool flag_concurrent_marking_;
   const bool flag_concurrent_sweeping_;
-  const bool flag_concurrent_minor_ms_marking_;
   const bool flag_stress_concurrent_allocation_;
   const bool flag_stress_incremental_marking_;
   const bool flag_parallel_marking_;

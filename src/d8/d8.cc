@@ -86,6 +86,7 @@
 #include "src/parsing/parsing.h"
 #include "src/parsing/scanner-character-streams.h"
 #include "src/profiler/profile-generator.h"
+#include "src/runtime/runtime.h"
 #include "src/sandbox/trap-fuzzer.h"
 #include "src/snapshot/code-serializer.h"
 #include "src/snapshot/snapshot.h"
@@ -3978,6 +3979,7 @@ void Shell::CreateWasmMemoryMapDescriptor(
     const v8::FunctionCallbackInfo<v8::Value>& info) {
   Isolate* isolate = info.GetIsolate();
   CHECK(i::v8_flags.wasm_memory_control);
+  CHECK(!i::v8_flags.fuzzing);
   DCHECK(i::ValidateCallbackInfo(info));
   SafeUtf8Value file_name(isolate, info[0]);
   if (!file_name) return;
@@ -5189,6 +5191,9 @@ Local<ObjectTemplate> Shell::CreateGlobalTemplate(Isolate* isolate) {
                        FunctionTemplate::New(isolate, RequestAnimationFrame));
   global_template->Set(isolate, "cancelAnimationFrame",
                        FunctionTemplate::New(isolate, ClearTimeout));
+  global_template->SetIntrinsicDataProperty(
+      String::NewFromUtf8Literal(isolate, "queueMicrotask"),
+      v8::kGlobalQueueMicrotask, v8::None);
 
   // Some Emscripten-generated code tries to call 'quit', which in turn would
   // call C's exit(). This would lead to memory leaks, because there is no way
@@ -5424,7 +5429,10 @@ Local<ObjectTemplate> Shell::CreateD8Template(Isolate* isolate) {
     file_template->Set(isolate, "exists",
                        FunctionTemplate::New(isolate, Shell::FileExists));
 #if V8_TARGET_OS_LINUX && V8_ENABLE_WEBASSEMBLY
-    if (i::v8_flags.wasm_memory_control) {
+    // Do not expose under --fuzzing: mapping files O_RDWR with MAP_SHARED
+    // allows filesystem side effects and SIGBUS if the file is truncated
+    // while mapped (e.g. v8.prof overwritten by console.profileEnd()).
+    if (i::v8_flags.wasm_memory_control && !i::v8_flags.fuzzing) {
       file_template->Set(
           isolate, "create_wasm_memory_map_descriptor",
           FunctionTemplate::New(isolate, Shell::CreateWasmMemoryMapDescriptor));
@@ -7454,6 +7462,7 @@ bool Shell::SetOptions(int argc, char* argv[]) {
                FlagMatches("--sandbox-fuzzing", &argv[i], KeepFlag{true}) ||
                FlagMatches("--sandbox-trap-fuzzing", &argv[i],
                            KeepFlag{true}) ||
+               FlagMatches("--hole-fuzzing", &argv[i], KeepFlag{true}) ||
                FlagMatches("--allow-natives-for-differential-fuzzing", &argv[i],
                            KeepFlag{true})) {
       // Match --fuzzing and all V8 flags that imply --fuzzing. V8 flag
@@ -7697,6 +7706,8 @@ bool Shell::SetOptions(int argc, char* argv[]) {
 #endif  // V8_ENABLE_WEBASSEMBLY
     } else if (FlagMatches("--expose-fast-api", &argv[i])) {
       options.expose_fast_api = true;
+    } else if (FlagMatches("--print-fuzzing-natives", &argv[i])) {
+      options.print_fuzzing_natives = true;
     } else {
 #ifdef V8_TARGET_OS_WIN
       Shell::PreProcessUnicodeFilenameArg(argv, i);
@@ -8652,6 +8663,13 @@ int Shell::Main(int argc, char* argv[]) {
 #endif  // defined(V8_ENABLE_PARTITION_ALLOC)
 
   if (!v8::Shell::SetOptions(argc, argv)) return 1;
+
+  if (options.print_fuzzing_natives) {
+    i::FlagList::EnforceFlagImplications();
+    i::StdoutStream os;
+    i::Runtime::PrintFuzzingNatives(os);
+    return 0;
+  }
 
 #ifdef V8_ENABLE_HARDWARE_WATCHPOINT_SUPPORT
   if (v8::Shell::options.memory_corruption_via_watchpoints) {

@@ -350,9 +350,13 @@ DEFINE_IMPLICATION(run_as_security_poc, disallow_unsafe_flags)
 // LINT.IfChange(FuzzingImplications)
 DEFINE_IMPLICATION(sandbox_trap_fuzzing, sandbox_fuzzing)
 DEFINE_IMPLICATION(sandbox_fuzzing, fuzzing)
+DEFINE_IMPLICATION(hole_fuzzing, fuzzing)
 DEFINE_IMPLICATION(allow_natives_for_differential_fuzzing, fuzzing)
 DEFINE_IMPLICATION(fuzzing, disallow_unsafe_flags)
-// LINT.ThenChange(/src/d8/d8.cc:FuzzingImplications)
+// LINT.ThenChange(
+//     /src/d8/d8.cc:FuzzingImplications,
+//     /tools/testrunner/objects/testcase.py:FuzzingImplications
+// )
 
 #define DEFINE_UNSAFE_FLAG(nam, cmt)                        \
   FLAG(BOOL, bool, nam, false, cmt " (test-only / unsafe)") \
@@ -409,10 +413,6 @@ DEFINE_BOOL(enable_sharedarraybuffer_per_context, false,
 DEFINE_EXPERIMENTAL_FEATURE(
     for_of_optimization,
     "Experimental flag for improving ForOf loops on ArrayIterator")
-
-DEFINE_EXPERIMENTAL_FEATURE(
-    enable_queue_microtask,
-    "ship a native queueMicrotask implementation on the global object")
 
 #ifdef V8_INTL_SUPPORT
 DEFINE_BOOL(icu_timezone_data, true, "get information about timezones from ICU")
@@ -1082,9 +1082,6 @@ DEFINE_BOOL(
 DEFINE_INT(page_promotion_threshold, 70,
            "min percentage of live bytes on a page to enable fast evacuation "
            "in full GCs")
-DEFINE_INT(minor_ms_page_promotion_threshold, 50,
-           "min percentage of live bytes on a page to enable fast evacuation "
-           "in MinorMS")
 DEFINE_INT(minor_ms_page_promotion_max_lab_threshold, 30,
            "max percentage of labs out of a page to still be considered for "
            "page promotion")
@@ -1108,16 +1105,6 @@ DEFINE_BOOL(high_end_android, false,
 DEFINE_UINT(high_end_android_physical_memory_threshold, 8,
             "Enables high-end mode for devices with more than X GB of physical "
             "memory (if X greater than 0).")
-
-#ifdef V8_MINORMS_STRING_SHORTCUTTING
-DEFINE_BOOL(minor_ms_shortcut_strings, false,
-            "short cut strings during marking")
-// String shortcutting currently doesn't work with concurrent marking.
-DEFINE_NEG_IMPLICATION(minor_ms_shortcut_strings, concurrent_minor_ms_marking)
-#else
-DEFINE_BOOL_READONLY(minor_ms_shortcut_strings, false,
-                     "short cut strings during marking")
-#endif
 
 // TODO(jkummerow): This currently adds too much load on the stub cache.
 DEFINE_BOOL_READONLY(internalize_on_the_fly, true,
@@ -1315,6 +1302,8 @@ DEFINE_STRING(sparkplug_filter, "*", "filter for Sparkplug baseline compiler")
 DEFINE_BOOL(sparkplug_needs_short_builtins, false,
             "only enable Sparkplug baseline compiler when "
             "--short-builtin-calls are also enabled")
+DEFINE_BOOL(sparkplug_reg_cache, false,
+            "cache bytecode registers in machine registers in Sparkplug code")
 DEFINE_INT(baseline_batch_compilation_threshold, 4 * KB,
            "the estimated instruction size of a batch to trigger compilation")
 DEFINE_DEVELOPER_FLAG(trace_baseline, "trace baseline compilation")
@@ -1329,14 +1318,6 @@ DEFINE_BOOL(shared_strings, false, "allow sharing of strings")
 DEFINE_IMPLICATION(shared_strings, shared_heap)
 DEFINE_BOOL_READONLY(shared_string_table, false,
                      "DEPRECATED. internalize strings into shared table")
-
-DEFINE_SIZE_T(initial_shared_heap_size, 0,
-              "initial size of the shared heap (in Mbytes); "
-              "other heap size flags (e.g. initial_heap_size) take precedence")
-DEFINE_SIZE_T(
-    max_shared_heap_size, 0,
-    "max size of the shared heap (in Mbytes); "
-    "other heap size flags (e.g. max_shared_heap_size) take precedence")
 
 DEFINE_BOOL(concurrent_builtin_generation, false,
             "generate builtins concurrently on separate threads in mksnapshot")
@@ -2091,6 +2072,7 @@ DEFINE_NEG_NEG_IMPLICATION(liftoff, wasm_dynamic_tiering)
 DEFINE_BOOL(wasm_sync_tier_up, false, "run Wasm tier up jobs synchronously")
 DEFINE_INT(wasm_tiering_budget, 13'000'000,
            "budget for dynamic tiering (rough approximation of bytes executed")
+DEFINE_MIN_VALUE_IMPLICATION(wasm_tiering_budget, 1)
 DEFINE_SMI(wasm_wrapper_tiering_budget, wasm::kGenericWrapperBudget,
            "budget for wrapper tierup (number of calls until tier-up)")
 DEFINE_MIN_VALUE_IMPLICATION(wasm_wrapper_tiering_budget, 1)
@@ -2453,11 +2435,11 @@ DEFINE_BOOL_READONLY(drumbrake_exnref, false, "")
 #endif  // V8_ENABLE_DRUMBRAKE
 
 DEFINE_BOOL(wasm_allow_mixed_eh_for_testing, false,
-            "Allow mixed legacy and new exception handling instructions in the "
-            "same wasm module")
-// %WasmGenerateRandomModule() can generate modules with a mix of old and new EH
-// instructions, and crashes if the module does not compile.
-// So always allow mixing old and new EH for fuzzing.
+            "Allow legacy exception handling instructions to be used with new "
+            "exception handling or other new wasm features in the same module")
+// %WasmGenerateRandomModule() can generate modules mixing legacy EH with new
+// EH or other new features, and crashes if the module does not compile.
+// So always allow mixing legacy EH for fuzzing.
 DEFINE_IMPLICATION(fuzzing, wasm_allow_mixed_eh_for_testing)
 
 #if V8_TARGET_ARCH_ARM || V8_TARGET_ARCH_ARM64 || V8_TARGET_ARCH_X64 ||   \
@@ -2531,8 +2513,6 @@ DEFINE_INT(stress_sampling_allocation_profiler, 0,
            "Enables sampling allocation profiler with X as a sample interval")
 
 // Garbage collections flags.
-DEFINE_BOOL(lazy_new_space_shrinking, false,
-            "Enables the lazy new space shrinking strategy")
 DEFINE_SIZE_T(min_semi_space_size, 0,
               "min size of a semi-space (in MBytes), the new space consists of "
               "two semi-spaces")
@@ -2542,16 +2522,18 @@ DEFINE_SIZE_T(max_semi_space_size, 0,
 DEFINE_INT(semi_space_growth_factor, 2, "factor by which to grow the new space")
 // Set minimum semi space growth factor
 DEFINE_MIN_VALUE_IMPLICATION(semi_space_growth_factor, 2)
+DEFINE_SIZE_T(min_old_space_size, 0, "min size of the old space (in Mbytes)")
 DEFINE_SIZE_T(max_old_space_size, 0, "max size of the old space (in Mbytes)")
 DEFINE_SIZE_T(
     max_heap_size, 0,
     "max size of the heap (in Mbytes) "
     "both max_semi_space_size and max_old_space_size take precedence. "
     "All three flags cannot be specified at the same time.")
+DEFINE_REQUIREMENT(max_heap_size == 0 || max_semi_space_size == 0 ||
+                   max_old_space_size == 0)
 DEFINE_SIZE_T(initial_heap_size, 0, "initial size of the heap (in Mbytes)")
-DEFINE_SIZE_T(initial_old_space_size, 0, "initial old space size (in Mbytes)")
-DEFINE_SIZE_T(preconfigured_old_space_size, 0,
-              "preconfigured old space size (in Mbytes)")
+DEFINE_SIZE_T(initial_old_space_size, 0,
+              "initial size of the old space (in Mbytes)")
 DEFINE_BOOL(gc_global, false, "always perform global GCs")
 
 // TODO(12950): The next three flags only have an effect if
@@ -2606,14 +2588,9 @@ DEFINE_DEVELOPER_FLAG(
 
 DEFINE_INT(trace_allocation_stack_interval, -1,
            "print stack trace after <n> free-list allocations")
-DEFINE_INT(trace_duplicate_threshold_kb, 0,
-           "print duplicate objects in the heap if their size is more than "
-           "given threshold")
 DEFINE_DEVELOPER_FLAG(trace_fragmentation, "report fragmentation for old space")
 DEFINE_DEVELOPER_FLAG(trace_fragmentation_verbose,
                       "report fragmentation for old space (detailed)")
-DEFINE_DEVELOPER_FLAG(minor_ms_trace_fragmentation,
-                      "trace fragmentation after marking")
 DEFINE_DEVELOPER_FLAG(trace_evacuation, "report evacuation statistics")
 DEFINE_DEVELOPER_FLAG(trace_mutator_utilization,
                       "print mutator utilization, allocation speed, gc speed")
@@ -2628,7 +2605,6 @@ DEFINE_INT(incremental_marking_hard_trigger, 0,
 DEFINE_BOOL(incremental_marking_unified_schedule, false,
             "Use a single schedule for determining a marking schedule between "
             "JS and C++ objects.")
-DEFINE_DEVELOPER_FLAG(trace_unmapper, "Trace the unmapping")
 DEFINE_BOOL(parallel_scavenge, true, "parallel scavenge")
 DEFINE_BOOL(minor_gc_task, true, "schedule minor GC tasks")
 DEFINE_UINT(minor_gc_task_trigger, 80,
@@ -2639,12 +2615,12 @@ DEFINE_DEVELOPER_FLAG(trace_parallel_scavenge, "trace parallel scavenge")
 DEFINE_EXPERIMENTAL_FEATURE(
     cppgc_young_generation,
     "run young generation garbage collections in Oilpan")
-// CppGC young generation (enables unified young heap) is based on Minor MS.
-DEFINE_IMPLICATION(cppgc_young_generation, minor_ms)
 // Unified young generation disables the unmodified wrapper reclamation
 // optimization.
 DEFINE_NEG_IMPLICATION(cppgc_young_generation, reclaim_unmodified_wrappers)
 DEFINE_BOOL(optimize_gc_for_battery, false, "optimize GC for battery")
+DEFINE_BOOL(cppgc_decommit_free_memory, false,
+            "decommit free memory on cppgc pages during memory reducing GCs")
 #if defined(V8_ATOMIC_OBJECT_FIELD_WRITES)
 DEFINE_BOOL(concurrent_marking, true, "use concurrent marking")
 #else
@@ -3354,9 +3330,6 @@ DEFINE_BOOL(native_code_counters, DEBUG_BOOL,
 // feature-flags.h instead of here to follow the regular launch process format.
 DEFINE_BOOL_READONLY(sparkplug_plus, false,
                      "enable dynamic patching on JS baseline code")
-DEFINE_BOOL_READONLY(sparkplug_inline_smi, false,
-                     "inline the Smi fast path of embedded feedback "
-                     "operations into baseline code")
 #endif
 DEFINE_IMPLICATION(sparkplug_plus, short_builtin_calls)
 
@@ -3692,10 +3665,12 @@ DEFINE_BOOL(
 
 DEFINE_BOOL(
     hole_fuzzing, false,
-    "Fuzzers use this flag to turn DCHECKs into NOPs  and CHECK failures into "
-    "silent exits. This is useful if we want to find memory corruption "
-    "primitives with a leaked hole, where the engine is already in a weird "
-    "state")
+    "Enable hole fuzzing mode (Linux only; implies --fuzzing), for finding "
+    "memory corruption primitives with a leaked hole (see %LeakHole), where "
+    "the engine is already in a weird state. DCHECK failures are ignored; "
+    "CHECK failures, traps, and accesses to unmapped hole payloads become "
+    "non-zero exits instead of crashes.")
+DEFINE_IMPLICATION(hole_fuzzing, unmap_holes)
 
 //
 // Sandbox-related flags.
@@ -3870,10 +3845,8 @@ DEFINE_NEG_NEG_IMPLICATION(text_is_readable, partial_constant_pool)
 //
 // Minor mark sweep collector flags.
 //
-DEFINE_DEVELOPER_FLAG(trace_minor_ms_parallel_marking,
-                      "trace parallel marking for the young generation")
-DEFINE_EXPERIMENTAL_FEATURE(minor_ms, "perform young generation mark sweep GCs")
-DEFINE_IMPLICATION(minor_ms, page_promotion)
+DEFINE_BOOL_READONLY(minor_ms, false,
+                     "DEPRECATED. perform young generation mark sweep GCs")
 
 DEFINE_BOOL(concurrent_minor_ms_marking, true,
             "perform young generation marking concurrently")
@@ -3888,35 +3861,6 @@ DEFINE_BOOL_READONLY(
     black_allocated_pages, V8_ENABLE_BLACK_ALLOCATED_PAGES_BOOL,
     "allocate non-young objects during incremental marking on separate pages")
 
-#ifdef V8_ENABLE_STICKY_MARK_BITS
-#define V8_ENABLE_STICKY_MARK_BITS_BOOL true
-#if V8_ENABLE_BLACK_ALLOCATED_PAGES_BOOL
-#error "Black allocated pages are not supported with sticky mark bits"
-#endif  // V8_ENABLE_BLACK_ALLOCATED_PAGES_BOOL
-#else
-#define V8_ENABLE_STICKY_MARK_BITS_BOOL false
-#endif
-DEFINE_BOOL_READONLY(sticky_mark_bits, V8_ENABLE_STICKY_MARK_BITS_BOOL,
-                     "use sticky mark bits for separation of generations")
-DEFINE_IMPLICATION(sticky_mark_bits, minor_ms)
-// TODO(333906585): Copy mark bits and live bytes on compaction.
-DEFINE_NEG_IMPLICATION(sticky_mark_bits, compact)
-
-#ifndef DEBUG
-#define V8_MINOR_MS_CONCURRENT_MARKING_MIN_CAPACITY_DEFAULT 8
-#else
-#define V8_MINOR_MS_CONCURRENT_MARKING_MIN_CAPACITY_DEFAULT 0
-#endif
-
-DEFINE_UINT(minor_ms_min_new_space_capacity_for_concurrent_marking_mb,
-            V8_MINOR_MS_CONCURRENT_MARKING_MIN_CAPACITY_DEFAULT,
-            "min new space capacity in MBs for using young generation "
-            "concurrent marking.")
-
-DEFINE_UINT(minor_ms_concurrent_marking_trigger, 90,
-            "minor ms concurrent marking trigger in percent of the current new "
-            "space capacity")
-
 DEFINE_SIZE_T(minor_ms_min_lab_size_kb, 0,
               "override for the minimum lab size in KB to be used for new "
               "space allocations with minor ms. ")
@@ -3924,7 +3868,6 @@ DEFINE_SIZE_T(minor_ms_min_lab_size_kb, 0,
 DEFINE_BOOL(
     handle_weak_ref_weakly_in_minor_gc, true,
     "Enables weak handling of WeakRef and FinalizationRegistry in minor GCs.")
-DEFINE_NEG_IMPLICATION(minor_ms, handle_weak_ref_weakly_in_minor_gc)
 DEFINE_NEG_IMPLICATION(scavenger_precise_object_pinning,
                        handle_weak_ref_weakly_in_minor_gc)
 DEFINE_NEG_IMPLICATION(scavenger_conservative_object_pinning,

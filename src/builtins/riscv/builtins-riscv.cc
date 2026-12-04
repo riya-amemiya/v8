@@ -484,9 +484,9 @@ void Builtins::Generate_ResumeGeneratorTrampoline(MacroAssembler* masm) {
   //  -- ra : return address
   // -----------------------------------
   // Store input value into generator object.
-  __ StoreTaggedField(a0, FieldMemOperand(a1, offsetof(JSGeneratorObject,
-                                                       input_or_debug_pos_)));
-  __ RecordWriteField(a1, offsetof(JSGeneratorObject, input_or_debug_pos_), a0,
+  __ StoreTaggedField(a0,
+                      FieldMemOperand(a1, offsetof(JSGeneratorObject, input_)));
+  __ RecordWriteField(a1, offsetof(JSGeneratorObject, input_), a0,
                       kRAHasNotBeenSaved, SaveFPRegsMode::kIgnore);
   // Check that a1 is still valid, RecordWrite might have clobbered it.
   __ AssertGeneratorObject(a1);
@@ -3388,6 +3388,13 @@ void Generate_WasmDebugBreakOrTrap(MacroAssembler* masm, DebugBreakKind kind) {
     // keep the landing pad and trap handling unified.
     __ MultiPush(WasmDebugBreakFrameConstants::kPushedGpRegs);
     __ MultiPushFPU(WasmDebugBreakFrameConstants::kPushedFpRegs);
+#if V8_ENABLE_SIMD128
+    // The vector registers are a separate register file from the FPU registers
+    // (kFPAliasing == AliasingKind::kIndependent), so they must be saved
+    // independently. SaveVectorRegisters only accesses vector registers if the
+    // hardware supports SIMD, reserving the same stack space in either case.
+    __ SaveVectorRegisters(WasmDebugBreakFrameConstants::kPushedSimd128Regs);
+#endif
 
     UseScratchRegisterScope temps(masm);
     Register scratch = temps.Acquire();
@@ -3416,6 +3423,10 @@ void Generate_WasmDebugBreakOrTrap(MacroAssembler* masm, DebugBreakKind kind) {
       __ CallRuntime(Runtime::kWasmDebugBreak, 0);
 
       // Restore registers.
+#if V8_ENABLE_SIMD128
+      __ RestoreVectorRegisters(
+          WasmDebugBreakFrameConstants::kPushedSimd128Regs);
+#endif
       __ MultiPopFPU(WasmDebugBreakFrameConstants::kPushedFpRegs);
       __ MultiPop(WasmDebugBreakFrameConstants::kPushedGpRegs);
     }
@@ -4341,13 +4352,13 @@ void Builtins::Generate_WasmFXSwitch(MacroAssembler* masm) {
   __ EnterFrame(StackFrame::WASM_STACK_EXIT);
   auto regs = RegisterAllocator::WithAllocatableGeneralRegisters();
   DEFINE_REG(scratch);
-  Register tag = WasmFXSwitchDescriptor::GetRegisterParameter(0);
+  Register tag_index = WasmFXSwitchDescriptor::GetRegisterParameter(0);
   Register cont = WasmFXSwitchDescriptor::GetRegisterParameter(1);
   Register target_stack_reg = WasmFXSwitchDescriptor::GetRegisterParameter(2);
   Register arg_buffer_reg = WasmFXSwitchDescriptor::GetRegisterParameter(3);
   MemOperand sig_op(fp, 2 * kSystemPointerSize);
   Label resume;
-  DCHECK(!AreAliased(scratch, tag, cont, target_stack_reg));
+  DCHECK(!AreAliased(scratch, tag_index, cont, target_stack_reg));
   __ LoadWord(scratch, MemOperand(target_stack_reg,
                                   wasm::StackMemory::arg_buffer_offset()));
   __ Push(scratch, kContextRegister);
@@ -4355,11 +4366,11 @@ void Builtins::Generate_WasmFXSwitch(MacroAssembler* masm) {
     FrameScope scope(masm, StackFrame::MANUAL);
     DCHECK(!AreAliased(kCArgRegs[4], cont, target_stack_reg));
     DCHECK(!AreAliased(kCArgRegs[5], target_stack_reg));
-    DCHECK(!AreAliased(kCArgRegs[7], tag, cont, target_stack_reg));
+    DCHECK(!AreAliased(kCArgRegs[7], tag_index, cont, target_stack_reg));
     __ PrepareCallCFunction(9, scratch);
     // Set up arguments in reverse order to avoid overwriting source registers.
     __ Move(kCArgRegs[7], arg_buffer_reg);
-    __ Move(kCArgRegs[4], tag);
+    __ Move(kCArgRegs[4], tag_index);
     __ Move(kCArgRegs[5], cont);
     __ Move(kCArgRegs[6], target_stack_reg);
     __ LoadWord(scratch, sig_op);
@@ -4400,17 +4411,17 @@ void Builtins::Generate_WasmFXSuspend(MacroAssembler* masm) {
   __ EnterFrame(StackFrame::WASM_STACK_EXIT);
   auto regs = RegisterAllocator::WithAllocatableGeneralRegisters();
   DEFINE_REG(scratch);
-  Register tag = WasmFXSuspendDescriptor::GetRegisterParameter(0);
+  Register tag_index = WasmFXSuspendDescriptor::GetRegisterParameter(0);
   Register cont = WasmFXSuspendDescriptor::GetRegisterParameter(1);
   Register arg_buffer = WasmFXSuspendDescriptor::GetRegisterParameter(2);
   Label resume;
-  __ Push(arg_buffer, cont, kContextRegister);
+  __ Push(cont, kContextRegister);
   {
     FrameScope scope(masm, StackFrame::MANUAL);
     DCHECK(!AreAliased(kCArgRegs[4], cont, arg_buffer));
     DCHECK(!AreAliased(kCArgRegs[5], arg_buffer));
     __ PrepareCallCFunction(7, scratch);
-    __ Move(kCArgRegs[4], tag);
+    __ Move(kCArgRegs[4], tag_index);
     __ Move(kCArgRegs[5], cont);
     __ Move(kCArgRegs[6], arg_buffer);
     __ li(kCArgRegs[0], ExternalReference::isolate_address());
@@ -4422,7 +4433,7 @@ void Builtins::Generate_WasmFXSuspend(MacroAssembler* masm) {
   Register target_stack = kReturnRegister1;
   __ Move(target_stack, kReturnRegister0);
   cont = kReturnRegister0;
-  __ Pop(arg_buffer, cont, kContextRegister);
+  __ Pop(cont, kContextRegister);
 
   Label ok;
   __ Branch(&ok, ne, target_stack, Operand(zero_reg));
@@ -4432,7 +4443,7 @@ void Builtins::Generate_WasmFXSuspend(MacroAssembler* masm) {
 
   __ bind(&ok);
   DCHECK_EQ(cont, kReturnRegister0);
-  DCHECK(!AreAliased(scratch, arg_buffer, target_stack));
+  DCHECK_NE(scratch, target_stack);
   LoadJumpBuffer(masm, target_stack, true, scratch);
   __ Trap();
   __ bind(&resume);

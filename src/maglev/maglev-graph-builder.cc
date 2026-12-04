@@ -505,8 +505,7 @@ void MaglevGraphBuilder::MaglevSubGraphBuilder::EndLoop(LoopLabel* loop_label) {
   {
     BorrowParentKnownNodeAspects borrow(this);
     merge_state->MergeLoop(builder_->graph(), builder_->is_tracing(),
-                           *dummy_unit_, variable_frame_, block,
-                           builder_->GetLatestCheckpointedFrame());
+                           *dummy_unit_, variable_frame_, block);
   }
   block->set_predecessor_id(merge_state->predecessor_count() - 1);
 }
@@ -2493,6 +2492,18 @@ ReduceResult MaglevGraphBuilder::VisitCompareOperation() {
       if (TryConstantFoldUint32ComparedToZero(left, right)) {
         return ReduceResult::Done();
       }
+      if (left->is_uint32() && right->is_uint32()) {
+        if (TryConstantFoldEqual(left, right)) return ReduceResult::Done();
+        if (auto folded = reducer_.TryFoldUint32CompareOperation(kOperation,
+                                                                 left, right)) {
+          SetAccumulator(GetBooleanConstant(*folded));
+          return ReduceResult::Done();
+        }
+        SortCommute(left, right);
+        SetAccumulator(AddNewNodeNoInputConversion<Uint32Compare>({left, right},
+                                                                  kOperation));
+        return ReduceResult::Done();
+      }
       auto assumed_input_type = GetAssumedInputType(hint);
       GET_VALUE_OR_ABORT(left, GetFloat64ForToNumber(left, assumed_input_type));
       GET_VALUE_OR_ABORT(right,
@@ -2900,6 +2911,9 @@ MaybeReduceResult MaglevGraphBuilder::TrySpecializeStoreContextCell(
 ReduceResult MaglevGraphBuilder::StoreAndCacheContextSlot(
     ValueNode* context, int index, ValueNode* value, ContextMode context_mode,
     compiler::ScopeInfoRef scope_info) {
+  // Normalize aliases so stores and LoopEffects::context_slot_written stay
+  // keyed on the underlying context.
+  context = context->UnwrapAliases();
   DCHECK_IMPLIES(context_mode == ContextMode::kHasContextCells,
                  scope_info.HasContextCells());
   VariableMode mode;
@@ -4579,17 +4593,14 @@ MaybeReduceResult MaglevGraphBuilder::TryBuildPropertyLoad(
           string, BuildLoadTaggedField(lookup_start_object,
                                        offsetof(JSPrimitiveWrapper, value_),
                                        NodeType::kString));
-      return AddNewNodeNoInputConversion<StringLength>({string});
+      return AddNewNode<StringLength>({string});
     }
     case compiler::PropertyAccessInfo::kTypedArrayLength: {
       CHECK(!IsRabGsabTypedArrayElementsKind(access_info.elements_kind()));
       if (receiver != lookup_start_object) {
-        // We're accessing the TypedArray length via a prototype (a TypedArray
-        // object in the prototype chain, objects below it not having a "length"
-        // property, reading via super.length). That will throw a TypeError.
-        // This should never occur in any realistic code, so we can deopt here
-        // instead of implementing special handling for it.
-        return reducer_.EmitUnconditionalDeopt(DeoptimizeReason::kWrongMap);
+        // The getter uses the receiver, which may itself be a TypedArray.
+        // The access info only describes the lookup-start object.
+        return {};
       }
       if (!broker()->dependencies()->DependOnArrayBufferDetachingProtector()) {
         RETURN_IF_ABORT(AddNewNode<CheckTypedArrayValid>(
@@ -4885,8 +4896,9 @@ MaybeReduceResult MaglevGraphBuilder::TryBuildHomomorphicNamedAccess(
   if (is_double) {
     RETURN_IF_ABORT(BuildCheckInstanceType(result, NodeType::kHeapNumber,
                                            HEAP_NUMBER_TYPE, HEAP_NUMBER_TYPE));
-    result = AddNewNodeNoInputConversion<LoadFloat64>(
-        {result}, static_cast<int>(offsetof(HeapNumber, value_)));
+    GET_VALUE_OR_ABORT(
+        result, AddNewNode<LoadFloat64>(
+                    {result}, static_cast<int>(offsetof(HeapNumber, value_))));
   }
   return result;
 }
@@ -6465,8 +6477,8 @@ MaybeReduceResult MaglevGraphBuilder::TryBuildLoadNamedProperty(
     compiler::FeedbackSource& feedback_source,
     GenericAccessFunc&& build_generic_access) {
   const compiler::ProcessedFeedback& processed_feedback =
-      broker()->GetFeedbackForPropertyAccess(
-          feedback_source, compiler::AccessMode::kLoad, name, true);
+      broker()->GetFeedbackForPropertyAccess(feedback_source,
+                                             compiler::AccessMode::kLoad, name);
   switch (processed_feedback.kind()) {
     case compiler::ProcessedFeedback::kInsufficient:
       return reducer_.EmitUnconditionalDeopt(
@@ -9099,7 +9111,49 @@ bool CanInlineArrayResizingBuiltin(
   return true;
 }
 
+// Collects in-place Smi -> Object initial JSArray map transitions for
+// |smi_maps|, or returns empty if any map cannot be transitioned in place.
+base::SmallVector<MaglevGraphBuilder::MapTransition, 2>
+CollectArrayPushSmiToObjectTransitions(
+    compiler::JSHeapBroker* broker,
+    base::Vector<const compiler::MapRef> smi_maps) {
+  base::SmallVector<MaglevGraphBuilder::MapTransition, 2> transitions;
+  compiler::NativeContextRef native_context = broker->target_native_context();
+  for (compiler::MapRef smi_map : smi_maps) {
+    ElementsKind smi_kind = smi_map.elements_kind();
+    DCHECK(IsSmiElementsKind(smi_kind));
+    if (smi_map.is_stable() || smi_map.is_migration_target() ||
+        !smi_map.equals(
+            native_context.GetInitialJSArrayMap(broker, smi_kind))) {
+      return {};
+    }
+    ElementsKind target_kind = FastSmiToObjectElementsKind(smi_kind);
+    compiler::MapRef target_map =
+        native_context.GetInitialJSArrayMap(broker, target_kind);
+    DCHECK(IsSimpleMapChangeTransition(smi_kind, target_kind));
+    if (target_map.is_deprecated() || target_map.is_migration_target()) {
+      return {};
+    }
+    transitions.push_back(
+        MaglevGraphBuilder::MapTransition{smi_map, target_map});
+  }
+  return transitions;
+}
+
 }  // namespace
+
+ReduceResult MaglevGraphBuilder::SetJSArrayPossibleMaps(
+    ValueNode* receiver, const PossibleMaps& maps, bool any_map_is_unstable) {
+  NodeInfo* info = GetOrCreateInfoFor(receiver);
+  if (!info->SetPossibleMaps(maps, any_map_is_unstable, NodeType::kJSArray,
+                             broker(), known_node_aspects())) {
+    return reducer_.BuildAbort(AbortReason::kUnreachable);
+  }
+  if (any_map_is_unstable) {
+    known_node_aspects().MarkSideEffectsRequireInvalidation();
+  }
+  return ReduceResult::Done();
+}
 
 template <typename MapKindsT, typename IndexToElementsKindFunc,
           typename BuildKindSpecificFunc>
@@ -9122,6 +9176,23 @@ MaglevGraphBuilder::BuildJSArrayBuiltinMapSwitchOnElementsKind(
   if (make_smi_fallthrough_to_object) {
     object_case.emplace(&sub_graph, 2);
   }
+  auto enter_object_case = [&](const auto& branch_maps) -> ReduceResult {
+    DCHECK(object_case.has_value());
+    PossibleMaps narrowed;
+    bool any_unstable = false;
+    for (compiler::MapRef m : branch_maps) {
+      narrowed.insert(m, zone());
+      if (!m.is_stable()) any_unstable = true;
+    }
+    if (SetJSArrayPossibleMaps(receiver, narrowed, any_unstable)
+            .IsDoneWithAbort()) {
+      sub_graph.ReducePredecessorCount(&*object_case);
+    } else {
+      sub_graph.Goto(&*object_case);
+    }
+    return sub_graph.TrimPredecessorsAndBind(&*object_case);
+  };
+
   for (size_t kind_index = 0; kind_index < map_kinds.size(); kind_index++) {
     const auto& maps = map_kinds[kind_index];
     // Skip kinds we haven't observed.
@@ -9149,11 +9220,14 @@ MaglevGraphBuilder::BuildJSArrayBuiltinMapSwitchOnElementsKind(
         sub_graph.Bind(&*do_kind_specific_action);
       }
       if (IsObjectElementsKind(kind) && make_smi_fallthrough_to_object) {
-        DCHECK(object_case.has_value());
-        sub_graph.GotoOrTrim(&*object_case);
-        sub_graph.Bind(&*object_case);
+        if (enter_object_case(maps).IsDoneWithAbort()) {
+          DCHECK(do_return.has_value());
+          sub_graph.GotoOrTrim(&*do_return);
+          sub_graph.Bind(&check_next_map);
+          continue;
+        }
       }
-      ReduceResult result = build_kind_specific(kind);
+      ReduceResult result = build_kind_specific(kind, receiver_map);
       if (IsSmiElementsKind(kind) && make_smi_fallthrough_to_object) {
         // After building the SMI specific parts (see build_kind_specific call
         // above), jump to the beginning of the case for the object elements
@@ -9173,11 +9247,15 @@ MaglevGraphBuilder::BuildJSArrayBuiltinMapSwitchOnElementsKind(
     } else {
       DCHECK_IMPLIES(make_smi_fallthrough_to_object, !IsSmiElementsKind(kind));
       if (IsObjectElementsKind(kind) && make_smi_fallthrough_to_object) {
-        DCHECK(object_case.has_value());
-        sub_graph.GotoOrTrim(&*object_case);
-        sub_graph.Bind(&*object_case);
+        if (enter_object_case(maps).IsDoneWithAbort()) {
+          if (do_return.has_value()) {
+            sub_graph.GotoOrTrim(&*do_return);
+          }
+          continue;
+        }
       }
-      any_successful |= (!build_kind_specific(kind).IsDoneWithAbort());
+      any_successful |=
+          (!build_kind_specific(kind, receiver_map).IsDoneWithAbort());
       if (do_return.has_value()) {
         sub_graph.GotoOrTrim(&*do_return);
       }
@@ -10125,6 +10203,177 @@ MaybeReduceResult MaglevGraphBuilder::TryReduceArrayPrototypeSort(
   return receiver;
 }
 
+ReduceResult MaglevGraphBuilder::EmitArrayPushSmiToObjectTransitions(
+    ValueNode* receiver, ValueNode* receiver_map,
+    base::Vector<const MapTransition> transitions) {
+  ValueNode* current_map = receiver_map;
+  PossibleMaps target_maps;
+  bool any_map_is_unstable = false;
+  for (const MapTransition& transition : transitions) {
+    ZoneVector<compiler::MapRef> sources(zone());
+    sources.push_back(transition.source);
+    GET_VALUE_OR_ABORT(
+        current_map, AddNewNode<TransitionElementsKind>(
+                         {receiver, current_map}, sources, transition.target));
+    target_maps.insert(transition.target, zone());
+    if (transition.target.is_stable()) {
+      broker()->dependencies()->DependOnStableMap(transition.target);
+    } else {
+      any_map_is_unstable = true;
+    }
+  }
+  return SetJSArrayPossibleMaps(receiver, target_maps, any_map_is_unstable);
+}
+
+ReduceResult MaglevGraphBuilder::BuildArrayPushCheckOrTransitionSmi(
+    MaglevSubGraphBuilder& sub_graph, ValueNode* receiver,
+    ValueNode* receiver_map, CallArguments& args,
+    base::Vector<ValueNode* const> pretagged_args,
+    base::Vector<const MapTransition> transitions) {
+  if (transitions.empty()) {
+    // Fallback for non-initial Smi JSArray maps: we'll share the Object and
+    // Smi storing loop, so insert CheckSmis before falling through to the
+    // Object case.
+    for (ValueNode*& arg : args) {
+      RETURN_IF_ABORT(BuildCheckSmi(arg));
+    }
+    return ReduceResult::Done();
+  }
+
+  // Pushing a HeapNumber (and no non-Number) onto a Smi array transitions
+  // it to Double elements, which this arm can't do. Only transition to
+  // Object elements for non-Numbers and deopt on HeapNumbers.
+  bool has_definitely_non_number = false;
+  base::SmallVector<ValueNode*, 16> unknown_tagged_args;
+  for (size_t i = 0; i < args.count(); ++i) {
+    ValueNode* arg = !pretagged_args.empty() ? pretagged_args[i] : args[i];
+    NodeType raw_type = GetType(arg);
+    if (IsEmptyNodeType(raw_type)) {
+      return reducer_.BuildAbort(AbortReason::kUnreachable);
+    }
+    if (has_definitely_non_number) continue;
+    ValueNode* tagged_arg = arg;
+    if (!tagged_arg->is_tagged()) {
+      GET_VALUE_OR_ABORT(tagged_arg, GetTaggedValue(tagged_arg));
+    }
+    NodeType arg_type = GetType(tagged_arg);
+    if (IsEmptyNodeType(arg_type)) {
+      return reducer_.BuildAbort(AbortReason::kUnreachable);
+    }
+    if (NodeTypeIs(arg_type, NodeType::kSmi)) {
+      continue;
+    }
+    if (!NodeTypeCanBe(arg_type, NodeType::kNumber)) {
+      has_definitely_non_number = true;
+      continue;
+    }
+    unknown_tagged_args.push_back(tagged_arg);
+  }
+
+  if (has_definitely_non_number) {
+    return EmitArrayPushSmiToObjectTransitions(receiver, receiver_map,
+                                               transitions);
+  }
+
+  if (!unknown_tagged_args.empty()) {
+    MaglevSubGraphBuilder::Label do_transition(
+        &sub_graph, static_cast<int>(unknown_tagged_args.size()));
+    MaglevSubGraphBuilder::Label done_smi(&sub_graph, 2);
+
+    for (ValueNode* tagged_arg : unknown_tagged_args) {
+      if (!NodeTypeCanBe(GetType(tagged_arg), NodeType::kHeapNumber)) {
+        CHECK_NO_ABORT(
+            sub_graph.GotoIfFalse<BranchIfSmi>(&do_transition, {tagged_arg}));
+        continue;
+      }
+      MaglevSubGraphBuilder::Label is_smi(&sub_graph, 1);
+      CHECK_NO_ABORT(sub_graph.GotoIfTrue<BranchIfSmi>(&is_smi, {tagged_arg}));
+      ValueNode* map;
+      GET_VALUE(map, BuildLoadMap(tagged_arg));
+      CHECK_NO_ABORT(sub_graph.GotoIfFalse<BranchIfReferenceEqual>(
+          &do_transition, {map, GetConstant(broker()->heap_number_map())}));
+      USE(reducer_.EmitUnconditionalDeopt(DeoptimizeReason::kNotASmi));
+      sub_graph.Bind(&is_smi);
+    }
+    // All arguments are Smis; keep receiver's Smi elements kind.
+    sub_graph.Goto(&done_smi);
+
+    sub_graph.Bind(&do_transition);
+    if (EmitArrayPushSmiToObjectTransitions(receiver, receiver_map, transitions)
+            .IsDoneWithAbort()) {
+      sub_graph.ReducePredecessorCount(&done_smi);
+    } else {
+      sub_graph.Goto(&done_smi);
+    }
+
+    sub_graph.Bind(&done_smi);
+  }
+  return ReduceResult::Done();
+}
+
+ReduceResult MaglevGraphBuilder::BuildArrayPushImpl(ElementsKind kind,
+                                                    const ArrayPushContext& ctx,
+                                                    CallArguments& args) {
+  base::SmallVector<ValueNode*, 16> args_to_store;
+  args_to_store.reserve(args.count());
+  for (size_t i = 0; i < args.count(); ++i) {
+    ValueNode* arg = (!ctx.pretagged_args.empty() && IsObjectElementsKind(kind))
+                         ? ctx.pretagged_args[i]
+                         : args[i];
+    ValueNode* value;
+    GET_VALUE_OR_ABORT(value, ConvertForStoring(arg, kind));
+    args_to_store.push_back(value);
+
+    // Storing to object kinds don't add conversions; no extra code will be
+    // added to the smi case if it falls through the object case.
+    DCHECK_IMPLIES(IsObjectElementsKind(kind), value == arg);
+  }
+  DCHECK_EQ(args_to_store.size(), args.count());
+
+  // All inputs have the right type, we can now extend the array and write.
+  ValueNode* writable_elements_array;
+  GET_VALUE_OR_ABORT(writable_elements_array,
+                     AddNewNode<MaybeGrowFastElements>(
+                         {ctx.elements_array, ctx.receiver, ctx.last_index,
+                          ctx.elements_array_length},
+                         kind));
+  // If {MaybeGrowFastElements} doesn't deopt, then we're guaranteed at
+  // runtime that the new length fits in a Smi. {RecordType} can still abort
+  // if {new_array_length} was reused via CSE with a conflicting type (making
+  // this point unreachable).
+  RETURN_IF_ABORT(reducer_.RecordType(ctx.new_array_length, NodeType::kSmi));
+  ValueNode* new_array_length_smi;
+  GET_VALUE_OR_ABORT(new_array_length_smi,
+                     AddNewNode<UnsafeSmiTagInt32>({ctx.new_array_length}));
+  RETURN_IF_ABORT(AddNewNode<StoreTaggedFieldNoWriteBarrier>(
+      {ctx.receiver, new_array_length_smi},
+      static_cast<int>(offsetof(JSArray, length_)), StoreTaggedMode::kDefault));
+
+  for (int index = 0; index < static_cast<int>(args_to_store.size()); index++) {
+    // The element is stored at index old_length + index; don't emit an
+    // "old_length + 0" node for the first element.
+    ValueNode* store_index = ctx.old_array_length;
+    if (index != 0) {
+      GET_VALUE_OR_ABORT(store_index,
+                         AddNewNode<Int32Add>(
+                             {ctx.old_array_length, GetInt32Constant(index)}));
+    }
+
+    ValueNode* value = args_to_store[index];
+
+    // Do the store
+    if (IsDoubleElementsKind(kind)) {
+      RETURN_IF_ABORT(BuildStoreFixedDoubleArrayElement(
+          kind, writable_elements_array, store_index, value));
+    } else {
+      DCHECK(IsSmiElementsKind(kind) || IsObjectElementsKind(kind));
+      RETURN_IF_ABORT(BuildStoreFixedArrayElement(writable_elements_array,
+                                                  store_index, value));
+    }
+  }
+  return ReduceResult::Done();
+}
+
 MaybeReduceResult MaglevGraphBuilder::TryReduceArrayPrototypePush(
     compiler::JSFunctionRef target, CallArguments& args) {
   if (!CanSpeculateCall()) return {};
@@ -10196,8 +10445,34 @@ MaybeReduceResult MaglevGraphBuilder::TryReduceArrayPrototypePush(
   DCHECK_EQ(smi_index, elements_kind_to_index(HOLEY_SMI_ELEMENTS));
   int object_index = elements_kind_to_index(PACKED_ELEMENTS);
   DCHECK_EQ(object_index, elements_kind_to_index(HOLEY_ELEMENTS));
+  int double_index = elements_kind_to_index(PACKED_DOUBLE_ELEMENTS);
   bool make_smi_fallthrough_to_object =
       !map_kinds[smi_index].empty() && !map_kinds[object_index].empty();
+
+  // When falling through from Smi to Object elements, prefer transitioning
+  // initial Smi JSArray maps in place (PACKED_SMI -> PACKED, HOLEY_SMI ->
+  // HOLEY) when pushing non-Smi values instead of emitting an eager CheckSmi
+  // deopt. An eager deopt permanently sets kDisallowSpeculation on the call
+  // feedback slot, disabling inlined Array.prototype.push in both Maglev and
+  // Turbolev.
+  base::SmallVector<MapTransition, 2> smi_to_object_transitions;
+  if (make_smi_fallthrough_to_object) {
+    smi_to_object_transitions = CollectArrayPushSmiToObjectTransitions(
+        broker(), base::VectorOf(map_kinds[smi_index]));
+  }
+
+  // If there is no Double arm and we can transition Smi -> Object in place,
+  // pre-tag arguments once so the Smi arm's BranchIfSmi checks and the shared
+  // Object store path operate on the exact same tagged ValueNodes.
+  base::SmallVector<ValueNode*, 16> pretagged_args;
+  if (!smi_to_object_transitions.empty() && map_kinds[double_index].empty()) {
+    pretagged_args.reserve(args.count());
+    for (ValueNode* arg : args) {
+      ValueNode* tagged;
+      GET_VALUE_OR_ABORT(tagged, GetTaggedValue(arg));
+      pretagged_args.push_back(tagged);
+    }
+  }
 
   MaglevSubGraphBuilder sub_graph(this, 0);
 
@@ -10234,79 +10509,25 @@ MaybeReduceResult MaglevGraphBuilder::TryReduceArrayPrototypePush(
   GET_VALUE_OR_ABORT(elements_array, BuildLoadElements(receiver));
   ValueNode* elements_array_length = BuildLoadFixedArrayLength(elements_array);
 
-  auto build_array_push = [&](ElementsKind kind) {
+  ArrayPushContext push_ctx{
+      .receiver = receiver,
+      .elements_array = elements_array,
+      .elements_array_length = elements_array_length,
+      .old_array_length = old_array_length,
+      .new_array_length = new_array_length,
+      .last_index = last_index,
+      .pretagged_args = base::VectorOf(pretagged_args),
+  };
+
+  auto build_array_push = [&](ElementsKind kind, ValueNode* receiver_map) {
     // We first make sure that all inputs have the expected type, so that if we
     // need to deopt, we'll do so before writing anything to the array.
     if (make_smi_fallthrough_to_object && IsSmiElementsKind(kind)) {
-      // Usually, we rely on ConvertForStoring below to ensure that the inputs
-      // have the right type. However, when make_smi_fallthrough_to_object is
-      // true, we'll share the Object and Smi storing loop, and
-      // ConvertForStoring will be a no-op since we'll just be storing AnyTagged
-      // objects. Thus, we have to insert CheckSmis here, before falling through
-      // to the Object case.
-      for (ValueNode*& arg : args) {
-        RETURN_IF_ABORT(BuildCheckSmi(arg));
-      }
-      return ReduceResult::Done();
+      return BuildArrayPushCheckOrTransitionSmi(
+          sub_graph, receiver, receiver_map, args, push_ctx.pretagged_args,
+          base::VectorOf(smi_to_object_transitions));
     }
-
-    base::SmallVector<ValueNode*, 16> args_to_store;
-    args_to_store.reserve(args.count());
-    for (ValueNode* arg : args) {
-      ValueNode* value;
-      GET_VALUE_OR_ABORT(value, ConvertForStoring(arg, kind));
-      args_to_store.push_back(value);
-
-      // Storing to object kinds don't add conversions; no extra code will be
-      // added to the smi case if it falls through the object case.
-      DCHECK_IMPLIES(IsObjectElementsKind(kind), value == arg);
-    }
-    DCHECK_EQ(args_to_store.size(), args.count());
-
-    // All inputs have the right type, we can now extend the array and write.
-    ValueNode* writable_elements_array;
-    GET_VALUE_OR_ABORT(
-        writable_elements_array,
-        AddNewNode<MaybeGrowFastElements>(
-            {elements_array, receiver, last_index, elements_array_length},
-            kind));
-    // If {MaybeGrowFastElements} doesn't deopt, then we're guaranteed at
-    // runtime that the new length fits in a Smi. {RecordType} can still abort
-    // if {new_array_length} was reused via CSE with a conflicting type (making
-    // this point unreachable).
-    RETURN_IF_ABORT(reducer_.RecordType(new_array_length, NodeType::kSmi));
-    ValueNode* new_array_length_smi;
-    GET_VALUE_OR_ABORT(new_array_length_smi,
-                       AddNewNode<UnsafeSmiTagInt32>({new_array_length}));
-    RETURN_IF_ABORT(AddNewNode<StoreTaggedFieldNoWriteBarrier>(
-        {receiver, new_array_length_smi},
-        static_cast<int>(offsetof(JSArray, length_)),
-        StoreTaggedMode::kDefault));
-
-    for (int index = 0; index < static_cast<int>(args_to_store.size());
-         index++) {
-      // The element is stored at index old_length + index; don't emit an
-      // "old_length + 0" node for the first element.
-      ValueNode* store_index = old_array_length;
-      if (index != 0) {
-        GET_VALUE_OR_ABORT(
-            store_index,
-            AddNewNode<Int32Add>({old_array_length, GetInt32Constant(index)}));
-      }
-
-      ValueNode* value = args_to_store[index];
-
-      // Do the store
-      if (IsDoubleElementsKind(kind)) {
-        RETURN_IF_ABORT(BuildStoreFixedDoubleArrayElement(
-            kind, writable_elements_array, store_index, value));
-      } else {
-        DCHECK(IsSmiElementsKind(kind) || IsObjectElementsKind(kind));
-        RETURN_IF_ABORT(BuildStoreFixedArrayElement(writable_elements_array,
-                                                    store_index, value));
-      }
-    }
-    return ReduceResult::Done();
+    return BuildArrayPushImpl(kind, push_ctx, args);
   };
 
   RETURN_IF_ABORT(BuildJSArrayBuiltinMapSwitchOnElementsKind(
@@ -10425,7 +10646,8 @@ MaybeReduceResult MaglevGraphBuilder::TryReduceArrayPrototypePop(
                            AddNewNode<UnsafeSmiUntag>({new_array_length_smi}));
         sub_graph.set(var_new_array_length, new_array_length_smi);
 
-        auto build_array_pop = [&](ElementsKind kind) {
+        auto build_array_pop = [&](ElementsKind kind,
+                                   ValueNode* /*receiver_map*/) {
           // Handle COW if needed.
           ValueNode* writable_elements_array;
           if (IsSmiOrObjectElementsKind(kind)) {
@@ -11791,7 +12013,7 @@ MaglevGraphBuilder::TryExtractArgumentsFromElements(
                 el = GetRootConstant(RootIndex::kUndefinedValue);
               }
             }
-            return el->Unwrap();
+            return el;
           });
     }
     if (elements->map()->IsFixedDoubleArrayMap()) {
@@ -11812,7 +12034,7 @@ MaglevGraphBuilder::TryExtractArgumentsFromElements(
             } else if (el->is_holey_float64()) {
               return {};
             }
-            return el->Unwrap();
+            return el;
           });
     }
     return {};
@@ -13605,9 +13827,7 @@ ReduceResult MaglevGraphBuilder::BuildToNumberOrToNumeric(
       UNREACHABLE();
   }
 
-  FeedbackSlot slot = GetSlotOperand(0);
-  switch (broker()->GetFeedbackForBinaryOperation(
-      compiler::FeedbackSource(feedback(), slot))) {
+  switch (iterator_.GetEmbeddedOperationHint<BinaryOperationFeedback>()) {
     case BinaryOperationHint::kSignedSmall:
       RETURN_IF_ABORT(BuildCheckSmi(value));
       break;
@@ -14839,8 +15059,7 @@ ReduceResult MaglevGraphBuilder::VisitJumpLoop() {
       // Let's see if we can finish this loop without peeling it.
       if (!merge_states_[target]->AsLoopHeader()->TryMergeLoop(
               broker(), graph(), is_tracing(), *compilation_unit(),
-              current_interpreter_frame_, FinishLoopBlock,
-              GetLatestCheckpointedFrame())) {
+              current_interpreter_frame_, FinishLoopBlock)) {
         merge_states_[target]->MergeDeadLoop(*compilation_unit());
       }
       if (is_loop_effect_tracking_enabled()) {
@@ -14851,7 +15070,7 @@ ReduceResult MaglevGraphBuilder::VisitJumpLoop() {
     BasicBlock* block = FinishLoopBlock();
     merge_states_[target]->AsLoopHeader()->MergeLoop(
         graph(), is_tracing(), *compilation_unit(), current_interpreter_frame_,
-        block, GetLatestCheckpointedFrame());
+        block);
     block->set_predecessor_id(merge_states_[target]->predecessor_count() - 1);
     if (is_peeled_loop) {
       DCHECK(!in_peeled_iteration());
@@ -15170,16 +15389,24 @@ MaglevGraphBuilder::BranchResult MaglevGraphBuilder::BuildBranchIfRootConstant(
       return BuildBranchIfReferenceEqual(
           builder, node->Cast<TaggedNotEqual>()->LeftInput().node(),
           node->Cast<TaggedNotEqual>()->RightInput().node());
-    case Opcode::kInt32Compare:
+    case Opcode::kInt32Compare: {
+      auto* compare = node->Cast<Int32Compare>();
       return builder.template Build<BranchIfInt32Compare>(
-          {node->Cast<Int32Compare>()->LeftInput().node(),
-           node->Cast<Int32Compare>()->RightInput().node()},
-          node->Cast<Int32Compare>()->operation());
-    case Opcode::kFloat64Compare:
+          {compare->LeftInput().node(), compare->RightInput().node()},
+          compare->operation());
+    }
+    case Opcode::kUint32Compare: {
+      auto* compare = node->Cast<Uint32Compare>();
+      return BuildBranchIfUint32Compare(builder, compare->operation(),
+                                        compare->LeftInput().node(),
+                                        compare->RightInput().node());
+    }
+    case Opcode::kFloat64Compare: {
+      auto* compare = node->Cast<Float64Compare>();
       return builder.template Build<BranchIfFloat64Compare>(
-          {node->Cast<Float64Compare>()->LeftInput().node(),
-           node->Cast<Float64Compare>()->RightInput().node()},
-          node->Cast<Float64Compare>()->operation());
+          {compare->LeftInput().node(), compare->RightInput().node()},
+          compare->operation());
+    }
     case Opcode::kInt32ToBoolean:
       if (node->Cast<Int32ToBoolean>()->flip()) {
         builder.SwapTargets();
@@ -15192,6 +15419,12 @@ MaglevGraphBuilder::BranchResult MaglevGraphBuilder::BuildBranchIfRootConstant(
       }
       return builder.template Build<BranchIfIntPtrToBooleanTrue>(
           {node->Cast<IntPtrToBoolean>()->ValueInput().node()});
+    case Opcode::kFloat64IsNan:
+      if (node->Cast<Float64IsNan>()->flip()) {
+        builder.SwapTargets();
+      }
+      return builder.template Build<BranchIfFloat64IsNan>(
+          {node->Cast<Float64IsNan>()->ValueInput().node()});
     case Opcode::kFloat64ToBoolean:
       if (node->Cast<Float64ToBoolean>()->flip()) {
         builder.SwapTargets();
@@ -15789,6 +16022,7 @@ ReduceResult MaglevGraphBuilder::VisitThrowIfNotSuperConstructor() {
 ReduceResult MaglevGraphBuilder::VisitSwitchOnGeneratorState() {
   // SwitchOnGeneratorState <generator> <table_start> <table_length>
   // It should be the first bytecode in the bytecode array.
+  static_assert(interpreter::Bytecodes::kSwitchOnGeneratorStateIsFirstBytecode);
   DCHECK_EQ(iterator_.current_offset(), 0);
   int generator_prologue_block_offset = 1;
   DCHECK_LT(generator_prologue_block_offset, next_offset());
@@ -15914,9 +16148,6 @@ ReduceResult MaglevGraphBuilder::VisitSuspendGenerator() {
     return reducer_.BuildAbort(AbortReason::kUnreachable);
   }
 
-  int debug_pos_offset = iterator_.current_offset() +
-                         (BytecodeArray::kHeaderSize - kHeapObjectTag);
-
   // Slot layout is all parameters followed by all registers. Unassigned
   // parameters and dead registers already hold the right value in the
   // generator object, so they are passed as optimized out.
@@ -15939,6 +16170,14 @@ ReduceResult MaglevGraphBuilder::VisitSuspendGenerator() {
     if (!liveness->RegisterIsLive(reg.index())) {
       return GetRootConstant(RootIndex::kOptimizedOut);
     }
+    // The generator register holds the generator itself, which the initial
+    // yield stored and which is never reassigned.
+    // LINT.IfChange(SkipGeneratorRegisterStore)
+    if (suspend_id != 0 && can_skip_generator_register_ &&
+        reg == iterator_.GetRegisterOperand(0)) {
+      return GetRootConstant(RootIndex::kOptimizedOut);
+    }
+    // LINT.ThenChange(:SkipGeneratorRegisterRestore)
     return GetTaggedValue(reg);
   };
 
@@ -15952,7 +16191,7 @@ ReduceResult MaglevGraphBuilder::VisitSuspendGenerator() {
         }
         return ReduceResult::Done();
       },
-      context, generator, suspend_id, debug_pos_offset));
+      context, generator, suspend_id));
 
   if (is_inline()) {
     // All inlined function returns instead jump to one past the end of the
@@ -16008,6 +16247,8 @@ void MaglevGraphBuilder::AnalyzeResumableFunction() {
       IsGeneratorFunction(shared.kind()) && !is_inline() &&
       !compilation_unit_->is_osr() && !scope_info.SloppyEvalCanExtendVars() &&
       !scope_info.HasContextExtensionSlot();
+  can_skip_generator_register_ = can_skip_unassigned_param_stores_ &&
+                                 !IsAsyncGeneratorFunction(shared.kind());
 }
 
 ReduceResult MaglevGraphBuilder::VisitResumeGenerator() {
@@ -16043,8 +16284,20 @@ ReduceResult MaglevGraphBuilder::VisitResumeGenerator() {
   const compiler::BytecodeLivenessState* liveness =
       GetOutLivenessFor(next_offset());
   RootConstant* stale = GetRootConstant(RootIndex::kStaleRegister);
+  // The generator register already holds the generator object.
+  const interpreter::Register generator_register =
+      iterator_.GetRegisterOperand(0);
   for (int i = 0; i < registers.register_count(); ++i) {
     interpreter::Register reg = registers[i];
+    // Mirrors the store skipped in VisitSuspendGenerator. Async functions and
+    // async generators still restore it because keeping the incoming generator
+    // register live across their builtin calls causes an entry spill and
+    // reload.
+    // LINT.IfChange(SkipGeneratorRegisterRestore)
+    if (reg == generator_register && can_skip_generator_register_) {
+      continue;
+    }
+    // LINT.ThenChange(:SkipGeneratorRegisterStore)
     if (liveness->RegisterIsLive(reg.index())) {
       int array_index = parameter_count_without_receiver() + i;
       ValueNode* value;
@@ -16056,8 +16309,18 @@ ReduceResult MaglevGraphBuilder::VisitResumeGenerator() {
       }
     }
   }
-  return SetAccumulator(BuildLoadTaggedField(
-      generator, offsetof(JSGeneratorObject, input_or_debug_pos_)));
+  // Destructively load and clear input_ so it is not kept alive artificially.
+  // Sound because BuildStoreTaggedFieldNoWriteBarrier invalidates the cached
+  // checkpointed frame and nothing remaining in VisitResumeGenerator can deopt.
+  ValueNode* input;
+  GET_VALUE_OR_ABORT(
+      input,
+      BuildLoadTaggedField(generator, offsetof(JSGeneratorObject, input_)));
+  RETURN_IF_ABORT(BuildStoreTaggedFieldNoWriteBarrier(
+      generator, GetRootConstant(RootIndex::kUndefinedValue),
+      offsetof(JSGeneratorObject, input_), StoreTaggedMode::kDefault));
+  SetAccumulator(input);
+  return ReduceResult::Done();
 }
 
 MaybeReduceResult MaglevGraphBuilder::TryReduceGetIterator(
@@ -16215,7 +16478,7 @@ MaybeReduceResult MaglevGraphBuilder::TryReduceArrayIteratorForOfNext(
   const compiler::ProcessedFeedback& iterated_feedback =
       broker()->GetFeedbackForPropertyAccess(iterated_object_feedback,
                                              compiler::AccessMode::kLoad,
-                                             broker()->iterator_symbol(), true);
+                                             broker()->iterator_symbol());
   if (iterated_feedback.kind() != compiler::ProcessedFeedback::kNamedAccess) {
     return {};
   }

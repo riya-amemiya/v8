@@ -9,6 +9,7 @@
 #include "src/ast/ast.h"
 #include "src/ast/scopes.h"
 #include "src/base/strong-alias.h"
+#include "src/base/synchronization-point-support.h"
 #include "src/codegen/compiler.h"
 #include "src/codegen/optimized-compilation-info.h"
 #include "src/common/globals.h"
@@ -69,6 +70,11 @@ SharedFunctionInfo::SharedFunctionInfo(const AllocationWitness& witness,
     : HeapObject(witness.roots().shared_function_info_map()),
       untrusted_function_data_(Smi::FromEnum(Builtin::kIllegal)),
       name_or_scope_info_(kNoSharedNameSentinel),
+      script_(witness, other->script(kAcquireLoad)),
+      length_(other->length()),
+      formal_parameter_count_(other->formal_parameter_count()),
+      function_token_offset_(other->function_token_offset()),
+      function_literal_id_(other->function_literal_id(kRelaxedLoad)),
       unique_id_(unique_id) {
   CopyFrom(other, isolate);
 }
@@ -147,7 +153,7 @@ SharedFunctionInfo::ScriptIterator::ScriptIterator(Handle<WeakFixedArray> infos)
     : infos_(infos), index_(0) {}
 
 Tagged<SharedFunctionInfo> SharedFunctionInfo::ScriptIterator::Next() {
-  const uint32_t infos_len = infos_->ulength().value();
+  const uint32_t infos_len = infos_->length().value();
   while (index_ < infos_len) {
     Tagged<MaybeObject> raw = infos_->get(index_++);
     Tagged<HeapObject> heap_object;
@@ -190,7 +196,7 @@ void SharedFunctionInfo::SetScript(IsolateForSandbox isolate,
     Tagged<WeakFixedArray> list = script->infos();
 #ifdef DEBUG
     DCHECK_LT(static_cast<uint32_t>(function_literal_id),
-              list->ulength().value());
+              list->length().value());
     Tagged<MaybeObject> maybe_object = list->get(function_literal_id);
     Tagged<HeapObject> heap_object;
     if (maybe_object.GetHeapObjectIfWeak(&heap_object)) {
@@ -210,7 +216,7 @@ void SharedFunctionInfo::SetScript(IsolateForSandbox isolate,
     Tagged<WeakFixedArray> list = old_script->infos();
 #ifdef DEBUG
     DCHECK_LT(static_cast<uint32_t>(function_literal_id),
-              list->ulength().value());
+              list->length().value());
     Tagged<MaybeObject> maybe_object = list->get(function_literal_id);
     Tagged<HeapObject> heap_object;
     if (maybe_object.GetHeapObjectIfWeak(&heap_object)) {
@@ -226,21 +232,25 @@ void SharedFunctionInfo::SetScript(IsolateForSandbox isolate,
 
 void SharedFunctionInfo::CopyFrom(Tagged<SharedFunctionInfo> other,
                                   IsolateForSandbox isolate) {
+  // Immutable identity fields must already match (except script_ and
+  // unique_id_, which belong to `this` when merging compiled data from another
+  // Script). Never overwrite them on a live SharedFunctionInfo: concurrent
+  // compiler threads (e.g. JSHeapBroker) read fields such as
+  // formal_parameter_count_ and unique_id_ off-thread.
+  CHECK_EQ(length(), other->length());
+  CHECK_EQ(formal_parameter_count(), other->formal_parameter_count());
+  CHECK_EQ(function_token_offset(), other->function_token_offset());
+  CHECK_EQ(function_literal_id(kRelaxedLoad),
+           other->function_literal_id(kRelaxedLoad));
+
   set_name_or_scope_info(other->name_or_scope_info(kAcquireLoad),
                          kReleaseStore);
 
   outer_scope_info_or_feedback_metadata_.Release_Store(
       this, other->raw_outer_scope_info_or_feedback_metadata(kAcquireLoad));
-  set_script(other->script(kAcquireLoad), kReleaseStore);
-
-  set_length(other->length());
-  set_formal_parameter_count(other->formal_parameter_count());
-  set_function_token_offset(other->function_token_offset());
   set_expected_nof_properties(other->expected_nof_properties());
   set_flags2(other->flags2());
   set_flags(other->flags(kRelaxedLoad), kRelaxedStore);
-  set_function_literal_id(other->function_literal_id(kRelaxedLoad),
-                          kRelaxedStore);
   set_age(0);
   set_feedback_slot(other->feedback_slot());
 
@@ -253,14 +263,22 @@ void SharedFunctionInfo::CopyFrom(Tagged<SharedFunctionInfo> other,
     SetUntrustedData(other->GetUntrustedData());
   }
 #if DEBUG
-  // This should now be byte-for-byte identical to the input except for the
-  // unique id (never copied) and the age (could be reset concurrently).
-  static_assert(offsetof(SharedFunctionInfo, unique_id_) + sizeof(unique_id_) ==
-                offsetof(SharedFunctionInfo, age_));
+  // Every field except script_, unique_id_, and age_ (which could be reset
+  // concurrently) should now be byte-for-byte identical to `other`.
   DCHECK_EQ(memcmp(reinterpret_cast<void*>(address()),
                    reinterpret_cast<void*>(other.address()),
-                   offsetof(SharedFunctionInfo, unique_id_)),
+                   offsetof(SharedFunctionInfo, script_)),
             0);
+  static_assert(sizeof(script_) == kTaggedSize);
+  constexpr Address kPastScriptOffset =
+      offsetof(SharedFunctionInfo, script_) + kTaggedSize;
+  DCHECK_EQ(
+      memcmp(reinterpret_cast<void*>(address() + kPastScriptOffset),
+             reinterpret_cast<void*>(other.address() + kPastScriptOffset),
+             offsetof(SharedFunctionInfo, unique_id_) - kPastScriptOffset),
+      0);
+  static_assert(offsetof(SharedFunctionInfo, unique_id_) + sizeof(unique_id_) ==
+                offsetof(SharedFunctionInfo, age_));
   constexpr Address kPastAgeOffset =
       offsetof(SharedFunctionInfo, age_) + SharedFunctionInfo::kAgeSize;
   DCHECK_EQ(memcmp(reinterpret_cast<void*>(address() + kPastAgeOffset),
@@ -470,7 +488,7 @@ Handle<Object> SharedFunctionInfo::GetSourceCodeHarmony(
   builder.AppendCharacter('(');
   DirectHandle<FixedArray> args(
       Cast<Script>(shared->script())->wrapped_arguments(), isolate);
-  const uint32_t argc = args->ulength().value();
+  const uint32_t argc = args->length().value();
   for (uint32_t i = 0; i < argc; i++) {
     if (i > 0) builder.AppendCStringLiteral(", ");
     builder.AppendString(
@@ -730,6 +748,7 @@ int SharedFunctionInfo::StartPosition() const {
   }
   IsolateForSandbox isolate = GetCurrentIsolateForSandbox();
   if (HasUncompiledData(isolate)) {
+    SYNCHRONIZATION_POINT_TEST_ONLY("BeforeUncompiledDataInStartPosition");
     // Works with or without scope.
     return uncompiled_data(isolate)->start_position();
   }

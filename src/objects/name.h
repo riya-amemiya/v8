@@ -209,8 +209,6 @@ V8_OBJECT class Name : public PrimitiveHeapObject {
     BIT_FIELD_GROUP_ACCESSORS(array_index_value, ArrayIndexValueBits)
     BIT_FIELD_GROUP_ACCESSORS(array_index_length, ArrayIndexLengthBits)
   };
-  // TODO(jgruber): Remove these aliases after migrating callers to Hash.
-  using HashBits = Hash::HashBits;
 
   static constexpr int kHashNotComputedMask = 1;
   // Value of empty hash field indicating that the hash is not computed.
@@ -268,7 +266,6 @@ V8_OBJECT class Name : public PrimitiveHeapObject {
   friend class Serializer;
   friend class CodeStubAssembler;
   friend class StringBuiltinsAssembler;
-  friend class SandboxTesting;
   friend class maglev::MaglevGraphBuilder;
   template <typename BaseT>
   friend class maglev::MaglevReducer;

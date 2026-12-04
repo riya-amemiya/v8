@@ -2594,7 +2594,9 @@ void LiftoffAssembler::emit_f64x2_splat(LiftoffRegister dst,
 
 void LiftoffAssembler::emit_f32x4_splat(LiftoffRegister dst,
                                         LiftoffRegister src) {
-  F32x4Splat(dst.simd128(), src.fp(), kScratchDoubleReg, r0);
+  UseScratchRegisterScope temps(this);
+  Register scratch = temps.Acquire();
+  F32x4Splat(dst.simd128(), src.fp(), kScratchDoubleReg, scratch);
 }
 
 void LiftoffAssembler::emit_i64x2_splat(LiftoffRegister dst,
@@ -2673,16 +2675,20 @@ void LiftoffAssembler::emit_f64x2_replace_lane(LiftoffRegister dst,
                                                LiftoffRegister src1,
                                                LiftoffRegister src2,
                                                uint8_t imm_lane_idx) {
-  F64x2ReplaceLane(dst.simd128(), src1.simd128(), src2.fp(), imm_lane_idx, r0,
-                   kScratchSimd128Reg);
+  UseScratchRegisterScope temps(this);
+  Register scratch = temps.Acquire();
+  F64x2ReplaceLane(dst.simd128(), src1.simd128(), src2.fp(), imm_lane_idx,
+                   scratch, kScratchSimd128Reg);
 }
 
 void LiftoffAssembler::emit_f32x4_replace_lane(LiftoffRegister dst,
                                                LiftoffRegister src1,
                                                LiftoffRegister src2,
                                                uint8_t imm_lane_idx) {
-  F32x4ReplaceLane(dst.simd128(), src1.simd128(), src2.fp(), imm_lane_idx, r0,
-                   kScratchDoubleReg, kScratchSimd128Reg);
+  UseScratchRegisterScope temps(this);
+  Register scratch = temps.Acquire();
+  F32x4ReplaceLane(dst.simd128(), src1.simd128(), src2.fp(), imm_lane_idx,
+                   scratch, kScratchDoubleReg, kScratchSimd128Reg);
 }
 
 void LiftoffAssembler::emit_i64x2_replace_lane(LiftoffRegister dst,
@@ -2722,8 +2728,9 @@ void LiftoffAssembler::emit_i64x2_mul(LiftoffRegister dst, LiftoffRegister lhs,
   UseScratchRegisterScope temps(this);
   Register scratch1 = temps.Acquire();
   Register scratch2 = temps.Acquire();
-  I64x2Mul(dst.simd128(), lhs.simd128(), rhs.simd128(), scratch1, r0, scratch2,
-           kScratchSimd128Reg);
+  Register scratch3 = temps.Acquire();
+  I64x2Mul(dst.simd128(), lhs.simd128(), rhs.simd128(), scratch1, scratch2,
+           scratch3, kScratchSimd128Reg);
 }
 
 void LiftoffAssembler::emit_f64x2_min(LiftoffRegister dst, LiftoffRegister lhs,
@@ -2876,7 +2883,10 @@ void LiftoffAssembler::emit_s128_relaxed_laneselect(LiftoffRegister dst,
 
 void LiftoffAssembler::emit_f64x2_convert_low_i32x4_u(LiftoffRegister dst,
                                                       LiftoffRegister src) {
-  F64x2ConvertLowI32x4U(dst.simd128(), src.simd128(), r0, kScratchSimd128Reg);
+  UseScratchRegisterScope temps(this);
+  Register scratch = temps.Acquire();
+  F64x2ConvertLowI32x4U(dst.simd128(), src.simd128(), scratch,
+                        kScratchSimd128Reg);
 }
 
 void LiftoffAssembler::emit_i64x2_bitmask(LiftoffRegister dst,
@@ -2904,7 +2914,9 @@ void LiftoffAssembler::emit_i32x4_bitmask(LiftoffRegister dst,
 
 void LiftoffAssembler::emit_i16x8_bitmask(LiftoffRegister dst,
                                           LiftoffRegister src) {
-  I16x8BitMask(dst.gp(), src.simd128(), r0, kScratchSimd128Reg);
+  UseScratchRegisterScope temps(this);
+  Register scratch = temps.Acquire();
+  I16x8BitMask(dst.gp(), src.simd128(), scratch, kScratchSimd128Reg);
 }
 
 void LiftoffAssembler::emit_i32x4_dot_i8x16_i7x16_add_s(LiftoffRegister dst,
@@ -2984,7 +2996,10 @@ void LiftoffAssembler::emit_i16x8_uconvert_i8x16_low(LiftoffRegister dst,
 
 void LiftoffAssembler::emit_i16x8_uconvert_i8x16_high(LiftoffRegister dst,
                                                       LiftoffRegister src) {
-  I16x8UConvertI8x16High(dst.simd128(), src.simd128(), r0, kScratchSimd128Reg);
+  UseScratchRegisterScope temps(this);
+  Register scratch = temps.Acquire();
+  I16x8UConvertI8x16High(dst.simd128(), src.simd128(), scratch,
+                         kScratchSimd128Reg);
 }
 
 void LiftoffAssembler::emit_i32x4_uconvert_i16x8_low(LiftoffRegister dst,

@@ -15,10 +15,13 @@
 #include "experimental/redline/generators/codegen.h"
 #include "experimental/redline/generators/generator.h"
 #include "experimental/redline/generators/members.h"
+#include "experimental/redline/generators/module_generators.h"
 #include "experimental/redline/generators/shapes_generators.h"
 #include "experimental/redline/generators/typing_generators.h"
+#include "experimental/redline/generators/v8_wasm_generator.h"
 #include "experimental/redline/generators/values_generators.h"
 #include "experimental/redline/generators/wasm_module.h"
+#include "experimental/redline/wasm/v8_random_module.h"
 
 namespace redline {
 
@@ -58,6 +61,10 @@ bool Generator::Applicable(const GenContext& ctx) const {
     return false;
   }
   if ((requirements_ & kNeedsPrivate) && s.private_names.empty()) {
+    return false;
+  }
+  if ((requirements_ & kNeedsV8WasmRandomFuzzer) &&
+      !wasm::HasV8RandomModuleGenerator()) {
     return false;
   }
   // Member generators run only at a member slot of their kind, and only
@@ -460,12 +467,7 @@ GEN(WasmModule) {
   WasmModule m = RandomWasmModule(r);
 
   // Build `Uint8Array` with the WebAssembly module bytes.
-  std::vector<Expression*> byte_exprs;
-  byte_exprs.reserve(m.bytes.size());
-  for (uint8_t b : m.bytes) {
-    byte_exprs.push_back(mk::Num(t, b));
-  }
-  Expression* arr = mk::Array(t, std::move(byte_exprs));
+  Expression* arr = mk::WasmBytes(t, std::move(m.bytes));
   Expression* typed_arr = mk::New(t, mk::Id(t, "Uint8Array"), {arr});
 
   std::string_view bytes_name = ctx.builder.FreshName("bytes");
@@ -7166,6 +7168,8 @@ std::unique_ptr<GeneratorSet> GeneratorSet::CreateDefault() {
   add("WasmModule",
       "WebAssembly module from building blocks, instantiated and called", 0,
       kNoRequirement, GenWasmModule);
+  add("V8WasmModule", "WebAssembly module from V8's random module generator", 0,
+      kNeedsV8WasmRandomFuzzer, GenV8WasmModule);
   add("Iteration", "Array.from / [...x] / Object.keys", 1, kNoRequirement,
       GenIteration);
   add("DiscoveredApi", "new X()/X.m()/ns.f() for builtins the target reported",
@@ -7297,6 +7301,9 @@ std::unique_ptr<GeneratorSet> GeneratorSet::CreateDefault() {
   for (const ShapesGenerator& g : TemplateGenerators()) {
     add(g.name, g.description, g.weight, g.requirements, g.fn);
   }
+  add("DynamicImport",
+      "dynamic import() / import.defer() with inline data URL or bundle target",
+      0.0, kNoRequirement, GenDynamicImport);
   std::string error;
   if (!set->SetSelector(
           std::make_unique<WeightedSelector<Generator>>(

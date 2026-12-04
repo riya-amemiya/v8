@@ -5,51 +5,16 @@
 #ifndef V8_HEAP_HEAP_VERIFIER_H_
 #define V8_HEAP_HEAP_VERIFIER_H_
 
-#include <vector>
-
 #include "src/common/globals.h"
 #include "src/flags/flags.h"
-#include "src/handles/handles.h"
 #include "src/objects/map.h"
 
 namespace v8 {
 namespace internal {
 
 class Heap;
-class HeapVerification;
-class LocalHeap;
 class BasePage;
 class ReadOnlyHeap;
-
-#ifdef VERIFY_HEAP
-class V8_NODISCARD V8_EXPORT_PRIVATE PendingObjectVerifyScope final {
-  V8_STACK_ALLOCATED();
-
- public:
-  PendingObjectVerifyScope();
-  ~PendingObjectVerifyScope();
-  PendingObjectVerifyScope(const PendingObjectVerifyScope&) = delete;
-  PendingObjectVerifyScope& operator=(const PendingObjectVerifyScope&) = delete;
-
-  void Add(Handle<HeapObject> object);
-
- private:
-  friend class HeapVerification;
-  LocalHeap* local_heap_ = nullptr;
-  std::vector<Handle<HeapObject>> objects_;
-};
-#else
-class V8_NODISCARD PendingObjectVerifyScope final {
-  V8_STACK_ALLOCATED();
-
- public:
-  PendingObjectVerifyScope() {}
-  PendingObjectVerifyScope(const PendingObjectVerifyScope&) = delete;
-  PendingObjectVerifyScope& operator=(const PendingObjectVerifyScope&) = delete;
-
-  void Add(Handle<HeapObject>) {}
-};
-#endif  // VERIFY_HEAP
 
 // Interface for verifying spaces in the heap.
 class SpaceVerificationVisitor {
@@ -69,9 +34,17 @@ class SpaceVerificationVisitor {
 
 class HeapVerifier final {
  public:
+  enum class Mode {
+    // Verifies invariants that hold before or after any GC.
+    kDefault,
+    // Additionally verifies invariants that only hold after a full GC.
+    kAfterFullGC,
+  };
+
 #ifdef VERIFY_HEAP
   // Verify the heap is in its normal state before or after a GC.
-  V8_EXPORT_PRIVATE static void VerifyHeap(Heap* heap);
+  V8_EXPORT_PRIVATE static void VerifyHeap(Heap* heap,
+                                           Mode mode = Mode::kDefault);
 
   // Verify the read-only heap after all read-only heap objects have been
   // created.
@@ -97,7 +70,7 @@ class HeapVerifier final {
                                            Tagged<HeapObject> object);
 
 #else
-  static void VerifyHeap(Heap* heap) {}
+  static void VerifyHeap(Heap* heap, Mode mode = Mode::kDefault) {}
   static void VerifyReadOnlyHeap(Heap* heap) {}
   static void VerifySharedHeap(Heap* heap, Isolate* initiator) {}
   static void VerifyRememberedSetFor(Heap* heap, Tagged<HeapObject> object) {}
@@ -109,9 +82,10 @@ class HeapVerifier final {
                                                 Tagged<HeapObject> object) {}
 #endif
 
-  V8_INLINE static void VerifyHeapIfEnabled(Heap* heap) {
+  V8_INLINE static void VerifyHeapIfEnabled(Heap* heap,
+                                            Mode mode = Mode::kDefault) {
     if (v8_flags.verify_heap) {
-      VerifyHeap(heap);
+      VerifyHeap(heap, mode);
     }
   }
 

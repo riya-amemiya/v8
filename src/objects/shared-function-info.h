@@ -418,10 +418,12 @@ V8_OBJECT class SharedFunctionInfo : public HeapObject {
                                    int function_literal_id,
                                    bool reset_preparsed_scope_data = true);
 
-  // Copy the data from another SharedFunctionInfo. Used for copying data into
-  // and out of a placeholder SharedFunctionInfo, for off-thread compilation
-  // which is not allowed to touch a main-thread-visible SharedFunctionInfo.
-  // The unique id is not copied.
+  // Copy compiled data from another SharedFunctionInfo onto `this`, preserving
+  // `script_` and `unique_id_`. Immutable identity fields (`length_`,
+  // `formal_parameter_count_`, `function_token_offset_`, and
+  // `function_literal_id_`) must already match. Used when cloning for
+  // off-thread compilation or installing merged/compiled data onto an existing
+  // main-thread SharedFunctionInfo.
   V8_EXPORT_PRIVATE void CopyFrom(Tagged<SharedFunctionInfo> other,
                                   IsolateForSandbox isolate);
 
@@ -470,7 +472,19 @@ V8_OBJECT class SharedFunctionInfo : public HeapObject {
   // Get the outer scope info whether this function is compiled or not.
   inline bool HasOuterScopeInfo() const;
   inline Tagged<ScopeInfo> GetOuterScopeInfo() const;
-  inline Tagged<ScopeInfo> TryGetScopeInfoForMerge() const;
+  enum class MergeScopeInfoKind {
+    kOwn,
+    kOuter,
+    kEmpty,
+  };
+  // Concurrently-safe read of the own ScopeInfo (setting `*kind` to kOwn) or
+  // outer ScopeInfo (if uncompiled without own ScopeInfo, setting `*kind` to
+  // kOuter) for background merging. Re-reads and returns the newly installed
+  // own ScopeInfo if a concurrent compile overwrites raw outer scope info with
+  // FeedbackMetadata, and returns empty_scope_info (setting `*kind` to kEmpty)
+  // only if neither is present.
+  inline Tagged<ScopeInfo> TryGetScopeInfoForMerge(
+      MergeScopeInfoKind* kind) const;
   inline Tagged<ScopeInfo> TryGetOuterScopeInfo() const;
 
   // [feedback metadata] Metadata template for feedback vectors of instances of

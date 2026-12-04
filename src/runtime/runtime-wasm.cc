@@ -649,6 +649,20 @@ RUNTIME_FUNCTION(Runtime_WasmTriggerTierUp) {
           wasm::defined_function_index(trusted_data->module(), func_index);
       trusted_data->tiering_budget_array()[array_index].store(
           v8_flags.wasm_tiering_budget, std::memory_order_relaxed);
+    } else if (trusted_data->native_module()->HasCodeWithTier(
+                   func_index, wasm::ExecutionTier::kTurbofan)) {
+      // This Liftoff activation outlived the publication of top-tier code
+      // (e.g. an interpreter loop). It only needs to come back for
+      // interrupts (dynamic tiering omits loop stack checks), so refill a
+      // larger budget instead of requesting tier-up again.
+      constexpr int64_t kStaleLiftoffBudgetFactor = 16;
+      uint32_t budget = static_cast<uint32_t>(
+          std::min(int64_t{kMaxInt},
+                   kStaleLiftoffBudgetFactor * v8_flags.wasm_tiering_budget));
+      int array_index =
+          wasm::defined_function_index(trusted_data->module(), func_index);
+      trusted_data->tiering_budget_array()[array_index].store(
+          budget, std::memory_order_relaxed);
     } else {
       wasm::TriggerTierUp(isolate, trusted_data, func_index);
     }
@@ -869,7 +883,7 @@ RUNTIME_FUNCTION(Runtime_WasmFunctionTableGet) {
       TrustedCast<WasmTrustedInstanceData>(args[0]);
   uint32_t table_index = args.positive_smi_value_at(1);
   uint32_t entry_index = args.positive_smi_value_at(2);
-  DCHECK_LT(table_index, trusted_instance_data->tables()->ulength().value());
+  DCHECK_LT(table_index, trusted_instance_data->tables()->length().value());
   auto table = direct_handle(
       Cast<WasmTableObject>(trusted_instance_data->tables()->get(table_index)),
       isolate);
@@ -892,7 +906,7 @@ RUNTIME_FUNCTION(Runtime_WasmFunctionTableSet) {
   uint32_t table_index = args.positive_smi_value_at(1);
   uint32_t entry_index = args.positive_smi_value_at(2);
   DirectHandle<Object> element(args[3], isolate);
-  DCHECK_LT(table_index, trusted_instance_data->tables()->ulength().value());
+  DCHECK_LT(table_index, trusted_instance_data->tables()->length().value());
   auto table = direct_handle(
       Cast<WasmTableObject>(trusted_instance_data->tables()->get(table_index)),
       isolate);
@@ -1241,9 +1255,9 @@ RUNTIME_FUNCTION(Runtime_WasmArrayNewSegment) {
     // If the segment is initialized in the instance, we have to get its length
     // from there, as it might have been dropped. If the segment is
     // uninitialized, we need to fetch its length from the module.
-    uint32_t segment_length =
+    const uint32_t segment_length =
         IsFixedArray(*elem_segment_raw)
-            ? Cast<FixedArray>(elem_segment_raw)->ulength().value()
+            ? Cast<FixedArray>(elem_segment_raw)->length().value()
             : module_elem_segment->element_count;
     if (!base::IsInBounds<size_t>(offset, length, segment_length)) {
       return ThrowWasmError(
@@ -1311,9 +1325,9 @@ DISABLE_TSAN Tagged<Object> WasmArrayInitSegmentImpl(
     // If the segment is initialized in the instance, we have to get its length
     // from there, as it might have been dropped. If the segment is
     // uninitialized, we need to fetch its length from the module.
-    uint32_t segment_length =
+    const uint32_t segment_length =
         IsFixedArray(*elem_segment_raw)
-            ? Cast<FixedArray>(elem_segment_raw)->ulength().value()
+            ? Cast<FixedArray>(elem_segment_raw)->length().value()
             : module_elem_segment->element_count;
     if (!base::IsInBounds<size_t>(segment_offset, length, segment_length)) {
       return ThrowWasmError(
@@ -1394,7 +1408,7 @@ RUNTIME_FUNCTION(Runtime_WasmAllocateSuspender) {
   active_suspender->set_stack(isolate->isolate_data()->active_stack());
   suspender->set_parent(active_suspender);
   suspender->set_stack(target_stack.get());
-  // The active stack is updated in {Isolate::SwitchStacks}.
+  // The active stack is updated in {wasm::SwitchStacks}.
   isolate->isolate_data()->set_active_suspender(*suspender);
 
   target_stack->set_index(isolate->wasm_stacks().size());
@@ -2220,7 +2234,7 @@ RUNTIME_FUNCTION(Runtime_WasmConfigureAllPrototypesOpt) {
     return ReadOnlyRoots(isolate).exception();
   }
   if (!base::IsInBounds<size_t>(prototypes_start, prototypes_length,
-                                prototypes_segment->ulength().value())) {
+                                prototypes_segment->length().value())) {
     return ThrowWasmError(isolate,
                           MessageTemplate::kWasmTrapElementSegmentOutOfBounds);
   }
@@ -2232,7 +2246,7 @@ RUNTIME_FUNCTION(Runtime_WasmConfigureAllPrototypesOpt) {
     return ReadOnlyRoots(isolate).exception();
   }
   if (!base::IsInBounds<size_t>(functions_start, functions_length,
-                                functions_segment->ulength().value())) {
+                                functions_segment->length().value())) {
     return ThrowWasmError(isolate,
                           MessageTemplate::kWasmTrapElementSegmentOutOfBounds);
   }
@@ -2261,14 +2275,12 @@ RUNTIME_FUNCTION(Runtime_WasmConfigureAllPrototypesOpt) {
     DirectHandle<Object> result;                                               \
     if (!(call).ToHandle(&result)) {                                           \
       DCHECK(isolate->has_exception());                                        \
-      /* Mark any exception as uncatchable by Wasm. */                         \
-      DirectHandle<JSObject> exception(Cast<JSObject>(isolate->exception()),   \
-                                       isolate);                               \
-      DirectHandle<Name> uncatchable =                                         \
-          isolate->factory()->wasm_uncatchable_symbol();                       \
-      LookupIterator it(isolate, exception, uncatchable, LookupIterator::OWN); \
-      if (!JSReceiver::HasProperty(&it).FromJust()) {                          \
-        JSObject::AddProperty(isolate, exception, uncatchable,                 \
+      /* Mark any catchable exception as uncatchable by Wasm. */               \
+      if (isolate->is_catchable_by_wasm(isolate->exception())) {               \
+        DirectHandle<JSObject> exception(Cast<JSObject>(isolate->exception()), \
+                                         isolate);                             \
+        JSObject::AddProperty(isolate, exception,                              \
+                              isolate->factory()->wasm_uncatchable_symbol(),   \
                               isolate->factory()->true_value(), NONE);         \
       }                                                                        \
       return ReadOnlyRoots(isolate).exception();                               \
@@ -2786,8 +2798,7 @@ RUNTIME_FUNCTION(Runtime_WasmStringViewWtf8Encode) {
   DCHECK(utf8_variant_value <=
          static_cast<uint32_t>(unibrow::Utf8Variant::kLastUtf8Variant));
   DCHECK_LE(start, end);
-  DCHECK(
-      base::IsInBounds<size_t>(start, end - start, array->ulength().value()));
+  DCHECK(base::IsInBounds<size_t>(start, end - start, array->length().value()));
 
   auto utf8_variant = static_cast<unibrow::Utf8Variant>(utf8_variant_value);
   size_t length = end - start;
@@ -2831,8 +2842,7 @@ RUNTIME_FUNCTION(Runtime_WasmStringViewWtf8Slice) {
   uint32_t end = NumberToUint32(args[2]);
 
   DCHECK_LT(start, end);
-  DCHECK(
-      base::IsInBounds<size_t>(start, end - start, array->ulength().value()));
+  DCHECK(base::IsInBounds<size_t>(start, end - start, array->length().value()));
 
   // This can't throw because the result can't be too long if the input wasn't,
   // and encoding failures are ruled out too because {start}/{end} are aligned.
@@ -2950,10 +2960,6 @@ RUNTIME_FUNCTION(Runtime_WasmAllocateContinuation) {
       TrustedCast<WasmTrustedInstanceData>(args[0]), isolate);
   DirectHandle<WasmFuncRef> func_ref(Cast<WasmFuncRef>(args[1]), isolate);
   wasm::CanonicalTypeIndex sig_id{static_cast<uint32_t>(args.smi_value_at(2))};
-  std::unique_ptr<wasm::StackMemory> stack =
-      isolate->stack_pool().GetOrAllocate();
-  DirectHandle<WasmStackObject> stack_obj =
-      isolate->factory()->NewWasmStackObject(stack.get());
   const wasm::CanonicalSig* sig =
       wasm::GetTypeCanonicalizer()->LookupFunctionSignature(sig_id);
   auto [arg_buffer_size, alignment] =
@@ -2962,6 +2968,47 @@ RUNTIME_FUNCTION(Runtime_WasmAllocateContinuation) {
   // For stack alignment.
   alignment = RoundUp(alignment, 2 * kSystemPointerSize);
 #endif
+  wasm::StackEntryWrapperCacheKey key{sig};
+  std::shared_ptr<wasm::WasmWrapperHandle> wrapper =
+      wasm::GetWasmStackEntryWrapperCache()->GetCompiled(isolate, key);
+  const wasm::WasmCode* wrapper_code = wrapper->code();
+
+  // Ensure the initial stack segment has enough space above jslimit() for
+  // arg_buffer, its alignment padding, the initial return-address slot (on
+  // x64/ia32), the WasmStackEntryWrapper frame (including result_buffer and
+  // return slots), and outgoing stack parameters for the target call.
+#if V8_TARGET_ARCH_X64 || V8_TARGET_ARCH_IA32
+  constexpr size_t kReturnAddressSlotSize = kSystemPointerSize;
+#else
+  constexpr size_t kReturnAddressSlotSize = 0;
+#endif
+  size_t wrapper_frame_bytes =
+      static_cast<size_t>(wrapper_code->stack_slots()) * kSystemPointerSize;
+  // Over-approximate outgoing stack parameters (ignoring register params);
+  // kSimd128Size covers worst-case slot-alignment and call-padding overhead.
+  size_t outgoing_param_bytes = 0;
+  for (wasm::CanonicalValueType param : sig->parameters()) {
+    outgoing_param_bytes +=
+        RoundUp<kSystemPointerSize>(param.value_kind_full_size());
+  }
+  if (outgoing_param_bytes > 0) outgoing_param_bytes += kSimd128Size;
+  size_t min_usable_size = static_cast<size_t>(arg_buffer_size) + alignment +
+                           kReturnAddressSlotSize + wrapper_frame_bytes +
+                           outgoing_param_bytes;
+  std::unique_ptr<wasm::StackMemory> stack =
+      isolate->stack_pool().GetOrAllocate(min_usable_size);
+  if (!stack) {
+    if (isolate->context().is_null()) {
+      isolate->set_context(trusted_instance_data->native_context());
+    }
+    return isolate->StackOverflow();
+  }
+
+  trusted_instance_data->native_module()->RegisterStackEntryWrapper(
+      std::move(wrapper));
+
+  DirectHandle<WasmStackObject> stack_obj =
+      isolate->factory()->NewWasmStackObject(stack.get());
   stack->jmpbuf()->fp = kNullAddress;
   Address arg_buffer = RoundDown(stack->base() - arg_buffer_size, alignment);
   stack->set_arg_buffer(arg_buffer);
@@ -2970,21 +3017,20 @@ RUNTIME_FUNCTION(Runtime_WasmAllocateContinuation) {
   // Return address slot. The wrapper returns by switching to the parent
   // jump buffer and does not actually use this slot, but it is read by the
   // profiler.
-  stack->jmpbuf()->sp -= kSystemPointerSize;
+  stack->jmpbuf()->sp -= kReturnAddressSlotSize;
   base::Memory<Address>(stack->jmpbuf()->sp) = kNullAddress;
 #endif
+  DCHECK(stack->Contains(stack->jmpbuf()->sp));
+  DCHECK_GE(stack->jmpbuf()->sp, reinterpret_cast<Address>(stack->jslimit()) +
+                                     wrapper_frame_bytes +
+                                     outgoing_param_bytes);
   stack->jmpbuf()->state = wasm::JumpBuffer::Suspended;
   stack->jmpbuf()->stack_limit = stack->jslimit();
   stack->jmpbuf()->is_on_central_stack = false;
   stack->jmpbuf()->parent = nullptr;
   stack->set_index(isolate->wasm_stacks().size());
   // TODO(thibaudm): Store the WasmCodePointer instead.
-  wasm::StackEntryWrapperCacheKey key{sig};
-  std::shared_ptr<wasm::WasmWrapperHandle> wrapper =
-      wasm::GetWasmStackEntryWrapperCache()->GetCompiled(isolate, key);
-  stack->jmpbuf()->pc = wrapper->code()->instruction_start();
-  trusted_instance_data->native_module()->RegisterStackEntryWrapper(
-      std::move(wrapper));
+  stack->jmpbuf()->pc = wrapper_code->instruction_start();
   stack->set_param_types(sig->parameters());
   stack->set_signature_id(sig->index());
   DirectHandle<WasmContinuationObject> cont =

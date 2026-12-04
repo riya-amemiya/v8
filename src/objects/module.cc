@@ -164,7 +164,7 @@ void Module::ResetGraph(Isolate* isolate, Handle<Module> module) {
         Reset(isolate, m);
 
         const uint32_t requested_modules_len =
-            requested_modules->ulength().value();
+            requested_modules->length().value();
         for (uint32_t i = 0; i < requested_modules_len; ++i) {
           Handle<Object> descendant(requested_modules->get(i), isolate);
           if (Handle<Module> requested_module;
@@ -192,13 +192,13 @@ void Module::Reset(
   if (!TryCast(module, &stm)) {
     DirectHandle<ObjectHashTable> exports = ObjectHashTable::New(
         isolate,
-        Cast<SyntheticModule>(*module)->export_names()->ulength().value());
+        Cast<SyntheticModule>(*module)->export_names()->length().value());
     module->set_exports(*exports);
     TransitionStatus<kUnlinked>(module);
     return;
   }
   DirectHandle<ObjectHashTable> exports =
-      ObjectHashTable::New(isolate, stm->regular_exports()->ulength().value());
+      ObjectHashTable::New(isolate, stm->regular_exports()->length().value());
   SourceTextModule::Reset(isolate, stm);
   module->set_exports(*exports);
   TransitionStatus<kUnlinked>(module);
@@ -272,7 +272,7 @@ bool Module::PrepareInstantiate(Isolate* isolate, Handle<Module> module,
       [&](Handle<InState<Module, kUnlinked>> unlinked) {
         Handle<InState<Module, kPreLinking>> pre_linking =
             TransitionStatus<kPreLinking>(unlinked);
-        STACK_CHECK(isolate, false);
+        STACK_CHECK_VALUE(isolate, false);
         if (Handle<InState<SourceTextModule, kPreLinking>> stm;
             TryCast(pre_linking, &stm)) {
           return SourceTextModule::PrepareInstantiate(isolate, stm, context,
@@ -295,7 +295,7 @@ bool Module::FinishInstantiate(
       [](DirectHandle<InState<Module, kLinking, kLinked, kEvaluatingAsync,
                               kEvaluated, kEvaluatedError>>) { return true; },
       [&](Handle<InState<Module, kPreLinking>> pre_linking) {
-        STACK_CHECK(isolate, false);
+        STACK_CHECK_VALUE(isolate, false);
         if (Handle<InState<SourceTextModule, kPreLinking>> stm;
             TryCast(pre_linking, &stm)) {
           return SourceTextModule::FinishInstantiate(
@@ -820,7 +820,7 @@ bool Module::IsGraphAsync(Isolate* isolate) const {
 
     if (current->has_toplevel_await()) return true;
     Tagged<FixedArray> requested_modules = current->requested_modules();
-    const uint32_t requested_modules_len = requested_modules->ulength().value();
+    const uint32_t requested_modules_len = requested_modules->length().value();
     for (uint32_t i = 0; i < requested_modules_len; ++i) {
       Tagged<Object> raw_descendant = requested_modules->get(i);
       // The current module must have been linked as the root has been linked.

@@ -252,9 +252,6 @@
   # https://tc39.es/ecma262/#sec-web-compat-blockdeclarationinstantiation
   'annexB/language/function-code/block-decl-nested-blocks-with-fun-decl': [FAIL],
 
-  # Non-simple assignment targets are runtime errors instead of syntax errors
-  # for web compat. https://crbug.com/358346
-
   # We replace U+202F (narrow-width space) with U+0020 (regular space).
   # https://crbug.com/1414292
   'intl402/DateTimeFormat/prototype/format/timedatestyle-en': [FAIL],
@@ -293,9 +290,6 @@
   # Unicode mode (valid assertions per proposal-regexp-buffer-boundaries).
   'built-ins/RegExp/unicode_restricted_identity_escape_alpha': [FAIL],
   'staging/sm/RegExp/unicode-disallow-extended': [FAIL],
-
-  # Fixed upstream in https://github.com/tc39/test262/pull/5192
-  'built-ins/String/prop-desc': [FAIL],
 
   ############################ SKIPPED TESTS #############################
 
@@ -558,10 +552,6 @@
 }],  # msan == True
 
 ##############################################################################
-['variant == jitless', {
-  # https://crbug.com/v8/7777
-}], # variant == jitless
-
 ['variant == no_wasm_traps', {
   '*': [SKIP],
 }],  # variant == no_wasm_traps
@@ -580,9 +570,6 @@
 ['variant == stress_snapshot', {
   '*': [SKIP],  # only relevant for mjsunit tests.
 }],
-
-
-
 
 ####
 # Roll-watcher patch
@@ -902,13 +889,6 @@
   'built-ins/Promise/allSettledKeyed/resolved-all-rejected': [SKIP],
   'built-ins/Promise/allSettledKeyed/resolves-empty-object': [SKIP],
   'built-ins/Promise/allSettledKeyed/symbol-keys': [SKIP],
-}],
-# End roll-watcher patch
-####
-
-####
-# Roll-watcher patch
-[ALWAYS, {
 }],
 # End roll-watcher patch
 ####

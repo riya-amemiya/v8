@@ -2560,8 +2560,8 @@ Reduction JSNativeContextSpecialization::ReducePropertyAccess(
          node->opcode() == IrOpcode::kJSDefineKeyedOwnProperty);
   DCHECK_GE(node->op()->ControlOutputCount(), 1);
 
-  ProcessedFeedback const* feedback = &broker()->GetFeedbackForPropertyAccess(
-      source, access_mode, static_name, v8_flags.homomorphic_ic);
+  ProcessedFeedback const* feedback =
+      &broker()->GetFeedbackForPropertyAccess(source, access_mode, static_name);
 
   if (feedback->kind() == ProcessedFeedback::kElementAccess &&
       feedback->AsElementAccess().transition_groups().empty()) {
@@ -2731,8 +2731,7 @@ Reduction JSNativeContextSpecialization::ReduceJSLoadPropertyWithEnumeratedKey(
     PropertyAccess const& p = n.Parameters();
 
     ProcessedFeedback const& feedback = broker()->GetFeedbackForPropertyAccess(
-        FeedbackSource(p.feedback()), AccessMode::kLoad, std::nullopt,
-        v8_flags.homomorphic_ic);
+        FeedbackSource(p.feedback()), AccessMode::kLoad, std::nullopt);
     // When the feedback is uninitialized, it is either a load from a
     // {GetEnumeratedKeyedProperty} which always hits the enum cache, or a
     // keyed load that had never been reached. In either case, we can check
@@ -3033,6 +3032,14 @@ JSNativeContextSpecialization::BuildPropertyLoad(
     Node* lookup_start_object, Node* receiver, Node* context, Node* frame_state,
     Node* effect, Node* control, NameRef name, ZoneVector<Node*>* if_exceptions,
     PropertyAccessInfo const& access_info, FeedbackSource const& source) {
+  // A super load uses the receiver as the this value for the length getter.
+  // It may itself be a TypedArray with a different length or elements kind.
+  // The access info only describes the lookup-start object, so use the
+  // generic super load in this case.
+  if (access_info.IsTypedArrayLength() && receiver != lookup_start_object) {
+    return {};
+  }
+
   // Determine actual holder and perform prototype chain checks.
   OptionalJSObjectRef holder = access_info.holder();
   if (holder.has_value() && !access_info.HasDictionaryHolder()) {
@@ -3067,35 +3074,12 @@ JSNativeContextSpecialization::BuildPropertyLoad(
     value = graph()->NewNode(simplified()->StringWrapperLength(),
                              lookup_start_object);
   } else if (access_info.IsTypedArrayLength()) {
-    if (receiver != lookup_start_object) {
-      // We're accessing the TypedArray length via a prototype (a TypedArray
-      // object in the prototype chain, objects below it not having a "length"
-      // property, reading via super.length). That will throw a TypeError.
-      value = effect = control = graph()->NewNode(
-          javascript()->CallRuntime(Runtime::kThrowTypeError, 3),
-          jsgraph()->ConstantNoHole(
-              static_cast<int>(MessageTemplate::kIncompatibleMethodReceiver)),
-          jsgraph()->HeapConstantNoHole(factory()->TypedArrayLength_string()),
-          receiver, context, frame_state, effect, control);
-
-      // Remember to rewire the IfException edge if this is inside a try-block.
-      if (if_exceptions != nullptr) {
-        // Create the appropriate IfException/IfSuccess projections.
-        Node* const if_exception =
-            graph()->NewNode(common()->IfException(), control, effect);
-        Node* const if_success =
-            graph()->NewNode(common()->IfSuccess(), control);
-        if_exceptions->push_back(if_exception);
-        control = if_success;
-      }
-
-    } else {
-      const ZoneVector<MapRef>& maps = access_info.lookup_start_object_maps();
-      DCHECK_EQ(maps.size(), 1);
-      value = effect = graph()->NewNode(
-          simplified()->TypedArrayLength(maps[0].elements_kind()),
-          lookup_start_object, effect, control);
-    }
+    DCHECK_EQ(receiver, lookup_start_object);
+    const ZoneVector<MapRef>& maps = access_info.lookup_start_object_maps();
+    DCHECK_EQ(maps.size(), 1);
+    value = effect = graph()->NewNode(
+        simplified()->TypedArrayLength(maps[0].elements_kind()),
+        lookup_start_object, effect, control);
   } else {
     DCHECK(access_info.IsDataField() || access_info.IsFastDataConstant() ||
            access_info.IsDictionaryProtoDataConstant() ||
@@ -4377,7 +4361,7 @@ Node* JSNativeContextSpecialization::BuildExtendPropertiesBackingStore(
   // it unclear what the best approach is here.
   DCHECK_EQ(map.UnusedPropertyFields(), 0);
   FieldStorageLocation offset = map.NextFreeFieldStorageLocation();
-  DCHECK(!offset.is_in_object);
+  SBXCHECK(!offset.is_in_object);
   int length =
       offset.offset_in_words - OFFSET_OF_DATA_START(FixedArray) / kTaggedSize;
   // Under normal circumstances, NextFreeFieldStorageLocation()'s offset will

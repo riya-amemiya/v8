@@ -144,6 +144,16 @@ class WriteBarrierCodeStubAssembler : public CodeStubAssembler {
         Int32Constant(0));
   }
 
+  TNode<BoolT> IsMajorMarking() {
+    TNode<ExternalReference> is_marking_addr = ExternalConstant(
+        ExternalReference::heap_is_marking_flag_address(this->isolate()));
+    return Word32NotEqual(
+        Word32And(Load<Uint8T>(is_marking_addr),
+                  Int32Constant(static_cast<uint8_t>(
+                      IsolateMarkingFlag::kLocalMajorMarking))),
+        Int32Constant(0));
+  }
+
   TNode<BoolT> IsMinorMarking() {
     TNode<ExternalReference> is_marking_addr = ExternalConstant(
         ExternalReference::heap_is_marking_flag_address(this->isolate()));
@@ -292,6 +302,9 @@ class WriteBarrierCodeStubAssembler : public CodeStubAssembler {
   void TrustedPointerWriteBarrier(SaveFPRegsMode fp_mode) {
     CSA_DCHECK(this, IsMarking());
 
+    Label next(this);
+    GotoIfNot(IsMajorMarking(), &next);
+
     // For this barrier, the slot contains an index into a pointer table and not
     // directly a pointer to a HeapObject. Further, the slot address is tagged
     // with the indirect pointer tag of the slot, so it cannot directly be
@@ -308,9 +321,14 @@ class WriteBarrierCodeStubAssembler : public CodeStubAssembler {
             write_barrier_trusted_pointer_marking_from_code_function());
     CallCFunctionWithCallerSavedRegisters(
         function, MachineTypeOf<Int32T>::value, fp_mode,
+        std::make_pair(MachineTypeOf<ExternalReference>::value,
+                       IsolateAddress()),
         std::make_pair(MachineTypeOf<IntPtrT>::value, object),
         std::make_pair(MachineTypeOf<IntPtrT>::value, slot),
         std::make_pair(MachineTypeOf<IntPtrT>::value, tag));
+    Goto(&next);
+
+    BIND(&next);
   }
 
   void GenerationalOrSharedBarrierSlow(TNode<IntPtrT> slot, Label* next,
@@ -320,20 +338,15 @@ class WriteBarrierCodeStubAssembler : public CodeStubAssembler {
     // or shared barrier slow path.
     Label generational_barrier(this), shared_barrier(this);
 
-    TNode<IntPtrT> value = BitcastTaggedToWord(Load<HeapObject>(slot));
+    TNode<IntPtrT> value = LoadHeapObjectValue(slot, next);
 
     InYoungGeneration(value, &generational_barrier, &shared_barrier);
 
     BIND(&generational_barrier);
-    if (!v8_flags.sticky_mark_bits) {
-      CSA_DCHECK(this,
-                 IsPageFlagSet(value, MemoryChunk::kIsInYoungGenerationMask));
-    }
+    CSA_DCHECK(this,
+               IsPageFlagSet(value, MemoryChunk::kIsInYoungGenerationMask));
     GenerationalBarrierSlow(slot, next, fp_mode);
 
-    // TODO(333906585): With sticky-mark bits and without the shared barrier
-    // support, we actually never jump here. Don't put it under the flag though,
-    // since the assert below has been useful.
     BIND(&shared_barrier);
     CSA_DCHECK(this, IsPageFlagSet(value, MemoryChunk::kInSharedHeap));
     SharedBarrierSlow(slot, next, fp_mode);
@@ -387,29 +400,18 @@ class WriteBarrierCodeStubAssembler : public CodeStubAssembler {
     TNode<IntPtrT> object = BitcastTaggedToWord(
         UncheckedParameter<Object>(WriteBarrierDescriptor::kObject));
 
-    if (!v8_flags.sticky_mark_bits) {
-      // With sticky markbits we know everything will be old after the GC so no
-      // need to check the age.
-      InYoungGenerationOrSharedHeap(object, next, &generational_barrier_check);
-    } else {
-      InSharedHeap(object, next, &generational_barrier_check);
-    }
+    InYoungGenerationOrSharedHeap(object, next, &generational_barrier_check);
 
     BIND(&generational_barrier_check);
 
-    TNode<IntPtrT> value = BitcastTaggedToWord(Load<HeapObject>(slot));
+    TNode<IntPtrT> value = LoadHeapObjectValue(slot, next);
 
-    if (!v8_flags.sticky_mark_bits) {
-      // With sticky markbits we know everything will be old after the GC so no
-      // need to track old-to-new references.
-      InYoungGeneration(value, &generational_barrier_slow,
-                        &shared_barrier_check);
+    InYoungGeneration(value, &generational_barrier_slow, &shared_barrier_check);
 
-      BIND(&generational_barrier_slow);
-      GenerationalBarrierSlow(slot, next, fp_mode);
+    BIND(&generational_barrier_slow);
+    GenerationalBarrierSlow(slot, next, fp_mode);
 
-      BIND(&shared_barrier_check);
-    }
+    BIND(&shared_barrier_check);
 
     InSharedHeap(value, &shared_barrier_slow, next);
 
@@ -420,31 +422,13 @@ class WriteBarrierCodeStubAssembler : public CodeStubAssembler {
 
   void InYoungGeneration(TNode<IntPtrT> object, Label* true_label,
                          Label* false_label) {
-    if constexpr (v8_flags.sticky_mark_bits.value()) {
-#if V8_ENABLE_STICKY_MARK_BITS_BOOL
-      // This method is currently only used when marking is disabled. Checking
-      // markbits while marking is active may result in unexpected results.
-      CSA_DCHECK(this, Word32Equal(IsMarking(), BoolConstant(false)));
-
-      Label not_read_only(this);
-
-      TNode<BoolT> is_read_only_page =
-          IsPageFlagSet(object, MemoryChunk::kIsOnlyOldOrMajorGCInProgressMask);
-      Branch(is_read_only_page, false_label, &not_read_only);
-
-      BIND(&not_read_only);
-      Branch(IsUnmarked(object), true_label, false_label);
-#endif
-    } else {
-      TNode<BoolT> object_is_young =
-          IsPageFlagSet(object, MemoryChunk::kIsInYoungGenerationMask);
-      Branch(object_is_young, true_label, false_label);
-    }
+    TNode<BoolT> object_is_young =
+        IsPageFlagSet(object, MemoryChunk::kIsInYoungGenerationMask);
+    Branch(object_is_young, true_label, false_label);
   }
 
   void InYoungGenerationOrSharedHeap(TNode<IntPtrT> object, Label* true_label,
                                      Label* false_label) {
-    DCHECK(!v8_flags.sticky_mark_bits);
     TNode<BoolT> object_is_young_or_shared =
         IsPageFlagSet(object, MemoryChunk::kIsInYoungGenerationMask |
                                   MemoryChunk::kInSharedHeap);
@@ -459,17 +443,63 @@ class WriteBarrierCodeStubAssembler : public CodeStubAssembler {
     Branch(object_is_shared, true_label, false_label);
   }
 
+  TNode<BoolT> InReadOnlySpace(TNode<IntPtrT> object) {
+#if CONTIGUOUS_COMPRESSED_READ_ONLY_SPACE_BOOL
+    static_assert(kContiguousReadOnlySpaceMask <= kMaxUInt32);
+    static_assert(
+        (kClearedWeakHeapObjectLower32 & kContiguousReadOnlySpaceMask) == 0);
+    return IsClearWord32(TruncateIntPtrToInt32(object),
+                         static_cast<uint32_t>(kContiguousReadOnlySpaceMask));
+#else   // !CONTIGUOUS_COMPRESSED_READ_ONLY_SPACE_BOOL
+    return IsPageFlagSet(object, MemoryChunk::kIsInReadOnlyHeapMask);
+#endif  // !CONTIGUOUS_COMPRESSED_READ_ONLY_SPACE_BOOL
+  }
+
+  TNode<IntPtrT> LoadHeapObjectValue(TNode<IntPtrT> slot, Label* bailout) {
+    // Although generated code filters out Smis and read-only objects before
+    // calling the write barrier, *slot may have been concurrently overwritten
+    // on shared objects.
+    TNode<MaybeObject> maybe_value = Load<MaybeObject>(slot);
+#ifdef V8_MAP_PACKING
+    {
+      TVARIABLE(MaybeObject, var_maybe_value, maybe_value);
+      Label done_unpack(this);
+      TNode<IntPtrT> object = BitcastTaggedToWord(
+          UncheckedParameter<Object>(WriteBarrierDescriptor::kObject));
+      GotoIfNot(
+          WordEqual(slot, IntPtrSub(object, IntPtrConstant(kHeapObjectTag))),
+          &done_unpack);
+      TNode<IntPtrT> raw_word = BitcastMaybeObjectToWord(maybe_value);
+      GotoIfNot(WordEqual(WordAnd(raw_word,
+                                  IntPtrConstant(Internals::kMapWordXorMask)),
+                          IntPtrConstant(Internals::kMapWordSignature)),
+                &done_unpack);
+      TNode<IntPtrT> unpacked = WordOr(
+          WordAnd(raw_word, IntPtrConstant(~Internals::kMapWordMetadataMask &
+                                           ~Internals::kMapWordXorMask)),
+          IntPtrConstant(kHeapObjectTag));
+      var_maybe_value = BitcastWordToTagged(unpacked);
+      Goto(&done_unpack);
+      BIND(&done_unpack);
+      maybe_value = var_maybe_value.value();
+    }
+#endif  // V8_MAP_PACKING
+    GotoIf(TaggedIsSmi(maybe_value), bailout);
+#if !CONTIGUOUS_COMPRESSED_READ_ONLY_SPACE_BOOL
+    GotoIf(IsCleared(maybe_value), bailout);
+#endif  // !CONTIGUOUS_COMPRESSED_READ_ONLY_SPACE_BOOL
+    TNode<IntPtrT> value = BitcastMaybeObjectToWord(maybe_value);
+    GotoIf(InReadOnlySpace(value), bailout);
+    return value;
+  }
+
   void IncrementalWriteBarrierMinor(TNode<IntPtrT> slot, TNode<IntPtrT> value,
                                     SaveFPRegsMode fp_mode, Label* next) {
     Label check_is_unmarked(this, Label::kDeferred);
 
-    if (!v8_flags.sticky_mark_bits) {
-      // With sticky markbits, InYoungGeneration and IsUnmarked below are
-      // equivalent.
-      InYoungGeneration(value, &check_is_unmarked, next);
+    InYoungGeneration(value, &check_is_unmarked, next);
 
-      BIND(&check_is_unmarked);
-    }
+    BIND(&check_is_unmarked);
 
     GotoIfNot(IsUnmarked(value), next);
 
@@ -541,7 +571,7 @@ class WriteBarrierCodeStubAssembler : public CodeStubAssembler {
 
     TNode<IntPtrT> object = BitcastTaggedToWord(
         UncheckedParameter<Object>(WriteBarrierDescriptor::kObject));
-    TNode<IntPtrT> value = BitcastTaggedToWord(Load<HeapObject>(slot));
+    TNode<IntPtrT> value = LoadHeapObjectValue(slot, &next);
 
     // Without a shared heap, all objects are local. This is the fast path
     // always used when no shared heap exists.
@@ -662,6 +692,43 @@ class WriteBarrierCodeStubAssembler : public CodeStubAssembler {
 
     IncrementCounter(isolate()->counters()->write_barriers(), 1);
     Return(TrueConstant());
+  }
+
+ private:
+  void GetMarkBit(TNode<IntPtrT> object, TNode<IntPtrT>* cell,
+                  TNode<IntPtrT>* mask) {
+    TNode<IntPtrT> page = BasePageFromAddress(object);
+    CSA_DCHECK(this,
+               IsClearWord32(UncheckedCast<Uint32T>(
+                                 Load(MachineType::Uint32(), page,
+                                      IntPtrConstant(BasePage::FlagsOffset()))),
+                             BasePage::IsReadOnlyPageField::kMask));
+    TNode<IntPtrT> bitmap =
+        IntPtrAdd(page, IntPtrConstant(MutablePage::MarkingBitmapOffset()));
+
+    {
+      // Temp variable to calculate cell offset in bitmap.
+      TNode<WordT> r0;
+      int shift = MarkingBitmap::kBitsPerCellLog2 + kTaggedSizeLog2 -
+                  MarkingBitmap::kBytesPerCellLog2;
+      r0 = WordShr(object, IntPtrConstant(shift));
+      r0 = WordAnd(r0,
+                   IntPtrConstant(
+                       (MemoryChunk::GetAlignmentMaskForAssembler() >> shift) &
+                       ~(MarkingBitmap::kBytesPerCell - 1)));
+      *cell = IntPtrAdd(bitmap, Signed(r0));
+    }
+    {
+      // Temp variable to calculate bit offset in cell.
+      TNode<WordT> r1;
+      r1 = WordShr(object, IntPtrConstant(kTaggedSizeLog2));
+      r1 = WordAnd(r1,
+                   IntPtrConstant((1 << MarkingBitmap::kBitsPerCellLog2) - 1));
+      // It seems that LSB(e.g. cl) is automatically used, so no manual masking
+      // is needed. Uncomment the following line otherwise.
+      // WordAnd(r1, IntPtrConstant((1 << kBitsPerByte) - 1)));
+      *mask = WordShl(IntPtrConstant(1), r1);
+    }
   }
 };
 

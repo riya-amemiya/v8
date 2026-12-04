@@ -1042,7 +1042,7 @@ class BytecodeGenerator::TopLevelDeclarationsBuilder final : public ZoneObject {
         }
       }
     }
-    DCHECK_EQ(array_index, data->ulength().value());
+    DCHECK_EQ(array_index, data->length().value());
     return data;
   }
 
@@ -2165,6 +2165,7 @@ void BytecodeGenerator::AllocateTopLevelRegisters() {
 }
 
 void BytecodeGenerator::BuildGeneratorPrologue() {
+  static_assert(Bytecodes::kSwitchOnGeneratorStateIsFirstBytecode);
   DCHECK_GT(info()->literal()->suspend_count(), 0);
   generator_jump_table_ =
       builder()->AllocateJumpTable(info()->literal()->suspend_count(), 0);
@@ -4773,7 +4774,7 @@ void BytecodeGenerator::BuildFillArrayWithIterator(
       .StoreInArrayLiteral(array, index, feedback_index(element_slot))
       // index++
       .LoadAccumulatorWithRegister(index)
-      .UnaryOperation(Token::kInc, kFeedbackIsEmbedded)
+      .UnaryOperation(Token::kInc)
       .StoreAccumulatorInRegister(index);
   loop_builder.BindContinueTarget();
 }
@@ -4923,7 +4924,7 @@ void BytecodeGenerator::BuildCreateArrayLiteral(
       // Only increase the index if we are not the last element.
       if (current + 1 != end) {
         builder()
-            ->UnaryOperation(Token::kInc, kFeedbackIsEmbedded)
+            ->UnaryOperation(Token::kInc)
             .StoreAccumulatorInRegister(index);
       }
     } else {
@@ -4932,7 +4933,7 @@ void BytecodeGenerator::BuildCreateArrayLiteral(
       auto length = ast_string_constants()->length_string();
       builder()
           ->LoadAccumulatorWithRegister(index)
-          .UnaryOperation(Token::kInc, kFeedbackIsEmbedded)
+          .UnaryOperation(Token::kInc)
           .StoreAccumulatorInRegister(index)
           .SetNamedProperty(array, length, feedback_index(length_slot.Get()),
                             LanguageMode::kStrict);
@@ -6443,6 +6444,8 @@ void BytecodeGenerator::BuildSuspendPoint(int position) {
   if (builder()->RemainderOfBlockIsDead()) {
     return;
   }
+  static_assert(Bytecodes::kSwitchOnGeneratorStateIsFirstBytecode);
+  DCHECK_NOT_NULL(generator_jump_table_);
   const int suspend_id = suspend_count_++;
 
   RegisterList registers = register_allocator()->AllLiveRegisters();
@@ -6456,7 +6459,7 @@ void BytecodeGenerator::BuildSuspendPoint(int position) {
   builder()->Bind(generator_jump_table_, suspend_id);
 
   // Clobbers all registers and sets the accumulator to the
-  // [[input_or_debug_pos]] slot of the generator object.
+  // [[input]] slot of the generator object.
   builder()->ResumeGenerator(generator_object(), registers);
 }
 
@@ -7755,7 +7758,7 @@ void BytecodeGenerator::VisitCallRuntime(CallRuntime* expr) {
   // Evaluate all arguments to the runtime call.
   RegisterList args = register_allocator()->NewGrowableRegisterList();
   VisitArguments(expr->arguments(), &args);
-  Runtime::FunctionId function_id = expr->function()->function_id;
+  Runtime::FunctionId function_id = expr->function()->function_id();
   builder()->CallRuntime(function_id, args);
 }
 
@@ -7823,16 +7826,11 @@ void BytecodeGenerator::VisitUnaryOperation(UnaryOperation* expr) {
       VisitDelete(expr);
       break;
     case Token::kAdd:
-      VisitForAccumulatorValue(expr->expression());
-      builder()->SetExpressionPosition(expr);
-      builder()->UnaryOperation(
-          expr->op(), feedback_index(feedback_spec()->AddBinaryOpICSlot()));
-      break;
     case Token::kSub:
     case Token::kBitNot:
       VisitForAccumulatorValue(expr->expression());
       builder()->SetExpressionPosition(expr);
-      builder()->UnaryOperation(expr->op(), kFeedbackIsEmbedded);
+      builder()->UnaryOperation(expr->op());
       break;
     default:
       UNREACHABLE();
@@ -8048,18 +8046,15 @@ void BytecodeGenerator::VisitCountOperation(CountOperation* expr) {
 
   if (is_postfix) {
     // Save result for postfix expressions.
-    FeedbackSlot count_slot = feedback_spec()->AddBinaryOpICSlot();
     old_value = register_allocator()->NewRegister();
     // Convert old value into a number before saving it.
     // TODO(ignition): Think about adding proper PostInc/PostDec bytecodes
     // instead of this ToNumeric + Inc/Dec dance.
-    builder()
-        ->ToNumeric(feedback_index(count_slot))
-        .StoreAccumulatorInRegister(old_value);
+    builder()->ToNumeric().StoreAccumulatorInRegister(old_value);
   }
 
   // Perform +1/-1 operation.
-  builder()->UnaryOperation(expr->op(), kFeedbackIsEmbedded);
+  builder()->UnaryOperation(expr->op());
 
   // Store the value.
   builder()->SetExpressionPosition(expr);

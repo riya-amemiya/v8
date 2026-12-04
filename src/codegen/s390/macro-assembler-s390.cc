@@ -608,6 +608,8 @@ void MacroAssembler::PushArray(Register array, Register size, Register scratch,
 }
 
 void MacroAssembler::MultiPush(RegList regs, Register location) {
+  if (regs.is_empty()) return;
+
   int16_t num_to_push = regs.Count();
   int16_t stack_offset = num_to_push * kSystemPointerSize;
 
@@ -621,6 +623,8 @@ void MacroAssembler::MultiPush(RegList regs, Register location) {
 }
 
 void MacroAssembler::MultiPop(RegList regs, Register location) {
+  if (regs.is_empty()) return;
+
   int16_t stack_offset = 0;
 
   for (int16_t i = 0; i < Register::kNumRegisters; i++) {
@@ -633,6 +637,8 @@ void MacroAssembler::MultiPop(RegList regs, Register location) {
 }
 
 void MacroAssembler::MultiPushDoubles(DoubleRegList dregs, Register location) {
+  if (dregs.is_empty()) return;
+
   int16_t num_to_push = dregs.Count();
   int16_t stack_offset = num_to_push * kDoubleSize;
 
@@ -648,6 +654,8 @@ void MacroAssembler::MultiPushDoubles(DoubleRegList dregs, Register location) {
 
 void MacroAssembler::MultiPushV128(DoubleRegList dregs, Register scratch,
                                    Register location) {
+  if (dregs.is_empty()) return;
+
   int16_t num_to_push = dregs.Count();
   int16_t stack_offset = num_to_push * kSimd128Size;
 
@@ -662,6 +670,8 @@ void MacroAssembler::MultiPushV128(DoubleRegList dregs, Register scratch,
 }
 
 void MacroAssembler::MultiPopDoubles(DoubleRegList dregs, Register location) {
+  if (dregs.is_empty()) return;
+
   int16_t stack_offset = 0;
 
   for (int16_t i = 0; i < DoubleRegister::kNumRegisters; i++) {
@@ -676,6 +686,8 @@ void MacroAssembler::MultiPopDoubles(DoubleRegList dregs, Register location) {
 
 void MacroAssembler::MultiPopV128(DoubleRegList dregs, Register scratch,
                                   Register location) {
+  if (dregs.is_empty()) return;
+
   int16_t stack_offset = 0;
 
   for (int16_t i = 0; i < Simd128Register::kNumRegisters; i++) {
@@ -4532,26 +4544,35 @@ void MacroAssembler::Popcnt32(Register dst, Register src) {
   DCHECK(src != r0);
   DCHECK(dst != r0);
 
-  popcnt(dst, src);
-  ShiftRightU32(r0, dst, Operand(16));
-  ar(dst, r0);
-  ShiftRightU32(r0, dst, Operand(8));
-  ar(dst, r0);
-  llgcr(dst, dst);
+  if (CpuFeatures::IsSupported(MISC_INSTR_EXT3)) {
+    LoadU32(dst, src);
+    popcnt(Condition(8), dst, dst);
+  } else {
+    popcnt(Condition(0), dst, src);
+    ShiftRightU32(r0, dst, Operand(16));
+    ar(dst, r0);
+    ShiftRightU32(r0, dst, Operand(8));
+    ar(dst, r0);
+    llgcr(dst, dst);
+  }
 }
 
 void MacroAssembler::Popcnt64(Register dst, Register src) {
   DCHECK(src != r0);
   DCHECK(dst != r0);
 
-  popcnt(dst, src);
-  ShiftRightU64(r0, dst, Operand(32));
-  AddS64(dst, r0);
-  ShiftRightU64(r0, dst, Operand(16));
-  AddS64(dst, r0);
-  ShiftRightU64(r0, dst, Operand(8));
-  AddS64(dst, r0);
-  LoadU8(dst, dst);
+  if (CpuFeatures::IsSupported(MISC_INSTR_EXT3)) {
+    popcnt(Condition(8), dst, src);
+  } else {
+    popcnt(Condition(0), dst, src);
+    ShiftRightU64(r0, dst, Operand(32));
+    AddS64(dst, r0);
+    ShiftRightU64(r0, dst, Operand(16));
+    AddS64(dst, r0);
+    ShiftRightU64(r0, dst, Operand(8));
+    AddS64(dst, r0);
+    LoadU8(dst, dst);
+  }
 }
 
 void MacroAssembler::SwapP(Register src, Register dst, Register scratch) {

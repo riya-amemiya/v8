@@ -21,6 +21,31 @@ void TestArm64ScratchClobberBad(MacroAssembler* masm, Register obj, Register s1,
   __ Add(obj, obj, s1);
 }
 
+// `map` is dead once `type_reg` is written, so callers may share a register.
+void HelperArm64LoadThenCompare(MacroAssembler* masm, Register obj,
+                                Register V8_REG_SCRATCH map,
+                                Register V8_REG_SCRATCH type_reg) {
+  __ Ldr(map, MemOperand(obj, 0));
+  __ Ldrh(type_reg, MemOperand(map, 8));
+  __ Cmp(type_reg, 1);
+}
+
+// `map` is read again after `type_reg` is written.
+void HelperArm64OverlappingScratches(MacroAssembler* masm, Register obj,
+                                     Register V8_REG_SCRATCH map,
+                                     Register V8_REG_SCRATCH type_reg) {
+  __ Ldr(map, MemOperand(obj, 0));
+  __ Mov(type_reg, 1);
+  __ Add(map, map, type_reg);
+}
+
+void TestArm64SharedScratchCallSites(MacroAssembler* masm, Register obj,
+                                     Register s) {
+  HelperArm64LoadThenCompare(masm, obj, s, s);
+  // EXPECT-WARNING: Distinct output/scratch parameters 'map' and 'type_reg'
+  HelperArm64OverlappingScratches(masm, obj, s, s);
+}
+
 void TestArm64WXPhysicalAliasingBad(MacroAssembler* masm, Register dst) {
   __ Mov(x2, 42);
   __ CallRuntime(Runtime::kAbort);
@@ -203,6 +228,35 @@ void TestArm64CalleeScratchClobbersPhysIp0Bad(MacroAssembler* masm,
   // `HelperOneArm64Scratch` consumed `x16` from UseScratchRegisterScope!
   // EXPECT-WARNING: Use of physical register 'x16' after it was clobbered
   __ Mov(out, x16);
+}
+
+void HelperOutWithInternalScratches(MacroAssembler* masm,
+                                    Register V8_REG_OUT dst, Register src) {
+  if (src == x0) {
+    UseScratchRegisterScope temps(masm);
+    Register t1 = temps.AcquireX();
+    Register t2 = temps.AcquireX();
+    __ Add(t1, src, t2);
+  }
+  __ Mov(dst, src);
+}
+
+void TestArm64OutRegNotClobberedByCalleeScratchGood(MacroAssembler* masm,
+                                                    Register src,
+                                                    Register out) {
+  HelperOutWithInternalScratches(masm, x17, src);
+  __ Mov(out, x17);
+}
+
+void TestArm64IncludeCpuRegListGood(MacroAssembler* masm, Register out) {
+  UseScratchRegisterScope temps(masm);
+  temps.Include(CPURegList(kXRegSizeInBits, {x12, x13, x14, x15}));
+  Register s1 = temps.AcquireX();
+  Register s2 = temps.AcquireX();
+  Register s3 = temps.AcquireX();
+  Register s4 = temps.AcquireX();
+  __ Add(s1, s2, s3);
+  __ Add(out, s1, s4);
 }
 
 // -----------------------------------------------------------------------------

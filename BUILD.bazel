@@ -282,9 +282,10 @@ v8_flag(
     default = False,
 )
 
+# Requires cppgc_enable_caged_heap, which is not supported in Bazel yet.
 v8_flag(
     name = "v8_support_la57",
-    default = True,
+    default = False,
 )
 
 v8_flag(
@@ -1848,6 +1849,8 @@ filegroup(
         "src/execution/frames-inl.h",
         "src/execution/futex-emulation.cc",
         "src/execution/futex-emulation.h",
+        "src/execution/hole-fuzzing.cc",
+        "src/execution/hole-fuzzing.h",
         "src/execution/interrupts-scope.cc",
         "src/execution/interrupts-scope.h",
         "src/execution/isolate.cc",
@@ -2032,9 +2035,6 @@ filegroup(
         "src/heap/mark-compact-inl.h",
         "src/heap/mark-sweep-utilities.cc",
         "src/heap/mark-sweep-utilities.h",
-        "src/heap/minor-mark-sweep.cc",
-        "src/heap/minor-mark-sweep.h",
-        "src/heap/minor-mark-sweep-inl.h",
         "src/heap/marking.cc",
         "src/heap/marking.h",
         "src/heap/marking-inl.h",
@@ -2117,8 +2117,6 @@ filegroup(
         "src/heap/visit-object.h",
         "src/heap/weak-object-worklists.cc",
         "src/heap/weak-object-worklists.h",
-        "src/heap/young-generation-marking-visitor.h",
-        "src/heap/young-generation-marking-visitor-inl.h",
         "src/heap/zapping.cc",
         "src/heap/zapping.h",
         "src/ic/call-optimization.cc",
@@ -2190,6 +2188,7 @@ filegroup(
         "src/interpreter/interpreter-intrinsics.h",
         "src/interpreter/prototype-assignment-sequence-builder.cc",
         "src/interpreter/prototype-assignment-sequence-builder.h",
+        "src/json/json-common-inl.h",
         "src/json/json-parser.cc",
         "src/json/json-parser.h",
         "src/json/json-stringifier.cc",
@@ -2476,6 +2475,7 @@ filegroup(
         "src/objects/shared-function-info.cc",
         "src/objects/shared-function-info.h",
         "src/objects/shared-function-info-inl.h",
+        "src/objects/simd-search.cc",
         "src/objects/simd.cc",
         "src/objects/simd.h",
         "src/objects/slots.h",
@@ -3331,6 +3331,7 @@ filegroup(
             "src/wasm/signature-hashing.h",
             "src/wasm/stacks.cc",
             "src/wasm/stacks.h",
+            "src/wasm/stacks-inl.h",
             "src/wasm/std-object-sizes.h",
             "src/wasm/streaming-decoder.cc",
             "src/wasm/streaming-decoder.h",
@@ -4618,6 +4619,7 @@ filegroup(
         "tools/metagen/layout_extract.py",
         "tools/metagen/layout_ir.py",
         "tools/metagen/metagen.py",
+        "tools/metagen/sandbox_offsets.py",
     ],
 )
 
@@ -4706,6 +4708,7 @@ py_binary(
         "tools/metagen/layout_extract.py",
         "tools/metagen/layout_ir.py",
         "tools/metagen/metagen.py",
+        "tools/metagen/sandbox_offsets.py",
     ],
     # tools/metagen/ is a Python package, so the scripts import each
     # other as `from metagen import ...`, which needs the package's
@@ -5038,6 +5041,11 @@ v8_library(
         ":icu/v8_base_without_compiler_files",
     ] + select({
         ":is_v8_use_metagen": [":icu/run_metagen"],
+        "//conditions:default": [],
+    }),
+    local_defines = select({
+        # Match third_party/highway/BUILD.gn: disable SVE targets on arm64.
+        "@v8//bazel/config:is_arm64": ["HWY_BROKEN_TARGETS=HWY_ALL_SVE"],
         "//conditions:default": [],
     }),
     noicu_deps = [

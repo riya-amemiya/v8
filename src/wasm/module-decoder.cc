@@ -485,11 +485,14 @@ class ValidateFunctionsTask : public JobTask {
       DCHECK_LE(0, func_index);
 
       zone.Reset();
-      if (!ValidateFunction(func_index, &zone, &detected_features)) {
+      WasmDetectedFeatures per_function_detected_features;
+      if (!ValidateFunction(func_index, &zone,
+                            &per_function_detected_features)) {
         // No need to validate any more functions.
         next_function_.store(after_last_function_, std::memory_order_relaxed);
         return;
       }
+      detected_features |= per_function_detected_features;
     } while (!delegate->ShouldYield());
     UpdateDetectedFeatures(detected_features);
   }
@@ -507,12 +510,14 @@ class ValidateFunctionsTask : public JobTask {
     FunctionBody body{function.sig, function.code.offset(),
                       wire_bytes_.begin() + function.code.offset(),
                       wire_bytes_.begin() + function.code.end_offset()};
+    FunctionBodyHints hints;
     DecodeResult validation_result = ValidateFunctionBody(
-        zone, enabled_features_, module_, detected_features, body);
+        zone, enabled_features_, module_, detected_features, body, &hints);
     if (V8_UNLIKELY(validation_result.failed())) {
       SetError(func_index, std::move(validation_result).error());
       return false;
     }
+    function.set_hints(hints);
     return true;
   }
 
@@ -589,6 +594,23 @@ WasmError ValidateFunctions(const WasmModule* module,
   return validation_error;
 }
 
+WasmError ValidateDetectedFeatures(WasmDetectedFeatures detected_features) {
+  if (v8_flags.wasm_allow_mixed_eh_for_testing) return {};
+  WasmDetectedFeatures incompatible =
+      detected_features.LegacyEHIncompatibleFeatures();
+  if (V8_LIKELY(incompatible.empty())) return {};
+  if (incompatible.has_exnref()) {
+    return WasmError(
+        0,
+        "module uses a mix of legacy and new exception handling instructions");
+  }
+  WasmDetectedFeature first_feature = static_cast<WasmDetectedFeature>(
+      base::bits::CountTrailingZerosNonZero(incompatible.ToIntegral()));
+  return WasmError(0,
+                   "legacy exception handling cannot be used with feature '%s'",
+                   name(first_feature));
+}
+
 WasmError GetWasmErrorWithName(base::Vector<const uint8_t> wire_bytes,
                                int func_index, const WasmModule* module,
                                WasmError error) {
@@ -608,6 +630,7 @@ WasmError GetWasmErrorWithName(base::Vector<const uint8_t> wire_bytes,
 DecodedNameSection::DecodedNameSection(base::Vector<const uint8_t> wire_bytes,
                                        WireBytesRef name_section) {
   if (name_section.is_empty()) return;  // No name section.
+  DCHECK(ModuleWireBytes(wire_bytes).BoundsCheck(name_section));
   Decoder decoder(wire_bytes.begin() + name_section.offset(),
                   wire_bytes.begin() + name_section.end_offset(),
                   name_section.offset());

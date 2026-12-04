@@ -12,6 +12,7 @@
 #include "src/common/code-memory-access-inl.h"
 #include "src/common/globals.h"
 #include "src/heap/base-page.h"
+#include "src/heap/heap.h"
 #include "src/heap/incremental-marking.h"
 #include "src/heap/marking-state-inl.h"
 #include "src/heap/memory-allocator.h"
@@ -19,6 +20,7 @@
 #include "src/heap/mutable-page-inl.h"
 #include "src/heap/spaces.h"
 #include "src/objects/heap-object.h"
+#include "src/sandbox/check.h"
 
 namespace v8::internal {
 
@@ -59,20 +61,9 @@ MemoryChunk::MainThreadFlags MutablePage::OldGenerationPageFlags(
     MarkingMode marking_mode, AllocationSpace space) {
   MemoryChunk::MainThreadFlags flags_to_set = MemoryChunk::NO_FLAGS;
 
-#if V8_ENABLE_STICKY_MARK_BITS_BOOL
-  if constexpr (v8_flags.sticky_mark_bits.value()) {
-    if (space != OLD_SPACE) {
-      flags_to_set |= MemoryChunk::STICKY_MARK_BIT_CONTAINS_ONLY_OLD;
-    }
-  }
-#endif  // V8_ENABLE_STICKY_MARK_BITS_BOOL
-
   if (marking_mode == MarkingMode::kMajorMarking) {
     flags_to_set |= MemoryChunk::POINTERS_TO_HERE_ARE_INTERESTING |
                     MemoryChunk::POINTERS_FROM_HERE_ARE_INTERESTING;
-#if V8_ENABLE_STICKY_MARK_BITS_BOOL
-    flags_to_set |= MemoryChunk::STICKY_MARK_BIT_IS_MAJOR_GC_IN_PROGRESS;
-#endif
   } else if (IsAnyWritableSharedSpace(space)) {
     // We need to track pointers into the SHARED_SPACE for OLD_TO_SHARED.
     flags_to_set |= MemoryChunk::POINTERS_TO_HERE_ARE_INTERESTING;
@@ -90,11 +81,6 @@ MemoryChunk::MainThreadFlags MutablePage::YoungGenerationPageFlags(
       MemoryChunk::POINTERS_TO_HERE_ARE_INTERESTING;
   if (marking_mode != MarkingMode::kNoMarking) {
     flags |= MemoryChunk::POINTERS_FROM_HERE_ARE_INTERESTING;
-#if V8_ENABLE_STICKY_MARK_BITS_BOOL
-    if (marking_mode == MarkingMode::kMajorMarking) {
-      flags |= MemoryChunk::STICKY_MARK_BIT_IS_MAJOR_GC_IN_PROGRESS;
-    }
-#endif
   }
   return flags;
 }
@@ -187,6 +173,11 @@ void MutablePage::ReleaseAllocatedMemoryNeededForWritableChunk() {
   ReleaseTypedSlotSet(OLD_TO_NEW);
   ReleaseTypedSlotSet(OLD_TO_OLD);
   ReleaseTypedSlotSet(OLD_TO_SHARED);
+  if (heap()->gc_state() == Heap::TEAR_DOWN) {
+    set_is_in_old_to_new_pages(false);
+  } else {
+    SBXCHECK(!is_in_old_to_new_pages());
+  }
 
   if (!is_large()) {
     NormalPage* page = static_cast<NormalPage*>(this);

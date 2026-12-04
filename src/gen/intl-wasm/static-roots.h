@@ -47,16 +47,8 @@ struct StaticReadOnlyRoot {
       kUncachedExternalInternalizedOneByteStringMap + 40;
   static constexpr Tagged_t kUncachedExternalOneByteStringMap =
       kUncachedExternalTwoByteStringMap + 40;
-  static constexpr Tagged_t kSharedUncachedExternalTwoByteStringMap =
-      kUncachedExternalOneByteStringMap + 40;
-  static constexpr Tagged_t kSharedUncachedExternalOneByteStringMap =
-      kSharedUncachedExternalTwoByteStringMap + 40;
-  static constexpr Tagged_t kSharedExternalTwoByteStringMap =
-      kSharedUncachedExternalOneByteStringMap + 40;
-  static constexpr Tagged_t kSharedExternalOneByteStringMap =
-      kSharedExternalTwoByteStringMap + 40;
   static constexpr Tagged_t kExternalTwoByteStringMap =
-      kSharedExternalOneByteStringMap + 40;
+      kUncachedExternalOneByteStringMap + 40;
   static constexpr Tagged_t kExternalOneByteStringMap =
       kExternalTwoByteStringMap + 40;
   static constexpr Tagged_t kConsTwoByteStringMap =
@@ -179,13 +171,13 @@ struct StaticReadOnlyRoot {
       kMinusInfinityValue + 12;
   static constexpr Tagged_t kPromiseRejectReactionJobTaskMap =
       kPromiseFulfillReactionJobTaskMap + 40;
-  // -- End of values that fit in arm64 add/sub immediates --
   static constexpr Tagged_t kAsyncResumeTaskMap =
       kPromiseRejectReactionJobTaskMap + 40;
   static constexpr Tagged_t kCallableTaskMap = kAsyncResumeTaskMap + 40;
   static constexpr Tagged_t kCallbackTaskMap = kCallableTaskMap + 40;
   static constexpr Tagged_t kPromiseResolveThenableJobTaskMap =
       kCallbackTaskMap + 40;
+  // -- End of values that fit in arm64 add/sub immediates --
   static constexpr Tagged_t kAccessCheckInfoMap =
       kPromiseResolveThenableJobTaskMap + 40;
   static constexpr Tagged_t kAccessorPairMap = kAccessCheckInfoMap + 40;
@@ -299,8 +291,7 @@ struct StaticReadOnlyRoot {
       kWasmCapiFunctionDataMap + 40;
   static constexpr Tagged_t kWasmInternalFunctionMap =
       kWasmExportedFunctionDataMap + 40;
-  static constexpr Tagged_t kWasmFuncRefMap = kWasmInternalFunctionMap + 40;
-  static constexpr Tagged_t kWasmResumeDataMap = kWasmFuncRefMap + 40;
+  static constexpr Tagged_t kWasmResumeDataMap = kWasmInternalFunctionMap + 40;
   static constexpr Tagged_t kWasmSuspenderObjectMap = kWasmResumeDataMap + 40;
   static constexpr Tagged_t kWasmContinuationObjectMap =
       kWasmSuspenderObjectMap + 40;
@@ -1237,7 +1228,7 @@ struct StaticReadOnlyRoot {
   static constexpr Tagged_t kLastAllocatedRoot = 0x1b00f5;
 };
 
-static constexpr std::array<Tagged_t, 1029> StaticReadOnlyRootsPointerTable = {
+static constexpr std::array<Tagged_t, 1024> StaticReadOnlyRootsPointerTable = {
     StaticReadOnlyRoot::kUndefinedValue,
     StaticReadOnlyRoot::kTheHoleValue,
     StaticReadOnlyRoot::kNullValue,
@@ -1331,7 +1322,6 @@ static constexpr std::array<Tagged_t, 1029> StaticReadOnlyRootsPointerTable = {
     StaticReadOnlyRoot::kSourceTextModuleMap,
     StaticReadOnlyRoot::kSwissNameDictionaryMap,
     StaticReadOnlyRoot::kSyntheticModuleMap,
-    StaticReadOnlyRoot::kWasmFuncRefMap,
     StaticReadOnlyRoot::kWasmNullMap,
     StaticReadOnlyRoot::kWasmResumeDataMap,
     StaticReadOnlyRoot::kWasmContinuationObjectMap,
@@ -1386,10 +1376,6 @@ static constexpr std::array<Tagged_t, 1029> StaticReadOnlyRootsPointerTable = {
     StaticReadOnlyRoot::kUncachedExternalOneByteStringMap,
     StaticReadOnlyRoot::kSharedSeqOneByteStringMap,
     StaticReadOnlyRoot::kSharedSeqTwoByteStringMap,
-    StaticReadOnlyRoot::kSharedExternalOneByteStringMap,
-    StaticReadOnlyRoot::kSharedExternalTwoByteStringMap,
-    StaticReadOnlyRoot::kSharedUncachedExternalOneByteStringMap,
-    StaticReadOnlyRoot::kSharedUncachedExternalTwoByteStringMap,
     StaticReadOnlyRoot::kUndefinedMap,
     StaticReadOnlyRoot::kNullMap,
     StaticReadOnlyRoot::kBooleanMap,

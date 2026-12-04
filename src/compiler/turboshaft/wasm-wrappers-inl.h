@@ -65,6 +65,50 @@ auto WasmWrapperTSGraphBuilder<Assembler>::BuildChangeInt32ToNumber(
 }
 
 template <typename Assembler>
+auto WasmWrapperTSGraphBuilder<Assembler>::BuildChangeFloat64ToNumber(
+    compiler::turboshaft::V<Float64> value) -> V<Number> {
+  if (is_inlining_into_js_) {
+    return __ ConvertFloat64ToNumber(value,
+                                     CheckForMinusZeroMode::kCheckForMinusZero);
+  }
+
+  Label<Number> done(&Asm());
+  Label<> outside_smi_range(&Asm());
+
+  V<Word32> v32 = __ TruncateFloat64ToInt32OverflowUndefined(value);
+  GOTO_IF_NOT(__ Float64Equal(value, __ ChangeInt32ToFloat64(v32)),
+              outside_smi_range);
+
+  // Preserve -0.0 as a HeapNumber rather than +0 Smi.
+  IF (__ Word32Equal(v32, 0)) {
+    GOTO_IF(__ Int32LessThan(__ Float64ExtractHighWord32(value), 0),
+            outside_smi_range);
+    GOTO(done, __ SmiConstant(Smi::zero()));
+  }
+
+  if constexpr (SmiValuesAre32Bits()) {
+    GOTO(done, __ TagSmi(v32));
+  } else {
+    DCHECK(SmiValuesAre31Bits());
+    V<Tuple<Word32, Word32>> add = __ Int32AddCheckOverflow(v32, v32);
+    V<Word32> ovf = __ template Projection<1>(add);
+    GOTO_IF(UNLIKELY(ovf), outside_smi_range);
+    GOTO(done, __ BitcastWord32ToSmi(__ template Projection<0>(add)));
+  }
+
+  BIND(outside_smi_range);
+  auto hn = __ template Allocate<HeapNumber>(
+      sizeof(HeapNumber), AllocationType::kYoung, kTaggedAligned);
+  __ InitializeField(hn, compiler::AccessBuilder::ForMap(),
+                     __ template LoadRoot<RootIndex::kHeapNumberMap>());
+  __ InitializeField(hn, compiler::AccessBuilder::ForHeapNumberValue(), value);
+  GOTO(done, __ FinishInitialization(std::move(hn)));
+
+  BIND(done, result);
+  return result;
+}
+
+template <typename Assembler>
 auto WasmWrapperTSGraphBuilder<Assembler>::BuildToJSFunctionRef(
     V<WasmFuncRef> ret, V<Context> context) -> V<Object> {
   V<WasmInternalFunction> internal = this->LoadInternalFunctionFromFuncRef(
@@ -100,8 +144,7 @@ auto WasmWrapperTSGraphBuilder<Assembler>::ToJS(OpIndex ret,
         return CallBuiltin<WasmFloat32ToNumberDescriptor>(
             Builtin::kWasmFloat32ToNumber, Operator::kNoProperties, ret);
       case NumericKind::kF64:
-        return CallBuiltin<WasmFloat64ToTaggedDescriptor>(
-            Builtin::kWasmFloat64ToNumber, Operator::kNoProperties, ret);
+        return BuildChangeFloat64ToNumber(ret);
       case NumericKind::kS128:
       case NumericKind::kI8:
       case NumericKind::kI16:
@@ -708,6 +751,7 @@ void WasmWrapperTSGraphBuilder<Assembler>::BuildCapiCallWrapper() {
   __ Bind(__ NewBlock());
   V<WasmImportData> import_data = __ template Parameter<WasmImportData>(0);
   // Wasm parameters.
+  DCHECK_LE(sig_->parameter_count(), wasm::kV8MaxWasmFunctionParams);
   base::SmallVector<OpIndex, 8> wasm_params;
   for (int i = 0; i < static_cast<int>(sig_->parameter_count()); ++i) {
     wasm_params.push_back(
@@ -738,6 +782,9 @@ void WasmWrapperTSGraphBuilder<Assembler>::BuildCapiCallWrapper() {
   V<Object> function_node =
       __ LoadTaggedField(import_data, offsetof(WasmImportData, callable_));
   V<HeapObject> shared = LoadSharedFunctionInfo(function_node);
+  // This loads WasmCapiFunctionData through the in-sandbox callable->shared
+  // chain without checking that its signature matches import_data->sig() /
+  // sig_, which is fine because it is only used by standalone C-API (wee8).
   V<WasmCapiFunctionData> function_data =
       __ template LoadTrustedPointer<kWasmCapiFunctionDataTrustedPointerTag>(
           shared, LoadOp::Kind::TaggedBase(),
@@ -750,15 +797,20 @@ void WasmWrapperTSGraphBuilder<Assembler>::BuildCapiCallWrapper() {
   __ Store(c_entry_fp, fp_value, StoreOp::Kind::RawAligned(),
            MemoryRepresentation::UintPtr(), compiler::kNoWriteBarrier);
 
-  V<WordPtr> call_target =
-      BuildLoadCallTargetFromCapiFunctionData(function_data);
+  LoadOp::Kind callback_load_kind = LoadOp::Kind::TaggedBase().Immutable();
+  callback_load_kind.maybe_unaligned =
+      !SupportedOperations::IsUnalignedLoadSupported(
+          MemoryRepresentation::UintPtr());
+  V<WordPtr> callback = __ Load(function_data, callback_load_kind,
+                                MemoryRepresentation::UintPtr(),
+                                offsetof(WasmCapiFunctionData, callback_));
 
   // Parameters: Address host_data_foreign, Address arguments.
   auto host_sig =
       FixedSizeSignature<MachineType>::Returns(MachineType::Pointer())
           .Params(MachineType::AnyTagged(), MachineType::Pointer());
   OpIndex return_value =
-      __ CallC(&host_sig, call_target, {host_data_foreign, values});
+      __ CallC(&host_sig, callback, {host_data_foreign, values});
 
   IF_NOT (__ WordPtrEqual(return_value, 0)) {
     WasmRethrowExplicitContextDescriptor interface_descriptor;
@@ -779,7 +831,7 @@ void WasmWrapperTSGraphBuilder<Assembler>::BuildCapiCallWrapper() {
     __ Unreachable();
   }
 
-  DCHECK_LT(sig_->return_count(), wasm::kV8MaxWasmFunctionReturns);
+  DCHECK_LE(sig_->return_count(), wasm::kV8MaxWasmFunctionReturns);
   size_t return_count = sig_->return_count();
   if (return_count == 0) {
     __ Return(__ Word32Constant(0));

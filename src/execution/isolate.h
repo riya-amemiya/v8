@@ -159,6 +159,7 @@ class Simulator;
 class SnapshotData;
 class StackFrame;
 class StringTable;
+class PrototypeHasCache;
 class StubCache;
 class ThreadManager;
 class ThreadState;
@@ -935,13 +936,15 @@ class V8_EXPORT_PRIVATE Isolate final : private HiddenFactory {
   class V8_NODISCARD ExceptionScope {
    public:
     // Scope currently can only be used for regular exceptions,
-    // not termination exception.
+    // not termination exception. Saves and restores both the pending exception
+    // and pending message.
     inline explicit ExceptionScope(Isolate* isolate);
     inline ~ExceptionScope();
 
    private:
     Isolate* isolate_;
     Handle<Object> exception_;
+    Handle<Object> pending_message_;
   };
 
   void SetCaptureStackTraceForUncaughtExceptions(
@@ -1376,6 +1379,9 @@ class V8_EXPORT_PRIVATE Isolate final : private HiddenFactory {
   StubCache* load_stub_cache() const { return load_stub_cache_; }
   StubCache* store_stub_cache() const { return store_stub_cache_; }
   StubCache* define_own_stub_cache() const { return define_own_stub_cache_; }
+  PrototypeHasCache* prototype_has_cache() const {
+    return prototype_has_cache_;
+  }
   Deoptimizer* GetAndClearCurrentDeoptimizer() {
     Deoptimizer* result = current_deoptimizer_;
     CHECK_NOT_NULL(result);
@@ -1609,13 +1615,17 @@ class V8_EXPORT_PRIVATE Isolate final : private HiddenFactory {
 
   bool initialized_from_snapshot() { return initialized_from_snapshot_; }
 
-  bool NeedsSourcePositions() const;
+  // Returns true if source positions and eager Script line ends computation
+  // are needed. Implies NeedsSourcePositionTables().
+  bool NeedsSourcePositionsAndLineEnds() const;
 
   bool IsLoggingCodeCreation() const;
 
   bool AllowsCodeCompaction() const;
 
-  bool NeedsDetailedOptimizedCodeLineInfo() const;
+  // Returns true if source position tables are needed for bytecode and
+  // optimized code (without necessarily eagerly computing Script line ends).
+  bool NeedsSourcePositionTables() const;
 
   bool is_best_effort_code_coverage() const {
     return code_coverage_mode() == debug::CoverageMode::kBestEffort;
@@ -1938,7 +1948,7 @@ class V8_EXPORT_PRIVATE Isolate final : private HiddenFactory {
 
   void SetReleaseCppHeapCallback(v8::Isolate::ReleaseCppHeapCallback callback);
 
-  void RunReleaseCppHeapCallback(std::unique_ptr<v8::CppHeap> cpp_heap);
+  void RunReleaseCppHeapCallback(std::unique_ptr<CppHeap> cpp_heap);
   std::shared_ptr<bool> cpp_heap_isolate_alive_token() const;
 
 #ifdef V8_ENABLE_PROMISE_HOOKS
@@ -2117,19 +2127,6 @@ class V8_EXPORT_PRIVATE Isolate final : private HiddenFactory {
       DirectHandle<NativeContext>, DirectHandle<JSObject> Error,
       DirectHandle<JSArray> sites);
   bool HasPrepareStackTraceCallback() const;
-
-  v8::CrashKey AllocateCrashKeyString(const char key[], CrashKeySize size);
-  v8::CrashKey AddCrashKeyString(const char key[], CrashKeySize size,
-                                 std::string_view value);
-  void SetCrashKeyString(CrashKey crash_key, std::string_view value);
-
-  // Deprecated - to be deleted once embedders migrate to
-  // v8::V8::SetCrashKeyCallbacks.
-  void SetCrashKeyStringCallbacks(
-      AllocateCrashKeyStringCallback allocate_callback,
-      SetCrashKeyStringCallback set_callback);
-
-  bool HasCrashKeyStringCallbacks();
 
 #if defined(V8_ENABLE_ETW_STACK_WALKING)
   // Specifies the callback called when an ETW tracing session starts.
@@ -2369,13 +2366,12 @@ class V8_EXPORT_PRIVATE Isolate final : private HiddenFactory {
   Tagged<Object> current_microtask_native_context() const {
     return isolate_data_.current_microtask_native_context_;
   }
-  void set_current_microtask_native_context(Tagged<Object> context) {
-    isolate_data_.current_microtask_native_context_ = context;
+  void ClearCurrentMicrotaskQueueCache() {
+    isolate_data_.ClearCurrentMicrotaskQueueCache();
   }
-  Address current_microtask_native_context_address() {
-    return reinterpret_cast<Address>(
-        &isolate_data_.current_microtask_native_context_);
-  }
+#ifdef VERIFY_HEAP
+  void VerifyCurrentMicrotaskQueueCache();
+#endif  // VERIFY_HEAP
 
   struct PromiseHookFields {
     using HasContextPromiseHook = base::BitField<bool, 0, 1>;
@@ -2435,14 +2431,6 @@ class V8_EXPORT_PRIVATE Isolate final : private HiddenFactory {
   std::vector<std::unique_ptr<wasm::StackMemory>>& wasm_stacks() {
     return wasm_stacks_;
   }
-
-  // Centralizes all the shared logic for switching stacks: saving the register
-  // state, updating the active stack, the stack pointer, the stack limit, the
-  // central stack info, ...
-  template <wasm::JumpBuffer::StackState new_state_of_old_stack,
-            wasm::JumpBuffer::StackState expected_target_state>
-  void SwitchStacks(wasm::StackMemory* from, wasm::StackMemory* to, Address sp,
-                    Address fp, Address pc);
 
   // Retires {stack}, to be called when returning or throwing from this
   // stack.
@@ -2683,6 +2671,7 @@ class V8_EXPORT_PRIVATE Isolate final : private HiddenFactory {
   StubCache* load_stub_cache_ = nullptr;
   StubCache* store_stub_cache_ = nullptr;
   StubCache* define_own_stub_cache_ = nullptr;
+  PrototypeHasCache* prototype_has_cache_ = nullptr;
   Deoptimizer* current_deoptimizer_ = nullptr;
   bool deoptimizer_lazy_throw_ = false;
   MaterializedObjectStore* materialized_object_store_ = nullptr;
@@ -3024,9 +3013,6 @@ class V8_EXPORT_PRIVATE Isolate final : private HiddenFactory {
   std::unique_ptr<wasm::LiftoffCompilationContext> wasm_liftoff_context_;
 #endif  // V8_ENABLE_WEBASSEMBLY
 
-  AllocateCrashKeyStringCallback allocate_crash_key_string_callback_;
-  SetCrashKeyStringCallback set_crash_key_string_callback_;
-
 #ifdef V8_ENABLE_WASM_SIMD256_REVEC
   compiler::turboshaft::WasmRevecVerifier* wasm_revec_verifier_for_test_ =
       nullptr;
@@ -3156,7 +3142,7 @@ class StackLimitCheck {
   static bool HasOverflowed(LocalIsolate* local_isolate);
 
   // Use this to check for stack-overflow when entering runtime from JS code.
-  bool JsHasOverflowed(uintptr_t gap = 0) const;
+  V8_EXPORT_PRIVATE bool JsHasOverflowed(uintptr_t gap = 0) const;
 
 #if V8_ENABLE_WEBASSEMBLY
   // Use this to check for stack-overflow when entering runtime from Wasm code.
@@ -3190,14 +3176,35 @@ class StackLimitCheck {
 
 // This macro may be used in context that disallows JS execution.
 // That is why it checks only for a stack overflow and termination.
-#define STACK_CHECK(isolate, result_value)                                     \
+#define STACK_CHECK_VALUE(isolate, result_value)                               \
   do {                                                                         \
-    StackLimitCheck stack_check(isolate);                                      \
+    internal::Isolate* __isolate__ = (isolate);                                \
+    internal::StackLimitCheck stack_check(__isolate__);                        \
     if (V8_UNLIKELY(stack_check.InterruptRequested()) &&                       \
         V8_UNLIKELY(stack_check.HandleStackOverflowAndTerminationRequest())) { \
       return result_value;                                                     \
     }                                                                          \
   } while (false)
+
+#define STACK_CHECK(isolate) STACK_CHECK_VALUE(isolate, internal::kNullMaybe)
+
+// Unlike STACK_CHECK*, STACK_OVERFLOW_CHECK* checks only for physical stack
+// overflow and intentionally skips pending termination interrupts. Use this
+// only in bounded, side-effect-free helpers (e.g. JSWrappedFunction name and
+// length getters) where turning a pending termination request into an
+// exception would break callers.
+#define STACK_OVERFLOW_CHECK_VALUE(isolate, result_value) \
+  do {                                                    \
+    internal::Isolate* __isolate__ = (isolate);           \
+    internal::StackLimitCheck stack_check(__isolate__);   \
+    if (V8_UNLIKELY(stack_check.HasOverflowed())) {       \
+      __isolate__->StackOverflow();                       \
+      return result_value;                                \
+    }                                                     \
+  } while (false)
+
+#define STACK_OVERFLOW_CHECK(isolate) \
+  STACK_OVERFLOW_CHECK_VALUE(isolate, internal::kNullMaybe)
 
 class StackTraceFailureMessage {
  public:

@@ -237,6 +237,10 @@ void DumpTree(fast::Node* node, int depth, int* count) {
     case fast::NodeKind::kRegExpLiteral:
       detail = Snippet(node, 40);
       break;
+    case fast::NodeKind::kWasmBytesLiteral:
+      detail = StringPrintf("%zu bytes",
+                            node->Cast<fast::WasmBytesLiteral>()->bytes.size());
+      break;
     default:
       if (depth > 0 && (node->IsStatement() || node->IsExpression())) {
         detail = Snippet(node);
@@ -777,7 +781,7 @@ class Shell {
 
   bool Exec(const std::string& source, Execution* execution,
             uint64_t timeout_us = 0) {
-    std::string script = prelude_.empty() ? source : prelude_ + "\n" + source;
+    std::string script = PrependPrelude(prelude_, source);
     std::string error;
     if (timeout_us == 0) {
       timeout_us = runner_->options().timeout_us;

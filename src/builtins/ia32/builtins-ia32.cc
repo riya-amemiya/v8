@@ -591,12 +591,11 @@ void Builtins::Generate_ResumeGeneratorTrampoline(MacroAssembler* masm) {
   //  -- esp[0] : return address
   // -----------------------------------
   // Store input value into generator object.
-  __ mov(FieldOperand(edx, offsetof(JSGeneratorObject, input_or_debug_pos_)),
-         eax);
+  __ mov(FieldOperand(edx, offsetof(JSGeneratorObject, input_)), eax);
   Register object = WriteBarrierDescriptor::ObjectRegister();
   __ mov(object, edx);
-  __ RecordWriteField(object, offsetof(JSGeneratorObject, input_or_debug_pos_),
-                      eax, WriteBarrierDescriptor::SlotAddressRegister(),
+  __ RecordWriteField(object, offsetof(JSGeneratorObject, input_), eax,
+                      WriteBarrierDescriptor::SlotAddressRegister(),
                       SaveFPRegsMode::kIgnore);
   // Check that edx is still valid, RecordWrite might have clobbered it.
   __ AssertGeneratorObject(edx);
@@ -976,10 +975,11 @@ void Builtins::Generate_InterpreterEntryTrampoline(
                                  offsetof(BytecodeArray, max_arguments_)));
     __ lea(eax, Operand(frame_size, eax, times_system_pointer_size, 0));
 
-    // Do a stack check to ensure we don't go over the limit.
-    __ neg(eax);
-    __ add(eax, esp);
-    __ CompareStackLimit(eax, StackLimitKind::kRealStackLimit);
+    // Do a stack check to ensure we don't go over the limit. Guard against
+    // unsigned overflow when adding the limit to the required stack space.
+    __ add(eax, __ StackLimitAsOperand(StackLimitKind::kRealStackLimit));
+    __ j(carry, &stack_overflow);
+    __ cmp(esp, eax);
     __ j(below, &stack_overflow);
 
     // If ok, push undefined as the initial value for all register file entries.
@@ -1910,6 +1910,7 @@ void Builtins::Generate_BaselineOutOfLinePrologue(MacroAssembler* masm) {
     __ Move(scratch, esp);
     DCHECK_NE(frame_size, kJavaScriptCallNewTargetRegister);
     __ sub(scratch, frame_size);
+    __ j(carry, &call_stack_guard);
     __ CompareStackLimit(scratch, StackLimitKind::kInterruptStackLimit);
     __ j(below, &call_stack_guard);
   }
@@ -3023,10 +3024,7 @@ void OnStackReplacement(MacroAssembler* masm, OsrSourceTier source,
                         Register expected_osr_offset) {
   Label jump_to_optimized_code;
   {
-    // If maybe_target_code is not null, no need to call into runtime. A
-    // precondition here is: if maybe_target_code is an InstructionStream
-    // object, it must NOT be marked_for_deoptimization (callers must ensure
-    // this).
+    // If maybe_target_code is not null, no need to call into runtime.
     __ cmp(maybe_target_code, Immediate(0));
     __ j(not_equal, &jump_to_optimized_code, Label::kNear);
   }
@@ -3061,6 +3059,17 @@ void OnStackReplacement(MacroAssembler* masm, OsrSourceTier source,
     }
 
     __ bind(&next);
+  }
+
+  // The code may have been marked for deoptimization since the caller loaded
+  // it, e.g. by a GC during the budget interrupt. Return to the caller in that
+  // case. There are no further runtime calls between here and OSR entry.
+  {
+    Label not_marked;
+    __ TestCodeIsMarkedForDeoptimization(eax);
+    __ j(zero, &not_marked, Label::kNear);
+    __ ret(0);
+    __ bind(&not_marked);
   }
 
   if (source == OsrSourceTier::kInterpreter) {
@@ -3716,7 +3725,6 @@ void JSToWasmWrapperHelper(MacroAssembler* masm, wasm::Promise mode) {
     //
     // Register Choices:
     // - total_space: edx (scratch, will hold total bytes needed on stack).
-    // - hypothetical_esp: esi (scratch, original_fp is no longer needed).
     //   Cannot use ecx because ecx holds new_wrapper_buffer (under
     //   stack-switching), nor edi which holds wrapper_buffer.
     Register total_space = edx;
@@ -3729,15 +3737,12 @@ void JSToWasmWrapperHelper(MacroAssembler* masm, wasm::Promise mode) {
     __ sub(total_space, Immediate(stack_params_offset));
     __ add(total_space, result_size);
 
-    // Compare esp - total_space with the real stack limit.
-    // Note: esp - total_space will not underflow because esp is a valid stack
-    // pointer (far above 0) and total_space is bounded by Wasm limits (~tens of
-    // KiB). Thus, the unsigned comparison (below) against the real stack limit
-    // is safe.
-    Register hypothetical_esp = esi;
-    __ mov(hypothetical_esp, esp);
-    __ sub(hypothetical_esp, total_space);
-    __ CompareStackLimit(hypothetical_esp, StackLimitKind::kRealStackLimit);
+    // Compare esp against real_stack_limit + total_space, checking for
+    // unsigned overflow.
+    __ add(total_space,
+           __ StackLimitAsOperand(StackLimitKind::kRealStackLimit));
+    __ j(carry, &stack_overflow);
+    __ cmp(esp, total_space);
     __ j(below, &stack_overflow);
   }
 
@@ -4019,8 +4024,10 @@ void Generate_WasmResumeHelper(MacroAssembler* masm, wasm::OnResume on_resume) {
   Register target_stack = edx;
   __ Move(target_stack,
           FieldOperand(suspender, offsetof(WasmSuspenderObject, stack_)));
+  // Preserve kContextRegister across SwitchStacks; the kThrow path passes it to
+  // Runtime::kThrow (which needs a valid context for Isolate::Throw/debugger).
   SwitchStacks(masm, ExternalReference::wasm_resume_jspi_stack(), target_stack,
-               &suspend, suspender, {target_stack});
+               &suspend, suspender, {target_stack, kContextRegister});
   suspender = no_reg;
 
   // -------------------------------------------
@@ -4036,9 +4043,12 @@ void Generate_WasmResumeHelper(MacroAssembler* masm, wasm::OnResume on_resume) {
     // Pop this frame now. The unwinder expects that the first WASM_JSPI
     // frame is the outermost one.
     __ LeaveFrame(StackFrame::WASM_JSPI);
+    // Enter an INTERNAL frame so Runtime::kThrow sees a valid frame for
+    // WasmReject while keeping WasmToJsWrapper's return PC paired with its
+    // frame.
+    __ EnterFrame(StackFrame::INTERNAL);
     // Forward the onRejected value to kThrow.
     __ push(kReturnRegister0);
-    __ Move(kContextRegister, Smi::zero());
     __ CallRuntime(Runtime::kThrow);
   } else {
     // Resume the stack normally.
@@ -4185,16 +4195,15 @@ void Builtins::Generate_WasmFXResumeThrowRef(MacroAssembler* masm) {
 
 void Builtins::Generate_WasmFXSuspend(MacroAssembler* masm) {
   __ EnterFrame(StackFrame::WASM_STACK_EXIT);
-  Register tag = WasmFXSuspendDescriptor::GetRegisterParameter(0);
+  Register tag_index = WasmFXSuspendDescriptor::GetRegisterParameter(0);
   Register cont = WasmFXSuspendDescriptor::GetRegisterParameter(1);
   Register arg_buffer = WasmFXSuspendDescriptor::GetRegisterParameter(2);
   Label resume;
-  __ Push(arg_buffer);
   __ Push(cont);
   __ Push(kContextRegister);
   {
     FrameScope scope(masm, StackFrame::MANUAL);
-    DCHECK(!AreAliased(edi, tag, cont, arg_buffer));
+    DCHECK(!AreAliased(edi, tag_index, cont, arg_buffer));
     Register scratch = edi;
     __ PrepareCallCFunction(7, scratch);
     __ Move(Operand(esp, 0 * kSystemPointerSize),
@@ -4203,7 +4212,7 @@ void Builtins::Generate_WasmFXSuspend(MacroAssembler* masm) {
     __ mov(MemOperand(esp, 2 * kSystemPointerSize), ebp);
     __ LoadLabelAddress(scratch, &resume);
     __ mov(MemOperand(esp, 3 * kSystemPointerSize), scratch);
-    __ mov(MemOperand(esp, 4 * kSystemPointerSize), tag);
+    __ mov(MemOperand(esp, 4 * kSystemPointerSize), tag_index);
     __ mov(MemOperand(esp, 5 * kSystemPointerSize), cont);
     __ mov(MemOperand(esp, 6 * kSystemPointerSize), arg_buffer);
     __ CallCFunction(ExternalReference::wasm_suspend_wasmfx_stack(), 7);
@@ -4213,7 +4222,6 @@ void Builtins::Generate_WasmFXSuspend(MacroAssembler* masm) {
   __ Pop(kContextRegister);
   cont = kReturnRegister0;
   __ Pop(cont);
-  __ Pop(arg_buffer);
 
   Label ok;
   __ test(target_stack, target_stack);
@@ -4234,7 +4242,7 @@ void Builtins::Generate_WasmFXSuspend(MacroAssembler* masm) {
 
 void Builtins::Generate_WasmFXSwitch(MacroAssembler* masm) {
   __ EnterFrame(StackFrame::WASM_STACK_EXIT);
-  Register tag = WasmFXSwitchDescriptor::GetRegisterParameter(0);
+  Register tag_index = WasmFXSwitchDescriptor::GetRegisterParameter(0);
   Register cont = WasmFXSwitchDescriptor::GetRegisterParameter(1);
   Register target_stack_reg = WasmFXSwitchDescriptor::GetRegisterParameter(2);
   Register arg_buffer_reg = WasmFXSwitchDescriptor::GetRegisterParameter(3);
@@ -4258,7 +4266,7 @@ void Builtins::Generate_WasmFXSwitch(MacroAssembler* masm) {
     __ mov(MemOperand(esp, 2 * kSystemPointerSize), ebp);
     __ LoadLabelAddress(scratch, &resume);
     __ mov(MemOperand(esp, 3 * kSystemPointerSize), scratch);
-    __ mov(MemOperand(esp, 4 * kSystemPointerSize), tag);
+    __ mov(MemOperand(esp, 4 * kSystemPointerSize), tag_index);
     __ mov(MemOperand(esp, 5 * kSystemPointerSize), cont);
     __ mov(MemOperand(esp, 6 * kSystemPointerSize), target_stack_reg);
     __ mov(MemOperand(esp, 7 * kSystemPointerSize), arg_buffer_reg);

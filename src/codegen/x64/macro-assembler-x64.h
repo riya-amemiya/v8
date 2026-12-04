@@ -104,7 +104,11 @@ class V8_EXPORT_PRIVATE MacroAssembler
   V8_ASM_PUSH void Push(V8_REG_IN Register src);
   V8_ASM_PUSH void Push(Operand src);
   V8_ASM_PUSH void Push(Immediate value);
-  V8_ASM_PUSH V8_REG_CLOBBERS(kScratchRegister) void Push(Tagged<Smi> smi);
+  // Only needs kScratchRegister if the tagged value doesn't fit in 32 bits.
+  V8_ASM_PUSH
+  V8_REG_CLOBBERS_IF(smi > 2147483647, kScratchRegister)
+  V8_REG_CLOBBERS_IF(smi < -2147483648, kScratchRegister)
+  void Push(Tagged<Smi> smi);
   V8_ASM_PUSH void Push(Tagged<TaggedIndex> index) {
     Push(Immediate(static_cast<uint32_t>(index.ptr())));
   }
@@ -153,10 +157,6 @@ class V8_EXPORT_PRIVATE MacroAssembler
   void CheckPageFlag(V8_REG_IN Register object, V8_REG_SCRATCH Register scratch,
                      int mask, Condition cc, V8_ASM_BRANCH Label* condition_met,
                      Label::Distance condition_met_distance = Label::kFar);
-  void CheckMarkBit(V8_REG_IN Register object, V8_REG_SCRATCH Register scratch0,
-                    V8_REG_SCRATCH Register scratch1, Condition cc,
-                    V8_ASM_BRANCH Label* condition_met,
-                    Label::Distance condition_met_distance = Label::kFar);
   void JumpIfMarking(V8_ASM_BRANCH Label* is_marking,
                      Label::Distance condition_met_distance = Label::kFar);
   void JumpIfNotMarking(V8_ASM_BRANCH Label* not_marking,
@@ -418,7 +418,7 @@ class V8_EXPORT_PRIVATE MacroAssembler
 
   // This can be used in testing to ensure we never rely on what is in the
   // unused smi bits.
-  void ClobberDecompressedSmiBits(V8_REG_INOUT Register smi);
+  void ClobberDecompressedSmiBits(V8_REG_VALUE_PRESERVING Register smi);
 
   // Abort execution if argument is a smi, enabled via --debug-code.
   void AssertNotSmi(V8_REG_IN Register object) NOOP_UNLESS_DEBUG_CODE;
@@ -529,7 +529,10 @@ class V8_EXPORT_PRIVATE MacroAssembler
       movq(dst, Immediate64(x));
     }
   }
-  V8_REG_CLOBBERS(kScratchRegister) void Move(Operand dst, intptr_t x);
+  // Only needs kScratchRegister if {x} doesn't fit in 32 bits.
+  V8_REG_CLOBBERS_IF(x > 2147483647, kScratchRegister)
+  V8_REG_CLOBBERS_IF(x < -2147483648, kScratchRegister)
+  void Move(Operand dst, intptr_t x);
   void Move(V8_REG_OUT Register dst, Tagged<Smi> source);
 
   V8_REG_CLOBBERS(kScratchRegister)
@@ -834,6 +837,41 @@ class V8_EXPORT_PRIVATE MacroAssembler
   // CheckStackAlignment when V8_X64_16BYTE_STACK_ALIGNMENT_BOOL is enabled
   // by default.
   void AssertSpAlignedForCall() NOOP_UNLESS_DEBUG_CODE;
+
+  // Checks that rbp is 16-byte aligned. Used right after a frame pointer is set
+  // up (`push rbp; mov rbp, rsp`), which holds for every V8 frame when the
+  // caller kept rsp aligned at its call (or when the callee popped its return
+  // address before setting up the frame). Preserves EFLAGS. No-op unless
+  // V8_X64_16BYTE_STACK_ALIGNMENT_BOOL and --debug-code.
+  void AssertFpAligned() NOOP_UNLESS_DEBUG_CODE;
+
+  // Disables AssertSpAlignedForCall while in scope. Only for calls that are
+  // intentionally made with a misaligned rsp, e.g. the call to
+  // BaselineOutOfLinePrologue at the very start of baseline code, before that
+  // code has a frame.
+  class V8_NODISCARD NoSpAlignmentCheckScope {
+   public:
+#ifdef V8_ENABLE_DEBUG_CODE
+    explicit NoSpAlignmentCheckScope(MacroAssembler* masm)
+        : masm_(masm), old_value_(masm->skip_sp_alignment_check_for_call_) {
+      masm_->skip_sp_alignment_check_for_call_ = true;
+    }
+    ~NoSpAlignmentCheckScope() {
+      masm_->skip_sp_alignment_check_for_call_ = old_value_;
+    }
+#else
+    explicit NoSpAlignmentCheckScope(MacroAssembler*) {}
+    ~NoSpAlignmentCheckScope() = default;
+#endif  // V8_ENABLE_DEBUG_CODE
+    NoSpAlignmentCheckScope(const NoSpAlignmentCheckScope&) = delete;
+    NoSpAlignmentCheckScope& operator=(const NoSpAlignmentCheckScope&) = delete;
+
+#ifdef V8_ENABLE_DEBUG_CODE
+   private:
+    MacroAssembler* const masm_;
+    const bool old_value_;
+#endif  // V8_ENABLE_DEBUG_CODE
+  };
 
   void AssertFPCRState() NOOP_UNLESS_DEBUG_CODE;
   void CanonicalizeNaN(const DoubleRegister dst, const DoubleRegister src);
@@ -1232,8 +1270,10 @@ class V8_EXPORT_PRIVATE MacroAssembler
 
   // Allocates an EXIT/BUILTIN_EXIT/API_CALLBACK_EXIT frame with given number
   // of slots in non-GCed area.
+  V8_ASM_ENTER_EXIT_FRAME
   void EnterExitFrame(int extra_slots, StackFrame::Type frame_type);
-  V8_REG_CLOBBERS(rsi, rbp, kScratchRegister) void LeaveExitFrame();
+  V8_ASM_LEAVE_EXIT_FRAME V8_REG_CLOBBERS(
+      rsi, rbp, kScratchRegister) void LeaveExitFrame();
 
   // ---------------------------------------------------------------------------
   // JavaScript invokes
@@ -1441,14 +1481,17 @@ class V8_EXPORT_PRIVATE MacroAssembler
                                                 int num_arguments);
 
   // Convenience function: Same as above, but takes the fid instead.
-  V8_REG_CLOBBERS_CALLER_SAVED void CallRuntime(Runtime::FunctionId fid) {
+  V8_REG_CLOBBERS_CALLER_SAVED
+  V8_ASM_NO_FALLTHROUGH_IF(fid, Runtime::IsNonReturning)
+  void CallRuntime(Runtime::FunctionId fid) {
     const Runtime::Function* function = Runtime::FunctionForId(fid);
     CallRuntime(function, function->nargs);
   }
 
   // Convenience function: Same as above, but takes the fid instead.
-  V8_REG_CLOBBERS_CALLER_SAVED void CallRuntime(Runtime::FunctionId fid,
-                                                int num_arguments) {
+  V8_REG_CLOBBERS_CALLER_SAVED
+  V8_ASM_NO_FALLTHROUGH_IF(fid, Runtime::IsNonReturning)
+  void CallRuntime(Runtime::FunctionId fid, int num_arguments) {
     CallRuntime(Runtime::FunctionForId(fid), num_arguments);
   }
 
@@ -1511,6 +1554,12 @@ class V8_EXPORT_PRIVATE MacroAssembler
   void InvokePrologue(V8_REG_IN_CLOBBER Register expected_parameter_count,
                       V8_REG_IN Register actual_parameter_count,
                       InvokeType type);
+
+#ifdef V8_ENABLE_DEBUG_CODE
+  // Set by NoSpAlignmentCheckScope while emitting a call that is intentionally
+  // made with a misaligned rsp, so AssertSpAlignedForCall must not fire.
+  bool skip_sp_alignment_check_for_call_ = false;
+#endif  // V8_ENABLE_DEBUG_CODE
 
   DISALLOW_IMPLICIT_CONSTRUCTORS(MacroAssembler);
 };

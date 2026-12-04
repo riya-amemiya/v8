@@ -176,8 +176,6 @@ class V8_EXPORT_PRIVATE CodeStubAssembler
     return UncheckedCast<Smi>(value);
   }
 
-  TNode<String> TaggedToDirectString(TNode<Object> value, Label* fail);
-
   TNode<HeapObject> TaggedToHeapObject(TNode<Object> value, Label* fail) {
     GotoIf(TaggedIsSmi(value), fail);
     return UncheckedCast<HeapObject>(value);
@@ -1207,15 +1205,6 @@ class V8_EXPORT_PRIVATE CodeStubAssembler
   }
 
 #if V8_ENABLE_WEBASSEMBLY
-  // Returns WasmTrustedInstanceData|Smi.
-  TNode<Union<Smi, WasmTrustedInstanceData>>
-  LoadImportingInstanceDataFromWasmImportData(
-      TNode<WasmImportData> import_data) {
-    return LoadProtectedPointerField<Union<Smi, WasmTrustedInstanceData>>(
-        import_data,
-        offsetof(WasmImportData, protected_importing_instance_data_));
-  }
-
   // Returns WasmImportData or WasmTrustedInstanceData.
   TNode<Union<WasmImportData, WasmTrustedInstanceData>>
   LoadImplicitArgFromWasmInternalFunction(TNode<WasmInternalFunction> object) {
@@ -2938,6 +2927,11 @@ class V8_EXPORT_PRIVATE CodeStubAssembler
 
   TNode<Object> GetContinuationPreservedEmbedderData();
   void SetContinuationPreservedEmbedderData(TNode<Object> value);
+
+#ifdef DEBUG
+  void AssertIsStackOverflowError(TNode<Context> context,
+                                  TNode<Object> exception);
+#endif
 
   // Type checks.
   // Check whether the map is for an object with special properties, such as a
@@ -5029,11 +5023,6 @@ class V8_EXPORT_PRIVATE CodeStubAssembler
                               TNode<Uint8T> property_details,
                               Label* needs_resize);
 
-  TNode<BoolT> IsMarked(TNode<Object> object);
-
-  void GetMarkBit(TNode<IntPtrT> object, TNode<IntPtrT>* cell,
-                  TNode<IntPtrT>* mask);
-
   TNode<BoolT> IsPageFlagSet(TNode<IntPtrT> object, int mask) {
     TNode<IntPtrT> header = MemoryChunkFromAddress(object);
     TNode<IntPtrT> flags = UncheckedCast<IntPtrT>(
@@ -5341,17 +5330,12 @@ class ToDirectStringAssembler : public CodeStubAssembler {
   // otherwise.
   TNode<String> ToDirect();
 
-  // Returns a pointer to the beginning of the string data.
-  // Jumps to if_bailout if the external string cannot be unpacked.
-  TNode<RawPtrT> PointerToData(Label* if_bailout) {
-    return TryToSequential(PTR_TO_DATA, if_bailout);
-  }
+  // Returns a pointer to the beginning of the string data. For an uncached
+  // external string, this calls into C++, which does not allocate.
+  TNode<RawPtrT> PointerToData() { return ToSequential(PTR_TO_DATA); }
 
   // Returns a pointer that, offset-wise, looks like a String.
-  // Jumps to if_bailout if the external string cannot be unpacked.
-  TNode<RawPtrT> PointerToString(Label* if_bailout) {
-    return TryToSequential(PTR_TO_STRING, if_bailout);
-  }
+  TNode<RawPtrT> PointerToString() { return ToSequential(PTR_TO_STRING); }
 
   // Jumps to {if_bailout} if the direct string's map changed since the last
   // TryToDirect, i.e. if a GC thinned it or swapped in an external resource.
@@ -5366,7 +5350,7 @@ class ToDirectStringAssembler : public CodeStubAssembler {
   TNode<Word32T> is_external() { return var_is_external_.value(); }
 
  private:
-  TNode<RawPtrT> TryToSequential(StringPointerKind ptr_kind, Label* if_bailout);
+  TNode<RawPtrT> ToSequential(StringPointerKind ptr_kind);
 
   TVariable<String> var_string_;
 #if V8_STATIC_ROOTS_BOOL

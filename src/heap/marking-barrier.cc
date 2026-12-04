@@ -19,7 +19,6 @@
 #include "src/heap/marking-barrier-inl.h"
 #include "src/heap/marking-worklist-inl.h"
 #include "src/heap/marking-worklist.h"
-#include "src/heap/minor-mark-sweep.h"
 #include "src/heap/mutable-page.h"
 #include "src/heap/safepoint.h"
 #include "src/objects/descriptor-array.h"
@@ -212,7 +211,6 @@ void ActivateSpaces(Heap* heap, MarkingMode marking_mode) {
   ActivateSpace(heap->old_space(), marking_mode);
   ActivateSpace(heap->lo_space(), marking_mode);
   if (heap->new_space()) {
-    DCHECK(!v8_flags.sticky_mark_bits);
     ActivateSpace(heap->new_space(), marking_mode);
   }
   ActivateSpace(heap->new_lo_space(), marking_mode);
@@ -245,7 +243,6 @@ void DeactivateSpaces(Heap* heap, MarkingMode marking_mode) {
   DeactivateSpace(heap->old_space());
   DeactivateSpace(heap->lo_space());
   if (heap->new_space()) {
-    DCHECK(!v8_flags.sticky_mark_bits);
     DeactivateSpace(heap->new_space());
   }
   DeactivateSpace(heap->new_lo_space());
@@ -313,9 +310,9 @@ void MarkingBarrier::Activate(bool is_compacting, MarkingMode marking_mode) {
   DCHECK_NE(marking_mode, MarkingMode::kNoMarking);
   is_compacting_ = is_compacting;
   marking_mode_ = marking_mode;
+  CHECK(!is_minor());
   current_worklists_ = std::make_unique<MarkingWorklists::Local>(
-      is_minor() ? heap_->minor_mark_sweep_collector()->marking_worklists()
-                 : heap_->mark_compact_collector()->marking_worklists());
+      heap_->mark_compact_collector()->marking_worklists());
 }
 
 void MarkingBarrier::ActivateShared() {

@@ -836,16 +836,16 @@ void Builtins::Generate_ResumeGeneratorTrampoline(MacroAssembler* masm) {
   // -----------------------------------
 
   // Store input value into generator object.
-  __ StoreTaggedField(
-      FieldOperand(rdx, offsetof(JSGeneratorObject, input_or_debug_pos_)), rax);
+  __ StoreTaggedField(FieldOperand(rdx, offsetof(JSGeneratorObject, input_)),
+                      rax);
   Register object = WriteBarrierDescriptor::ObjectRegister();
   __ Move(object, rdx);
   // 16-byte stack alignment: this builtin is frameless and callers call it with
   // an aligned rsp, so the single return address slot leaves rsp at 8 mod 16.
   // Pad it for the RecordWrite builtin call.
   if constexpr (ShouldPadArguments(1)) __ PushTaggedStackPadding();
-  __ RecordWriteField(object, offsetof(JSGeneratorObject, input_or_debug_pos_),
-                      rax, WriteBarrierDescriptor::SlotAddressRegister(),
+  __ RecordWriteField(object, offsetof(JSGeneratorObject, input_), rax,
+                      WriteBarrierDescriptor::SlotAddressRegister(),
                       SaveFPRegsMode::kIgnore);
   if constexpr (ShouldPadArguments(1)) __ DropStackPadding();
   // Check that rdx is still valid, RecordWrite might have clobbered it.
@@ -856,22 +856,19 @@ void Builtins::Generate_ResumeGeneratorTrampoline(MacroAssembler* masm) {
                      FieldOperand(rdx, offsetof(JSGeneratorObject, function_)));
   __ LoadTaggedField(rsi, FieldOperand(rdi, offsetof(JSFunction, context_)));
 
-  // Flood function if we are stepping.
-  Label prepare_step_in_if_stepping, prepare_step_in_suspended_generator;
-  Label stepping_prepared;
   ExternalReference debug_hook =
       ExternalReference::debug_hook_on_function_call_address(masm->isolate());
-  Operand debug_hook_operand = masm->ExternalReferenceAsOperand(debug_hook);
-  __ cmpb(debug_hook_operand, Immediate(0));
-  __ j(not_equal, &prepare_step_in_if_stepping);
-
-  // Flood function if we need to continue stepping in the suspended generator.
   ExternalReference debug_suspended_generator =
       ExternalReference::debug_suspended_generator_address(masm->isolate());
-  Operand debug_suspended_generator_operand =
-      masm->ExternalReferenceAsOperand(debug_suspended_generator);
-  __ cmpq(rdx, debug_suspended_generator_operand);
-  __ j(equal, &prepare_step_in_suspended_generator);
+
+  // Fast path: check a single IsolateData byte covering both
+  // debug_hook_on_function_call and debug_suspended_generator.
+  Label check_debug_stepping, prepare_step_in_if_stepping,
+      prepare_step_in_suspended_generator, stepping_prepared;
+  __ cmpb(Operand(kRootRegister,
+                  IsolateData::has_debug_resume_generator_check_offset()),
+          Immediate(0));
+  __ j(not_equal, &check_debug_stepping);
   __ bind(&stepping_prepared);
 
   // ----------- S t a t e -------------
@@ -886,64 +883,47 @@ void Builtins::Generate_ResumeGeneratorTrampoline(MacroAssembler* masm) {
   Register return_address = r11;
   Register params_array = rbx;
 
-  // Compute actual arguments count value as a formal parameter count without
-  // receiver, loaded from the dispatch table entry or shared function info.
+  // Compute actual arguments count value as a formal parameter count including
+  // receiver, loaded from the dispatch table entry.
   static_assert(kJavaScriptCallCodeStartRegister == rcx, "ABI mismatch");
   static_assert(kJavaScriptCallDispatchHandleRegister == r15, "ABI mismatch");
   __ movl(r15, FieldOperand(rdi, offsetof(JSFunction, dispatch_handle_)));
   __ LoadEntrypointAndParameterCountFromJSDispatchTable(rcx, argc, r15);
 
-  Label stack_overflow;
-  __ StackOverflowCheck(argc, &stack_overflow, Label::kFar);
+  // Up to this many formal parameters are pushed by unrolled code without a
+  // StackOverflowCheck; the resumed function's prologue performs the stack
+  // check.
+  static constexpr int kMaxUnrolledParameters = 3;
 
-  __ PopReturnAddressTo(return_address);
-
-  // Сopy the function arguments from the generator object's register file.
-  {
-    Label push_arguments, done_loop, loop;
-
-    // In case the formal parameter count is kDontAdaptArgumentsSentinel the
-    // actual arguments count should be set accordingly.
-    static_assert(kDontAdaptArgumentsSentinel < JSParameterCount(0));
-    __ cmpl(argc, Immediate(JSParameterCount(0)));
-    __ j(kGreaterThan, &push_arguments, Label::kNear);
-    __ movl(argc, Immediate(JSParameterCount(0)));
-    // 16-byte stack alignment: only the receiver is pushed, so pad it.
-    if constexpr (ShouldPadArguments(JSParameterCount(0))) {
-      __ PushTaggedStackPadding();
+  // Pushes stack alignment padding (if needed) and formal parameters n-1..0.
+  auto push_parameters = [&](int n) {
+    if (ShouldPadArguments(JSParameterCount(n))) __ PushTaggedStackPadding();
+    for (int i = n - 1; i >= 0; i--) {
+      __ PushTaggedField(
+          FieldOperand(params_array,
+                       OFFSET_OF_DATA_START(FixedArray) + i * kTaggedSize),
+          decompr_scratch1);
     }
-    __ jmp(&done_loop, Label::kNear);
+  };
 
-    __ bind(&push_arguments);
-    // 16-byte stack alignment: the parameters plus the receiver are {argc}
-    // slots in total, so pad them to an even number of slots.
-    PushArgumentPaddingForArgc(masm, argc);
-    __ LoadTaggedField(params_array,
-                       FieldOperand(rdx, offsetof(JSGeneratorObject,
-                                                  parameters_and_registers_)));
-
-    // Exclude receiver.
-    __ leal(index, Operand(argc, -1));
-
-    __ bind(&loop);
-    __ decl(index);
-    __ j(kLessThan, &done_loop, Label::kNear);
-    __ PushTaggedField(FieldOperand(params_array, index, times_tagged_size,
-                                    OFFSET_OF_DATA_START(FixedArray)),
-                       decompr_scratch1);
-    __ jmp(&loop);
-    __ bind(&done_loop);
-
-    // Push the receiver.
-    __ PushTaggedField(
-        FieldOperand(rdx, offsetof(JSGeneratorObject, receiver_)),
-        decompr_scratch1);
-  }
+  // Push formal parameters, then the receiver.
+  Label push_arguments, args_pushed, stack_overflow;
+  static_assert(kDontAdaptArgumentsSentinel < JSParameterCount(0));
+  static_assert(JSParameterCount(0) == 1);
+  __ PopReturnAddressTo(return_address);
+  __ cmpl(argc, Immediate(JSParameterCount(0)));
+  __ j(kGreaterThan, &push_arguments);
+  __ movl(argc, Immediate(JSParameterCount(0)));
+  push_parameters(0);
+  __ bind(&args_pushed);
+  __ PushTaggedField(FieldOperand(rdx, offsetof(JSGeneratorObject, receiver_)),
+                     decompr_scratch1);
+  __ PushReturnAddressFrom(return_address);
 
   // Underlying function needs to have bytecode available.
   if (v8_flags.debug_code) {
     Label is_baseline, is_unavailable, ok;
-    Register scratch = ReassignRegister(params_array);
+    Register scratch = params_array;
     __ LoadTaggedField(
         scratch,
         FieldOperand(rdi, offsetof(JSFunction, shared_function_info_)));
@@ -964,13 +944,74 @@ void Builtins::Generate_ResumeGeneratorTrampoline(MacroAssembler* masm) {
 
   // Resume (Ignition/TurboFan) generator object.
   {
-    __ PushReturnAddressFrom(return_address);
     // We abuse new.target both to indicate that this is a resume call and to
     // pass in the generator object.  In ordinary calls, new.target is always
     // undefined because generator functions are non-constructable.
     static_assert(kJavaScriptCallCodeStartRegister == rcx, "ABI mismatch");
     // Actual arguments count and code start are already initialized above.
     __ jmp(rcx);
+  }
+
+  __ bind(&push_arguments);
+  {
+    Label two_or_three_params, three_params, many_params;
+    __ cmpl(argc, Immediate(JSParameterCount(kMaxUnrolledParameters)));
+    __ j(kGreaterThan, &many_params);
+
+    __ LoadTaggedField(params_array,
+                       FieldOperand(rdx, offsetof(JSGeneratorObject,
+                                                  parameters_and_registers_)));
+
+    static_assert(kMaxUnrolledParameters == 3);
+    __ cmpl(argc, Immediate(JSParameterCount(1)));
+    __ j(kGreaterThan, &two_or_three_params, Label::kNear);
+    push_parameters(1);
+    __ jmp(&args_pushed);
+
+    __ bind(&two_or_three_params);
+    __ cmpl(argc, Immediate(JSParameterCount(2)));
+    __ j(kGreaterThan, &three_params, Label::kNear);
+    push_parameters(2);
+    __ jmp(&args_pushed);
+
+    __ bind(&three_params);
+    push_parameters(3);
+    __ jmp(&args_pushed);
+
+    __ bind(&many_params);
+    __ StackOverflowCheck(argc, &stack_overflow, Label::kFar);
+    // 16-byte stack alignment: the parameters plus the receiver are {argc}
+    // slots in total, so pad them to an even number of slots.
+    PushArgumentPaddingForArgc(masm, argc);
+    __ LoadTaggedField(params_array,
+                       FieldOperand(rdx, offsetof(JSGeneratorObject,
+                                                  parameters_and_registers_)));
+    // Exclude receiver.
+    __ leal(index, Operand(argc, -1));
+    Label loop;
+    __ bind(&loop);
+    __ decl(index);
+    __ j(kLessThan, &args_pushed);
+    __ PushTaggedField(FieldOperand(params_array, index, times_tagged_size,
+                                    OFFSET_OF_DATA_START(FixedArray)),
+                       decompr_scratch1);
+    __ jmp(&loop);
+  }
+
+  __ bind(&check_debug_stepping);
+  {
+    // Flood function if we are stepping.
+    Operand debug_hook_operand = masm->ExternalReferenceAsOperand(debug_hook);
+    __ cmpb(debug_hook_operand, Immediate(0));
+    __ j(not_equal, &prepare_step_in_if_stepping);
+
+    // Flood function if we need to continue stepping in the suspended
+    // generator.
+    Operand debug_suspended_generator_operand =
+        masm->ExternalReferenceAsOperand(debug_suspended_generator);
+    __ cmpq(rdx, debug_suspended_generator_operand);
+    __ j(equal, &prepare_step_in_suspended_generator);
+    __ jmp(&stepping_prepared);
   }
 
   __ bind(&prepare_step_in_if_stepping);
@@ -1006,6 +1047,7 @@ void Builtins::Generate_ResumeGeneratorTrampoline(MacroAssembler* masm) {
   __ jmp(&stepping_prepared);
 
   __ bind(&stack_overflow);
+  __ PushReturnAddressFrom(return_address);
   {
     FrameScope scope(masm, StackFrame::INTERNAL);
     __ CallRuntime(Runtime::kThrowStackOverflow);
@@ -1264,9 +1306,9 @@ void Builtins::Generate_InterpreterEntryTrampoline(
     __ leaq(r11, Operand(rcx, r11, times_system_pointer_size, 0));
 
     // Do a stack check to ensure we don't go over the limit.
-    __ movq(rax, rsp);
-    __ subq(rax, r11);
-    __ cmpq(rax, __ StackLimitAsOperand(StackLimitKind::kRealStackLimit));
+    __ addq(r11, __ StackLimitAsOperand(StackLimitKind::kRealStackLimit));
+    __ j(carry, &stack_overflow);
+    __ cmpq(rsp, r11);
     __ j(below, &stack_overflow);
 
     // If ok, push undefined as the initial value for all register file entries.
@@ -1282,6 +1324,9 @@ void Builtins::Generate_InterpreterEntryTrampoline(
     __ subq(rcx, Immediate(kSystemPointerSize));
     __ j(greater_equal, &loop_header, Label::kNear);
   }
+  // The interpreter frame (fixed header plus register file) keeps rsp 16-byte
+  // aligned (16-byte stack alignment only).
+  __ AssertSpAlignedForCall();
 
   // If the bytecode array has a valid incoming new target or generator object
   // register, initialize it with incoming value which was passed in rdx.
@@ -2069,6 +2114,7 @@ void Builtins::Generate_BaselineOutOfLinePrologue(MacroAssembler* masm) {
     __ Move(kScratchRegister, rsp);
     DCHECK_NE(frame_size, new_target);
     __ subq(kScratchRegister, frame_size);
+    __ j(carry, &call_stack_guard);
     __ cmpq(kScratchRegister,
             __ StackLimitAsOperand(StackLimitKind::kInterruptStackLimit));
     __ j(below, &call_stack_guard);
@@ -3317,10 +3363,7 @@ void OnStackReplacement(MacroAssembler* masm, OsrSourceTier source,
                         Register expected_osr_offset) {
   Label jump_to_optimized_code;
   {
-    // If maybe_target_code is not null, no need to call into runtime. A
-    // precondition here is: if maybe_target_code is an InstructionStream
-    // object, it must NOT be marked_for_deoptimization (callers must ensure
-    // this).
+    // If maybe_target_code is not null, no need to call into runtime.
     __ testq(maybe_target_code, maybe_target_code);
     __ j(not_equal, &jump_to_optimized_code, Label::kNear);
   }
@@ -3375,6 +3418,17 @@ void OnStackReplacement(MacroAssembler* masm, OsrSourceTier source,
     }
 
     __ bind(&next);
+  }
+
+  // The code may have been marked for deoptimization since the caller loaded
+  // it, e.g. by a GC during the budget interrupt. Return to the caller in that
+  // case. There are no further runtime calls between here and OSR entry.
+  {
+    Label not_marked;
+    __ TestCodeIsMarkedForDeoptimization(maybe_target_code);
+    __ j(zero, &not_marked, Label::kNear);
+    __ ret(0);
+    __ bind(&not_marked);
   }
 
   if (source == OsrSourceTier::kInterpreter) {
@@ -3490,8 +3544,10 @@ void Generate_RestoreFrameDescriptionRegisters(MacroAssembler* masm,
     __ movdqu(xmm_reg, Operand(frame_description, src_offset));
   }
 
-  // Restore the non-xmm registers from the stack.
-  for (int i = Register::kNumRegisters - 1; i >= 0; i--) {
+  // Restore the non-xmm registers from the stack. Only the base registers
+  // (rax..r15) are saved by Generate_DeoptimizationEntry, see the comment
+  // there.
+  for (int i = kNumBaseRegs - 1; i >= 0; i--) {
     Register r = Register::from_code(i);
     // Do not restore rsp and kScratchRegister.
     if (r == rsp || r == kScratchRegister) continue;
@@ -4228,16 +4284,12 @@ void JSToWasmWrapperHelper(MacroAssembler* masm, wasm::Promise mode) {
       __ andq(total_space, Immediate(-2 * kSystemPointerSize));
     }
 
-    // Compare rsp - total_space with the real stack limit.
-    // Note: rsp - total_space will not underflow because rsp is a valid stack
-    // pointer (far above 0) and total_space is bounded by Wasm limits (~tens of
-    // KiB). Thus, the unsigned comparison (below) against the real stack limit
-    // is safe.
-    Register hypothetical_rsp = kScratchRegister;
-    __ movq(hypothetical_rsp, rsp);
-    __ subq(hypothetical_rsp, total_space);
-    __ cmpq(hypothetical_rsp,
+    // Compare rsp against real_stack_limit + total_space, checking for
+    // unsigned overflow.
+    __ addq(total_space,
             __ StackLimitAsOperand(StackLimitKind::kRealStackLimit));
+    __ j(carry, &stack_overflow);
+    __ cmpq(rsp, total_space);
     __ j(below, &stack_overflow);
   }
 
@@ -4548,8 +4600,10 @@ void Generate_WasmResumeHelper(MacroAssembler* masm, wasm::OnResume on_resume) {
   Register target_stack = rbx;
   __ movq(target_stack,
           FieldOperand(suspender, offsetof(WasmSuspenderObject, stack_)));
+  // Preserve kContextRegister across SwitchStacks; the kThrow path passes it to
+  // Runtime::kThrow (which needs a valid context for Isolate::Throw/debugger).
   SwitchStacks(masm, ExternalReference::wasm_resume_jspi_stack(), target_stack,
-               &suspend, suspender, {target_stack});
+               &suspend, suspender, {target_stack, kContextRegister});
   suspender = no_reg;
 
   // -------------------------------------------
@@ -4564,9 +4618,12 @@ void Generate_WasmResumeHelper(MacroAssembler* masm, wasm::OnResume on_resume) {
     // Pop this frame now. The unwinder expects that the first WASM_JSPI
     // frame is the outermost one.
     __ LeaveFrame(StackFrame::WASM_JSPI);
+    // Enter an INTERNAL frame so Runtime::kThrow sees a valid frame for
+    // WasmReject while keeping WasmToJsWrapper's return PC paired with its
+    // frame.
+    __ EnterFrame(StackFrame::INTERNAL);
     // Forward the onRejected value to kThrow.
-    __ pushq(kReturnRegister0);
-    __ Move(kContextRegister, Smi::zero());
+    __ PushArgument(kReturnRegister0);
     __ CallRuntime(Runtime::kThrow);
   } else {
     // Resume the stack normally.
@@ -4717,23 +4774,22 @@ void Builtins::Generate_WasmFXResumeThrowRef(MacroAssembler* masm) {
 
 void Builtins::Generate_WasmFXSuspend(MacroAssembler* masm) {
   __ EnterFrame(StackFrame::WASM_STACK_EXIT);
-  Register tag = WasmFXSuspendDescriptor::GetRegisterParameter(0);
+  Register tag_index = WasmFXSuspendDescriptor::GetRegisterParameter(0);
   Register cont = WasmFXSuspendDescriptor::GetRegisterParameter(1);
   Register arg_buffer = WasmFXSuspendDescriptor::GetRegisterParameter(2);
   Label resume;
-  __ Push(arg_buffer);
   __ Push(cont);
   __ Push(kContextRegister);
   {
     FrameScope scope(masm, StackFrame::MANUAL);
     __ PrepareCallCFunction(7);
 #ifdef V8_TARGET_OS_WIN
-    __ movq(MemOperand(rsp, 4 * kSystemPointerSize), tag);
+    __ movq(MemOperand(rsp, 4 * kSystemPointerSize), tag_index);
     __ movq(MemOperand(rsp, 5 * kSystemPointerSize), cont);
     __ movq(MemOperand(rsp, 6 * kSystemPointerSize), arg_buffer);
 #else
     DCHECK_NE(kCArgRegs[4], cont);
-    __ Move(kCArgRegs[4], tag);
+    __ Move(kCArgRegs[4], tag_index);
     __ Move(kCArgRegs[5], cont);
     __ movq(MemOperand(rsp, 0), arg_buffer);
 #endif
@@ -4748,7 +4804,6 @@ void Builtins::Generate_WasmFXSuspend(MacroAssembler* masm) {
   __ Pop(kContextRegister);
   cont = kReturnRegister0;
   __ Pop(cont);
-  __ Pop(arg_buffer);
 
   Label ok;
   // Do not use {JumpIf} for the null check as it emits a {cmpl}.
@@ -4771,7 +4826,7 @@ void Builtins::Generate_WasmFXSuspend(MacroAssembler* masm) {
 
 void Builtins::Generate_WasmFXSwitch(MacroAssembler* masm) {
   __ EnterFrame(StackFrame::WASM_STACK_EXIT);
-  Register tag = WasmFXSwitchDescriptor::GetRegisterParameter(0);
+  Register tag_index = WasmFXSwitchDescriptor::GetRegisterParameter(0);
   Register cont = WasmFXSwitchDescriptor::GetRegisterParameter(1);
   Register target_stack_reg = WasmFXSwitchDescriptor::GetRegisterParameter(2);
   Register arg_buffer_reg = WasmFXSwitchDescriptor::GetRegisterParameter(3);
@@ -4783,14 +4838,14 @@ void Builtins::Generate_WasmFXSwitch(MacroAssembler* masm) {
     FrameScope scope(masm, StackFrame::MANUAL);
     __ PrepareCallCFunction(9);
 #ifdef V8_TARGET_OS_WIN
-    __ movq(MemOperand(rsp, 4 * kSystemPointerSize), tag);
+    __ movq(MemOperand(rsp, 4 * kSystemPointerSize), tag_index);
     __ movq(MemOperand(rsp, 5 * kSystemPointerSize), cont);
     __ movq(MemOperand(rsp, 6 * kSystemPointerSize), target_stack_reg);
     __ movq(MemOperand(rsp, 7 * kSystemPointerSize), arg_buffer_reg);
     __ movq(kScratchRegister, sig_op);
     __ movq(MemOperand(rsp, 8 * kSystemPointerSize), kScratchRegister);
 #else
-    __ Move(kCArgRegs[4], tag);
+    __ Move(kCArgRegs[4], tag_index);
     __ Move(kCArgRegs[5], cont);
     __ movq(MemOperand(rsp, 0), target_stack_reg);
     __ movq(MemOperand(rsp, kSystemPointerSize), arg_buffer_reg);
@@ -5712,8 +5767,17 @@ void Generate_DeoptimizationEntry(MacroAssembler* masm,
   }
 
   // Save all general purpose registers, they will later be copied to the
-  // deoptimizer's FrameDescription.
-  static constexpr int kNumberOfRegisters = Register::kNumRegisters;
+  // deoptimizer's FrameDescription. This builtin is in the snapshot and must
+  // run on CPUs without APX_F, so only the base registers are saved: pushing
+  // r16..r31 needs a REX2 prefix, which would #UD there. The register
+  // allocator never hands out r16..r31, so they hold no deopt state.
+  static_assert(
+      (uint64_t{kAllocatableGeneralRegisters.bits()} >> kNumBaseRegs) == 0);
+#if V8_ENABLE_WEBASSEMBLY
+  static_assert((uint64_t{wasm::kLiftoffAssemblerGpCacheRegs.bits()} >>
+                 kNumBaseRegs) == 0);
+#endif  // V8_ENABLE_WEBASSEMBLY
+  static constexpr int kNumberOfRegisters = kNumBaseRegs;
   for (int i = 0; i < kNumberOfRegisters; i++) {
     __ pushq(Register::from_code(i));
   }
@@ -5956,7 +6020,8 @@ void Builtins::Generate_DumpFrame(MacroAssembler* masm) {
     __ movdqu(Operand(rsp, offset), xmm_reg);
   }
 
-  constexpr int kNumberOfRegisters = Register::kNumRegisters;
+  // Base registers only, see Generate_DeoptimizationEntry.
+  constexpr int kNumberOfRegisters = kNumBaseRegs;
   for (int i = 0; i < kNumberOfRegisters; i++) {
     __ pushq(Register::from_code(i));
   }

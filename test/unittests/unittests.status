@@ -242,6 +242,7 @@
   'WasmMetricsTest.*': [SKIP],
   'WasmSerialization*': [SKIP],
   'WasmSharedEngineTest.*': [SKIP],
+  'WasmStackCheckWraparoundTest.*': [SKIP],
   'WasmStackTest.*': [SKIP],
   'WasmTrapPositionTest.*': [SKIP],
   'HeapProfilerTest.HeapSnapshotWithWasmInstance': [SKIP],
@@ -573,9 +574,6 @@
   'ApiTest.InternalFieldsSubclassing': [PASS, ['mode == debug and arch == ia32', SKIP]],
   'HeapProfilerTest.SamplingHeapProfiler': [SKIP],
 
-  # BUG(590940690): Times out.
-  'StartupSnapshotUntrustedSectionTest.PendingWeakPrefix': [PASS, ['tsan', SKIP]],
-
   # BUG(v8:11820): the test adjusts GC flags, which does not work
   # if GC starts before the test.
   'RuntimeCallStatsTest.GarbageCollection': [SKIP],
@@ -857,7 +855,7 @@
 }],  # variant == no_wasm_traps
 
 ################################################################################
-['variant == always_sparkplug or variant == always_sparkplug_and_stress_regexp_jit', {
+['variant == always_sparkplug or variant == always_sparkplug_and_stress_regexp_jit or variant == sparkplug_reg_cache', {
   # %ObserveNode tests rely on TurboFan.
   'CallsWithArrayLikeOrSpreadTest.*': [SKIP],
 }],
@@ -890,6 +888,7 @@
   'LiftoffForFuzzingTest.NondeterminismUnopF32x4OneNaN': [SKIP],
   'LiftoffForFuzzingTest.NondeterminismUnopF64x2AllNaN': [SKIP],
   'LiftoffForFuzzingTest.NondeterminismUnopF64x2OneNaN': [SKIP],
+  'CodeGeneratorTest.GapMoveCycleMixedRep': [SKIP],
 }],  # no_simd_hardware == True
 
 ################################################################################
@@ -1129,9 +1128,11 @@
   # Requires test-only sync points.
   'BackgroundMergeTest.GCDuringMerge': [SKIP],
   'ConcurrentMarkingTest.WeakTableOnStackDuringConcurrentMarkingIsStrongified': [SKIP],
+  'EmbedderRootsHandlerTest.YoungGC_ParallelResetRootSurvivingSharedWrappableAcrossWorlds': [SKIP],
   'MergeDeserializedCodeTest.ConcurrentLazyCompileAfterRecordScopeInfos': [SKIP],
   'MergeDeserializedCodeTest.ConcurrentLazyCompileDuringTryGetScopeInfoForMerge': [SKIP],
   'MergeDeserializedCodeTest.ConcurrentScopeInfoMutationDuringCodeCacheSerialization': [SKIP],
+  'MergeDeserializedCodeTest.RecordScopeInfosDoesNotRaceStartPosition': [SKIP],
 }],  # not test_only_sync_points
 
 ##############################################################################

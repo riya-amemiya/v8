@@ -1334,6 +1334,8 @@ class MaglevReducer {
   V(DatePrototypeGetSeconds)                   \
   V(DatePrototypeGetTime)                      \
   V(FunctionPrototypeHasInstance)              \
+  V(GlobalIsFinite)                            \
+  V(GlobalIsNaN)                               \
   V(MapPrototypeEntries)                       \
   V(MapPrototypeHas)                           \
   V(MapPrototypeKeys)                          \
@@ -1350,7 +1352,9 @@ class MaglevReducer {
   V(MathSign)                                  \
   V(MathSqrt)                                  \
   V(MathTrunc)                                 \
+  V(NumberIsFinite)                            \
   V(NumberIsInteger)                           \
+  V(NumberIsNaN)                               \
   V(ObjectIs)                                  \
   V(ObjectPrototypeIsPrototypeOf)              \
   V(PromisePrototypeCatch)                     \
@@ -1448,6 +1452,20 @@ class MaglevReducer {
   MaybeReduceResult TryReduceMathMinMax(CallArguments& args,
                                         Int32Binop&& int32_case,
                                         Float64Binop&& float64_case);
+  ReduceResult BuildFloat64IsNan(ValueNode* value, bool flip);
+  ReduceResult BuildFloat64IsFinite(ValueNode* value);
+  ReduceResult BuildTaggedNumberPredicate(
+      ValueNode* arg, NodeType arg_type, bool smi_result,
+      base::FunctionRef<ReduceResult(ValueNode*)> heap_number_predicate);
+  MaybeReduceResult TryReduceNumberPredicate(
+      CallArguments& args, bool int_result,
+      base::FunctionRef<bool(Float64)> fold_constant,
+      base::FunctionRef<ReduceResult(ValueNode*)> float64_predicate,
+      base::FunctionRef<ReduceResult(ValueNode*)> holey_float64_predicate);
+  MaybeReduceResult TryReduceGlobalNumberPredicate(
+      CallArguments& args, bool finite_result,
+      base::FunctionRef<bool(Float64)> fold_constant,
+      base::FunctionRef<ReduceResult(ValueNode*)> float64_predicate);
   MaybeReduceResult TryReduceBuiltin(
       Builtin builtin_id, ValueNode* context, compiler::JSFunctionRef target,
       CallArguments& args, const compiler::FeedbackSource& feedback_source);
@@ -1621,6 +1639,9 @@ class MaglevReducer {
   }
   void FlushNodesToBlock();
 
+  ZoneVector<std::pair<int, Node*>>& new_nodes_at() { return new_nodes_at_; }
+  ZoneVector<Node*>& new_nodes_at_end() { return new_nodes_at_end_; }
+
   void SetNewNodePosition(BasicBlockPosition position) {
     current_block_position_ = position;
   }
@@ -1768,6 +1789,8 @@ class MaglevReducer {
   MaybeReduceResult TryFoldFloat64BinaryOperationForToNumber(
       NodeType assumed_input_type, ValueNode* left, double cst_right);
 
+  MaybeReduceResult TryFoldInt32Min(ValueNode* left, ValueNode* right);
+  MaybeReduceResult TryFoldInt32Max(ValueNode* left, ValueNode* right);
   MaybeReduceResult TryFoldFloat64Min(ValueNode* left, ValueNode* right);
   MaybeReduceResult TryFoldFloat64Max(ValueNode* left, ValueNode* right);
 
@@ -1883,7 +1906,7 @@ class MaglevReducer {
   }
 
   void SetKnownValue(ValueNode* node, compiler::ObjectRef constant,
-                     NodeType new_node_type);
+                     std::optional<NodeType> new_node_type = std::nullopt);
 
   Zone* zone() const { return zone_; }
   Graph* graph() const { return graph_; }

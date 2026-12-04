@@ -121,7 +121,7 @@ void TransitionArray::SetPrototypeTransitions(
 
 uint32_t TransitionArray::NumberOfPrototypeTransitions(
     Tagged<WeakFixedArray> proto_transitions) {
-  if (proto_transitions->ulength().value() == 0) return 0;
+  if (proto_transitions->length().value() == 0) return 0;
   Tagged<MaybeObject> raw =
       proto_transitions->get(kProtoTransitionNumberOfEntriesOffset);
   int32_t transitions = raw.ToSmi().value();
@@ -414,7 +414,7 @@ std::optional<Tagged<Map>> TransitionsAccessor::GetPrototypeTransition(
 
 // TODO(375937549): Convert to uint32_t.
 int TransitionArray::number_of_transitions() const {
-  if (ulength().value() < kFirstIndex) return 0;
+  if (length().value() < kFirstIndex) return 0;
   int transitions = get(kTransitionLengthIndex).ToSmi().value();
   DCHECK_GE(transitions, 0);
   return transitions;
@@ -466,7 +466,7 @@ void TransitionArray::Set(int transition_number, Tagged<Name> key,
 
 // TODO(375937549): Convert to uint32_t.
 int TransitionArray::Capacity() {
-  uint32_t len = ulength().value();
+  const uint32_t len = length().value();
   if (len <= kFirstIndex) return 0;
   return (len - kFirstIndex) / kEntrySize;
 }
@@ -551,8 +551,9 @@ std::pair<Handle<String>, Handle<Map>> TransitionsAccessor::ExpectedTransition(
       // TransitionArrays up to kMaxElementsForLinearSearch are unsorted, so
       // filter linearly by precomputed Name::hash(). Larger arrays are sorted
       // by Name::hash() (see TransitionArray::SearchName).
-      uint32_t hash = Name::HashBits::decode(StringHasher::HashSequentialString(
-          key_chars.begin(), key_chars.length(), HashSeed(isolate_)));
+      uint32_t hash =
+          Name::Hash::HashBits::decode(StringHasher::HashSequentialString(
+              key_chars.begin(), key_chars.length(), HashSeed(isolate_)));
       if (entries <= TransitionArray::kMaxElementsForLinearSearch) {
         for (int i = entries - 1; i >= 0; i--) {
           Tagged<Name> name = array->GetKey(i);

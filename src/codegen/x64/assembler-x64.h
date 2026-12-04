@@ -763,7 +763,8 @@ class V8_EXPORT_PRIVATE Assembler : public AssemblerBase {
     kMap5 = 0x5,  // EVEX only (FP16).
     kMap6 = 0x6   // EVEX only (FP16).
   };
-  enum OpMask { k0 = 0x0, k1 = 0x1, k2 = 0x2 };
+  // EVEX masking type for the {z} bit; the mask register itself is passed
+  // separately as a {KRegister} (k0 selects no masking).
   enum MaskingType { kMerging = 0x0, kZeroing = 0x80 };
   enum TupleType {
     kFull,
@@ -979,15 +980,15 @@ class V8_EXPORT_PRIVATE Assembler : public AssemblerBase {
   void leave();
 
   // Moves
-  void movb(Register V8_REG_INOUT dst, Operand src);
-  void movb(Register V8_REG_INOUT dst, Immediate imm);
-  void movb(Operand dst, Register src);
+  void movb(Register V8_REG_OUT_LOW(8) dst, Operand src);
+  void movb(Register V8_REG_OUT_LOW(8) dst, Immediate imm);
+  void movb(Operand dst, Register V8_REG_IN_LOW(8) src);
   void movb(Operand dst, Immediate imm);
 
   // Move the low 16 bits of a 64-bit register value to a 16-bit
   // memory location.
-  void movw(Register V8_REG_INOUT dst, Operand src);
-  void movw(Operand dst, Register src);
+  void movw(Register V8_REG_OUT_LOW(16) dst, Operand src);
+  void movw(Operand dst, Register V8_REG_IN_LOW(16) src);
   void movw(Operand dst, Immediate imm);
 
   // Move the offset of the label location relative to the current
@@ -1015,13 +1016,13 @@ class V8_EXPORT_PRIVATE Assembler : public AssemblerBase {
   // Loads a 64-bit immediate into a register without using the constant pool.
   void movq_imm64(Register V8_REG_OUT dst, int64_t value);
 
-  void movsxbl(Register V8_REG_OUT dst, Register src);
+  void movsxbl(Register V8_REG_OUT dst, Register V8_REG_IN_LOW(8) src);
   void movsxbl(Register V8_REG_OUT dst, Operand src);
-  void movsxbq(Register V8_REG_OUT dst, Register src);
+  void movsxbq(Register V8_REG_OUT dst, Register V8_REG_IN_LOW(8) src);
   void movsxbq(Register V8_REG_OUT dst, Operand src);
-  void movsxwl(Register V8_REG_OUT dst, Register src);
+  void movsxwl(Register V8_REG_OUT dst, Register V8_REG_IN_LOW(16) src);
   void movsxwl(Register V8_REG_OUT dst, Operand src);
-  void movsxwq(Register V8_REG_OUT dst, Register src);
+  void movsxwq(Register V8_REG_OUT dst, Register V8_REG_IN_LOW(16) src);
   void movsxwq(Register V8_REG_OUT dst, Operand src);
   void movsxlq(Register V8_REG_OUT dst, Register src);
   void movsxlq(Register V8_REG_OUT dst, Operand src);
@@ -1051,7 +1052,7 @@ class V8_EXPORT_PRIVATE Assembler : public AssemblerBase {
   void cmovl(Condition cc, Register V8_REG_INOUT dst, Register src);
   void cmovl(Condition cc, Register V8_REG_INOUT dst, Operand src);
 
-  void cmpb(Register dst, Immediate src) {
+  void cmpb(Register V8_REG_IN_LOW(8) dst, Immediate src) {
     immediate_arithmetic_op_8(0x7, dst, src);
   }
 
@@ -1066,7 +1067,9 @@ class V8_EXPORT_PRIVATE Assembler : public AssemblerBase {
 
   V8_REG_IMPLICIT_IN(rax) void cmpb_al(Immediate src);
 
-  void cmpb(Register dst, Register src) { arithmetic_op_8(0x3A, dst, src); }
+  void cmpb(Register V8_REG_IN_LOW(8) dst, Register V8_REG_IN_LOW(8) src) {
+    arithmetic_op_8(0x3A, dst, src);
+  }
 
   // Used for JCC erratum performance mitigation.
   void aligned_cmpb(Register dst, Register src) {
@@ -1077,7 +1080,9 @@ class V8_EXPORT_PRIVATE Assembler : public AssemblerBase {
     cmpb(dst, src);
   }
 
-  void cmpb(Register dst, Operand src) { arithmetic_op_8(0x3A, dst, src); }
+  void cmpb(Register V8_REG_IN_LOW(8) dst, Operand src) {
+    arithmetic_op_8(0x3A, dst, src);
+  }
 
   // Used for JCC erratum performance mitigation.
   void aligned_cmpb(Register dst, Operand src) {
@@ -1088,7 +1093,9 @@ class V8_EXPORT_PRIVATE Assembler : public AssemblerBase {
     cmpb(dst, src);
   }
 
-  void cmpb(Operand dst, Register src) { arithmetic_op_8(0x38, src, dst); }
+  void cmpb(Operand dst, Register V8_REG_IN_LOW(8) src) {
+    arithmetic_op_8(0x38, src, dst);
+  }
 
   // Used for JCC erratum performance mitigation.
   void aligned_cmpb(Operand dst, Register src) {
@@ -1123,7 +1130,7 @@ class V8_EXPORT_PRIVATE Assembler : public AssemblerBase {
     cmpw(dst, src);
   }
 
-  void cmpw(Register dst, Immediate src) {
+  void cmpw(Register V8_REG_IN_LOW(16) dst, Immediate src) {
     immediate_arithmetic_op_16(0x7, dst, src);
   }
 
@@ -1136,7 +1143,9 @@ class V8_EXPORT_PRIVATE Assembler : public AssemblerBase {
     cmpw(dst, src);
   }
 
-  void cmpw(Register dst, Operand src) { arithmetic_op_16(0x3B, dst, src); }
+  void cmpw(Register V8_REG_IN_LOW(16) dst, Operand src) {
+    arithmetic_op_16(0x3B, dst, src);
+  }
 
   // Used for JCC erratum performance mitigation.
   void aligned_cmpw(Register dst, Operand src) {
@@ -1147,7 +1156,9 @@ class V8_EXPORT_PRIVATE Assembler : public AssemblerBase {
     cmpw(dst, src);
   }
 
-  void cmpw(Register dst, Register src) { arithmetic_op_16(0x3B, dst, src); }
+  void cmpw(Register V8_REG_IN_LOW(16) dst, Register V8_REG_IN_LOW(16) src) {
+    arithmetic_op_16(0x3B, dst, src);
+  }
 
   // Used for JCC erratum performance mitigation.
   void aligned_cmpw(Register dst, Register src) {
@@ -1158,7 +1169,9 @@ class V8_EXPORT_PRIVATE Assembler : public AssemblerBase {
     cmpw(dst, src);
   }
 
-  void cmpw(Operand dst, Register src) { arithmetic_op_16(0x39, src, dst); }
+  void cmpw(Operand dst, Register V8_REG_IN_LOW(16) src) {
+    arithmetic_op_16(0x39, src, dst);
+  }
 
   // Used for JCC erratum performance mitigation.
   void aligned_cmpw(Operand dst, Register src) {
@@ -1169,36 +1182,36 @@ class V8_EXPORT_PRIVATE Assembler : public AssemblerBase {
     cmpw(dst, src);
   }
 
-  void testb(Register reg, Operand op) { testb(op, reg); }
+  void testb(Register V8_REG_IN_LOW(8) reg, Operand op) { testb(op, reg); }
 
   // Used for JCC erratum performance mitigation.
   void aligned_testb(Register reg, Operand op) { aligned_testb(op, reg); }
 
-  void testw(Register reg, Operand op) { testw(op, reg); }
+  void testw(Register V8_REG_IN_LOW(16) reg, Operand op) { testw(op, reg); }
 
   // Used for JCC erratum performance mitigation.
   void aligned_testw(Register reg, Operand op) { aligned_testw(op, reg); }
 
-  void andb(Register V8_REG_INOUT dst, Immediate src) {
+  void andb(Register V8_REG_INOUT_LOW(8) dst, Immediate src) {
     immediate_arithmetic_op_8(0x4, dst, src);
   }
 
-  void decb(Register V8_REG_INOUT dst);
+  void decb(Register V8_REG_INOUT_LOW(8) dst);
   void decb(Operand dst);
 
   // Lock prefix.
   void lock();
 
-  void xchgb(Register V8_REG_INOUT reg, Operand op);
-  void xchgw(Register V8_REG_INOUT reg, Operand op);
+  void xchgb(Register V8_REG_INOUT_LOW(8) reg, Operand op);
+  void xchgw(Register V8_REG_INOUT_LOW(16) reg, Operand op);
 
   void xaddb(Operand dst, Register V8_REG_INOUT src);
   void xaddw(Operand dst, Register V8_REG_INOUT src);
   void xaddl(Operand dst, Register V8_REG_INOUT src);
   void xaddq(Operand dst, Register V8_REG_INOUT src);
 
-  void negb(Register V8_REG_INOUT reg);
-  void negw(Register V8_REG_INOUT reg);
+  void negb(Register V8_REG_INOUT_LOW(8) reg);
+  void negw(Register V8_REG_INOUT_LOW(16) reg);
   void negl(Register V8_REG_INOUT reg);
   void negq(Register V8_REG_INOUT reg);
   void negb(Operand op);
@@ -1265,13 +1278,13 @@ class V8_EXPORT_PRIVATE Assembler : public AssemblerBase {
   V8_REG_IMPLICIT_IN(rax) void store_rax(Address dst, RelocInfo::Mode mode);
   V8_REG_IMPLICIT_IN(rax) void store_rax(ExternalReference ref);
 
-  void subb(Register V8_REG_INOUT dst, Immediate src) {
+  void subb(Register V8_REG_INOUT_LOW(8) dst, Immediate src) {
     immediate_arithmetic_op_8(0x5, dst, src);
   }
 
   void sub_sp_32(uint32_t imm);
 
-  void testb(Register dst, Register src);
+  void testb(Register V8_REG_IN_LOW(8) dst, Register V8_REG_IN_LOW(8) src);
   // Used for JCC erratum performance mitigation.
   void aligned_testb(Register dst, Register src) {
     DCHECK(CpuFeatures::IsSupported(INTEL_JCC_ERRATUM_MITIGATION));
@@ -1281,7 +1294,7 @@ class V8_EXPORT_PRIVATE Assembler : public AssemblerBase {
     testb(dst, src);
   }
 
-  void testb(Register reg, Immediate mask);
+  void testb(Register V8_REG_IN_LOW(8) reg, Immediate mask);
   // Used for JCC erratum performance mitigation.
   void aligned_testb(Register reg, Immediate mask) {
     DCHECK(CpuFeatures::IsSupported(INTEL_JCC_ERRATUM_MITIGATION));
@@ -1300,7 +1313,7 @@ class V8_EXPORT_PRIVATE Assembler : public AssemblerBase {
     testb(op, mask);
   }
 
-  void testb(Operand op, Register reg);
+  void testb(Operand op, Register V8_REG_IN_LOW(8) reg);
   // Used for JCC erratum performance mitigation.
   void aligned_testb(Operand op, Register reg) {
     DCHECK(CpuFeatures::IsSupported(INTEL_JCC_ERRATUM_MITIGATION));
@@ -1310,7 +1323,7 @@ class V8_EXPORT_PRIVATE Assembler : public AssemblerBase {
     testb(op, reg);
   }
 
-  void testw(Register dst, Register src);
+  void testw(Register V8_REG_IN_LOW(16) dst, Register V8_REG_IN_LOW(16) src);
   // Used for JCC erratum performance mitigation.
   void aligned_testw(Register dst, Register src) {
     DCHECK(CpuFeatures::IsSupported(INTEL_JCC_ERRATUM_MITIGATION));
@@ -1320,7 +1333,7 @@ class V8_EXPORT_PRIVATE Assembler : public AssemblerBase {
     testw(dst, src);
   }
 
-  void testw(Register reg, Immediate mask);
+  void testw(Register V8_REG_IN_LOW(16) reg, Immediate mask);
   // Used for JCC erratum performance mitigation.
   void aligned_testw(Register reg, Immediate mask) {
     DCHECK(CpuFeatures::IsSupported(INTEL_JCC_ERRATUM_MITIGATION));
@@ -1339,7 +1352,7 @@ class V8_EXPORT_PRIVATE Assembler : public AssemblerBase {
     testw(op, mask);
   }
 
-  void testw(Operand op, Register reg);
+  void testw(Operand op, Register V8_REG_IN_LOW(16) reg);
   // Used for JCC erratum performance mitigation.
   void aligned_testw(Operand op, Register reg) {
     DCHECK(CpuFeatures::IsSupported(INTEL_JCC_ERRATUM_MITIGATION));
@@ -1382,7 +1395,7 @@ class V8_EXPORT_PRIVATE Assembler : public AssemblerBase {
   void nop();
   V8_ASM_NO_FALLTHROUGH void ret(int imm16);
   V8_ASM_NO_FALLTHROUGH void ud2();
-  void setcc(Condition cc, Register V8_REG_INOUT reg);
+  void setcc(Condition cc, Register V8_REG_OUT_LOW(8) reg);
   void endbr64();
 
   void pblendw(XMMRegister dst, Operand src, uint8_t mask);
@@ -1435,6 +1448,9 @@ class V8_EXPORT_PRIVATE Assembler : public AssemblerBase {
 
   // Call near absolute indirect, address in register
   V8_REG_CLOBBERS_CALLER_SAVED void call(Register adr);
+
+  // Call near indirect
+  V8_REG_CLOBBERS_CALLER_SAVED void call(Operand operand);
 
   // Jumps
   // Jump short or near relative.
@@ -1588,19 +1604,19 @@ class V8_EXPORT_PRIVATE Assembler : public AssemblerBase {
 
   void vinstr_evex(uint8_t op, XMMRegister dst, XMMRegister src1,
                    XMMRegister src2, SIMDPrefix pp, LeadingOpcode m, VexW w,
-                   OpMask mask = k0, MaskingType z = kMerging,
+                   KRegister mask = KRegister::k0, MaskingType z = kMerging,
                    CpuFeature feature = AVX10_1);
   void vinstr_evex(uint8_t op, XMMRegister dst, XMMRegister src1, Operand src2,
                    SIMDPrefix pp, LeadingOpcode m, VexW w, TupleType tuple_type,
-                   OpMask mask = k0, MaskingType z = kMerging,
+                   KRegister mask = KRegister::k0, MaskingType z = kMerging,
                    CpuFeature feature = AVX10_1);
   void vinstr_evex(uint8_t op, YMMRegister dst, YMMRegister src1,
                    YMMRegister src2, SIMDPrefix pp, LeadingOpcode m, VexW w,
-                   OpMask mask = k0, MaskingType z = kMerging,
+                   KRegister mask = KRegister::k0, MaskingType z = kMerging,
                    CpuFeature feature = AVX10_1);
   void vinstr_evex(uint8_t op, YMMRegister dst, YMMRegister src1, Operand src2,
                    SIMDPrefix pp, LeadingOpcode m, VexW w, TupleType tuple_type,
-                   OpMask mask = k0, MaskingType z = kMerging,
+                   KRegister mask = KRegister::k0, MaskingType z = kMerging,
                    CpuFeature feature = AVX10_1);
 
   // Compressed-displacement (disp8*N) scale factor N in bytes, per Intel SDM
@@ -2785,6 +2801,52 @@ class V8_EXPORT_PRIVATE Assembler : public AssemblerBase {
     emit(static_cast<uint8_t>(mode) | 0x8);
   }
 
+  // Packed FP16 compare: writes one bit per lane into an opmask register.
+  // {cmp} is a comparison predicate (see AVX_CMP_P below for the encodings
+  // shared with the packed-single compares). Unmasked and without SAE.
+  //
+  // EVEX.128.NP.0F3A.W0 C2 /r ib. The opmask destination occupies the ModR/M
+  // reg field, which encodes k0-k7 with the same bits as xmm0-xmm7, so the
+  // shared EVEX emitter can be reused (cf. {vpmovmskb}, which does the same
+  // for a general-purpose destination).
+  void vcmpph(KRegister dst, XMMRegister src1, XMMRegister src2, uint8_t cmp) {
+    vinstr_evex(0xc2, XMMRegister::from_code(dst.code()), src1, src2, kNoPrefix,
+                k0F3A, kW0);
+    emit(cmp);
+  }
+  void vcmpph(KRegister dst, XMMRegister src1, Operand src2, uint8_t cmp) {
+    vinstr_evex(0xc2, XMMRegister::from_code(dst.code()), src1, src2, kNoPrefix,
+                k0F3A, kW0, kFull);
+    emit(cmp);
+  }
+  void vcmpph(KRegister dst, YMMRegister src1, YMMRegister src2, uint8_t cmp) {
+    vinstr_evex(0xc2, YMMRegister::from_code(dst.code()), src1, src2, kNoPrefix,
+                k0F3A, kW0);
+    emit(cmp);
+  }
+  void vcmpph(KRegister dst, YMMRegister src1, Operand src2, uint8_t cmp) {
+    vinstr_evex(0xc2, YMMRegister::from_code(dst.code()), src1, src2, kNoPrefix,
+                k0F3A, kW0, kFull);
+    emit(cmp);
+  }
+
+  // Expand an opmask into a vector: each 16-bit lane of {dst} becomes all-ones
+  // or all-zeros according to the corresponding bit of {src}. This is the
+  // inverse of {vcmpph} and produces the all-ones/all-zeros lane masks that
+  // Wasm SIMD comparisons are defined to return.
+  //
+  // EVEX.128.F3.0F38.W1 28 /r. The opmask source occupies the ModR/M r/m
+  // field; EVEX.vvvv is reserved and must be all-ones, which is what passing
+  // xmm0/ymm0 as the (unused) second source encodes.
+  void vpmovm2w(XMMRegister dst, KRegister src) {
+    vinstr_evex(0x28, dst, xmm0, XMMRegister::from_code(src.code()), kF3, k0F38,
+                kW1);
+  }
+  void vpmovm2w(YMMRegister dst, KRegister src) {
+    vinstr_evex(0x28, dst, ymm0, YMMRegister::from_code(src.code()), kF3, k0F38,
+                kW1);
+  }
+
   // Packed FP16 FMA, without masking, broadcast, or embedded rounding.
   // The destination is also the first multiplicand: (+/- dst * src1) + src2.
   void vfmadd213ph(XMMRegister dst, XMMRegister src1, XMMRegister src2) {
@@ -2873,42 +2935,46 @@ class V8_EXPORT_PRIVATE Assembler : public AssemblerBase {
 
   // vpternlogd/q — bitwise ternary logic.
   void vpternlogd(XMMRegister dst, XMMRegister src1, XMMRegister src2,
-                  uint8_t imm8, OpMask mask = k0, MaskingType z = kMerging) {
+                  uint8_t imm8, KRegister mask = KRegister::k0,
+                  MaskingType z = kMerging) {
     vinstr_evex(0x25, dst, src1, src2, k66, k0F3A, kW0, mask, z);
     emit(imm8);
   }
   void vpternlogd(XMMRegister dst, XMMRegister src1, Operand src2, uint8_t imm8,
-                  OpMask mask = k0, MaskingType z = kMerging) {
+                  KRegister mask = KRegister::k0, MaskingType z = kMerging) {
     vinstr_evex(0x25, dst, src1, src2, k66, k0F3A, kW0, kFull, mask, z);
     emit(imm8);
   }
   void vpternlogd(YMMRegister dst, YMMRegister src1, YMMRegister src2,
-                  uint8_t imm8, OpMask mask = k0, MaskingType z = kMerging) {
+                  uint8_t imm8, KRegister mask = KRegister::k0,
+                  MaskingType z = kMerging) {
     vinstr_evex(0x25, dst, src1, src2, k66, k0F3A, kW0, mask, z);
     emit(imm8);
   }
   void vpternlogd(YMMRegister dst, YMMRegister src1, Operand src2, uint8_t imm8,
-                  OpMask mask = k0, MaskingType z = kMerging) {
+                  KRegister mask = KRegister::k0, MaskingType z = kMerging) {
     vinstr_evex(0x25, dst, src1, src2, k66, k0F3A, kW0, kFull, mask, z);
     emit(imm8);
   }
   void vpternlogq(XMMRegister dst, XMMRegister src1, XMMRegister src2,
-                  uint8_t imm8, OpMask mask = k0, MaskingType z = kMerging) {
+                  uint8_t imm8, KRegister mask = KRegister::k0,
+                  MaskingType z = kMerging) {
     vinstr_evex(0x25, dst, src1, src2, k66, k0F3A, kW1, mask, z);
     emit(imm8);
   }
   void vpternlogq(XMMRegister dst, XMMRegister src1, Operand src2, uint8_t imm8,
-                  OpMask mask = k0, MaskingType z = kMerging) {
+                  KRegister mask = KRegister::k0, MaskingType z = kMerging) {
     vinstr_evex(0x25, dst, src1, src2, k66, k0F3A, kW1, kFull, mask, z);
     emit(imm8);
   }
   void vpternlogq(YMMRegister dst, YMMRegister src1, YMMRegister src2,
-                  uint8_t imm8, OpMask mask = k0, MaskingType z = kMerging) {
+                  uint8_t imm8, KRegister mask = KRegister::k0,
+                  MaskingType z = kMerging) {
     vinstr_evex(0x25, dst, src1, src2, k66, k0F3A, kW1, mask, z);
     emit(imm8);
   }
   void vpternlogq(YMMRegister dst, YMMRegister src1, Operand src2, uint8_t imm8,
-                  OpMask mask = k0, MaskingType z = kMerging) {
+                  KRegister mask = KRegister::k0, MaskingType z = kMerging) {
     vinstr_evex(0x25, dst, src1, src2, k66, k0F3A, kW1, kFull, mask, z);
     emit(imm8);
   }
@@ -3156,10 +3222,6 @@ class V8_EXPORT_PRIVATE Assembler : public AssemblerBase {
   win64_unwindinfo::BuiltinUnwindInfo GetUnwindInfo() const;
 #endif
 
- protected:
-  // Call near indirect
-  V8_REG_CLOBBERS_CALLER_SAVED void call(Operand operand);
-
  private:
   Address addr_at(int pos) {
     DCHECK_GE(pos, 0);
@@ -3317,6 +3379,21 @@ class V8_EXPORT_PRIVATE Assembler : public AssemblerBase {
   inline void emit_rex2_32(Register reg, Rex2MapID m);
   inline void emit_rex2_32(Operand op, Rex2MapID m);
 
+  // XMM variants of the REX2 emitters, for legacy SSE instructions that mix
+  // XMM registers with GPRs or memory operands. xmm0-xmm15 never set R4/B4.
+  inline void emit_rex2_prefix(XMMRegister reg, Register rm_reg, Rex2MapID m,
+                               Rex2W w);
+  inline void emit_rex2_prefix(Register reg, XMMRegister rm_reg, Rex2MapID m,
+                               Rex2W w);
+  inline void emit_rex2_prefix(XMMRegister reg, Operand op, Rex2MapID m,
+                               Rex2W w);
+  inline void emit_rex2_64(XMMRegister reg, Register rm_reg, Rex2MapID m);
+  inline void emit_rex2_64(Register reg, XMMRegister rm_reg, Rex2MapID m);
+  inline void emit_rex2_64(XMMRegister reg, Operand op, Rex2MapID m);
+  inline void emit_rex2_32(XMMRegister reg, Register rm_reg, Rex2MapID m);
+  inline void emit_rex2_32(Register reg, XMMRegister rm_reg, Rex2MapID m);
+  inline void emit_rex2_32(XMMRegister reg, Operand op, Rex2MapID m);
+
   // Legacy extended EVEX prefix (APX): the 4-byte EVEX encoding (starting with
   // 0x62) repurposed for scalar integer instructions to support new data
   // destination (NDD) and no-flags-update (NF) semantics.
@@ -3403,18 +3480,36 @@ class V8_EXPORT_PRIVATE Assembler : public AssemblerBase {
     }
   }
 
-#ifdef V8_ENABLE_APX_F
   // True if the operand can only be encoded with a REX2 prefix, i.e. if it
   // references one of the extended GPRs r16-r31 -- directly, or as the base or
-  // index register of a memory operand.
+  // index register of a memory operand. XMM registers used by legacy SSE
+  // encodings are never extended.
+#ifdef V8_ENABLE_APX_F
   inline bool needs_rex2_prefix(Register reg) { return reg.bit4(); }
   inline bool needs_rex2_prefix(Operand op) { return op.rex2(); }
+#else
+  inline bool needs_rex2_prefix(Register reg) { return false; }
+  inline bool needs_rex2_prefix(Operand op) { return false; }
+#endif  // V8_ENABLE_APX_F
+  inline bool needs_rex2_prefix(XMMRegister reg) { return false; }
 
   template <class P1, class P2>
   bool needs_rex2_prefix(P1 p1, P2 p2) {
     return needs_rex2_prefix(p1) || needs_rex2_prefix(p2);
   }
+
+  // The REX and VEX emitters can only encode the base registers rax..r15, and
+  // memory operands built from them; r16..r31 need a REX2 or EVEX prefix.
+  static void DCheckNotExtendedGpr(Register reg) {
+    USE(reg);
+    DCHECK(!reg.bit4());
+  }
+  static void DCheckNotExtendedGpr(const Operand& op) {
+    USE(op);
+#ifdef V8_ENABLE_APX_F
+    DCHECK_EQ(op.rex2(), 0);
 #endif  // V8_ENABLE_APX_F
+  }
 
   // Emits the 0x0F escape byte if the opcode lives in legacy map 1. Only a
   // legacy REX prefix needs this: a REX2 prefix carries the map in its M0 bit
@@ -3439,8 +3534,8 @@ class V8_EXPORT_PRIVATE Assembler : public AssemblerBase {
   // cannot use these helpers at all -- they need a VEX or EVEX encoding to
   // reach the extended GPRs.
   //
-  // Unlike the emit_rex_* helpers these do not accept an XMMRegister yet: the
-  // underlying emit_rex2_* emitters only take a GPR in the reg field.
+  // XMM operands (xmm0-xmm15, legacy SSE encodings) are accepted too; they only
+  // contribute their high bit to the REX2 prefix.
   void emit_rex2_or_rex(int size, Rex2MapID m = kRex2Map0) {
     // Without operands there is no EGPR to encode, so REX2 is never needed.
     emit_rex(size);
@@ -3612,15 +3707,16 @@ class V8_EXPORT_PRIVATE Assembler : public AssemblerBase {
   inline void emit_evex_byte1(XMMRegister reg, Operand rm, LeadingOpcode m);
   inline void emit_evex_byte2(VexW w, XMMRegister v, SIMDPrefix pp);
   inline void emit_evex_byte2(VexW w, XMMRegister v, Operand rm, SIMDPrefix pp);
-  inline void emit_evex_byte3(VectorLength l, XMMRegister v, OpMask aaa,
+  inline void emit_evex_byte3(VectorLength l, XMMRegister v, KRegister aaa,
                               MaskingType z);
   inline void emit_evex_prefix(XMMRegister reg, XMMRegister vreg,
                                XMMRegister rm, VectorLength l, SIMDPrefix pp,
-                               LeadingOpcode mm, VexW w, OpMask aaa = k0,
+                               LeadingOpcode mm, VexW w,
+                               KRegister aaa = KRegister::k0,
                                MaskingType z = kMerging);
   inline void emit_evex_prefix(XMMRegister reg, XMMRegister vreg, Operand rm,
                                VectorLength l, SIMDPrefix pp, LeadingOpcode mm,
-                               VexW w, OpMask aaa = k0,
+                               VexW w, KRegister aaa = KRegister::k0,
                                MaskingType z = kMerging);
 
   // Emit the ModR/M byte, and optionally the SIB byte and
@@ -4124,9 +4220,11 @@ class V8_EXPORT_PRIVATE Assembler : public AssemblerBase {
   void emit_mov(Register V8_REG_OUT dst, Immediate64 value, int size);
 
   void emit_movzxb(Register V8_REG_OUT dst, Operand src, int size);
-  void emit_movzxb(Register V8_REG_OUT dst, Register src, int size);
+  void emit_movzxb(Register V8_REG_OUT dst, Register V8_REG_IN_LOW(8) src,
+                   int size);
   void emit_movzxw(Register V8_REG_OUT dst, Operand src, int size);
-  void emit_movzxw(Register V8_REG_OUT dst, Register src, int size);
+  void emit_movzxw(Register V8_REG_OUT dst, Register V8_REG_IN_LOW(16) src,
+                   int size);
 
   void emit_neg(Register V8_REG_INOUT dst, int size);
   void emit_neg(Operand dst, int size);

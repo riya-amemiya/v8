@@ -66,6 +66,7 @@ It is C++ code in the V8 tree, so that the V8 team can own and change it. It bui
 | `corpus/` | The shared corpus and the seed and partner strategies. |
 | `minimizer/` | The minimizer and its reducers. |
 | `engine/` | The configuration, the stages, the fuzzer and its workers, the shared coverage, the crash signatures, the amplify step, the importer, exception salvage and the prelude. |
+| `wasm/` | WebAssembly typing analysis, section, wire and invalid editing, opcode tables, typed synthesis, cache and canonicalizer guard. |
 | `presets/`, `testdata/` | The presets, and the golden traces of the offline selftest. |
 
 ### 4.2 The fuzzing loop
@@ -110,6 +111,49 @@ Init runs first (5.1). Then each worker runs this loop:
   `stats` adds a row to the stage table.
 - Each corpus file starts with its lineage: its origin, its parent and its position in the chain.
 
+### 4.4 WebAssembly typing analysis
+
+`wasm/typing.h` decodes a WebAssembly module with V8's in-process decoder and validator.
+Only `.cc` files and internal headers under `wasm/` include V8 internal headers, so the rest of Redline uses plain Redline types.
+`AnalyzeModule` returns a shared immutable `ModuleAnalysis`, or `nullptr` with an error text.
+The analysis turns on all WebAssembly features (`WasmEnabledFeatures::All()`), so `d8` can still reject an accepted module when a `d8` flag is off.
+
+- The result records the wire sections, the module item counts and each defined function with its signature, locals and body range.
+  It also records module type definitions with V8 canonical type ids, tables with slot immutability, tags and declared `ref.func` targets.
+  It also records imports, exports, memory and table limits and custom section names.
+  A static call graph and protected loop-control flags guard synthesis and mutation against non-termination.
+- For each instruction that V8 reaches, the result records its wire offset, byte length, full opcode, name, control depth, loop depth and operand stack types.
+- Each function keeps its operand stacks in a deduplicated flat `stack_pool` under `wasm.typing.max_stack_pool_entries`, and records skipped unreachable byte ranges as `UnreachableGap` entries.
+  If a module exceeds that pool budget or operand work budget, `AnalyzeModule` stops decoding early and returns `nullptr`.
+  A gap can hold the `end` or `else` of a block, so a mutator must keep its bytes unchanged.
+- `CheckFunctionBody` checks new body bytes against the decoded module with V8's `ValidateFunctionBody`, without registering canonical types.
+  It enables staged and shipped features plus features detected in the original module, so an edit cannot introduce experimental or pre-staged features.
+- `wasm/wire_builder.h` appends WebAssembly wire constants, types, code entries, and section frames.
+- `wasm/wire_edit.h` replaces a byte range in one function body, appends extra `i32` locals when requested and updates the body size LEB128 and the code section size LEB128.
+- `wasm/module_edit.h` rewrites and appends module sections in canonical order and keeps `DataCount` aligned with `Data`.
+  It also parses and encodes `Type`, `Global`, `Table` and `Memory` sections and edits non-parameter local declarations in `Code`.
+- `wasm/body_edit.h` builds, checks (with one re-analysis on stale epochs) and applies one function-body byte edit.
+- `wasm/values.h` holds shared numeric encoding and interesting-value pickers for WebAssembly mutators and synthesis.
+- `wasm/opcodes.h` groups zero-immediate opcodes by signature from V8's opcode table (`WasmOpcodes::Signature()` and `OpcodeLength`), and exports synthesis tables.
+  It also decodes and encodes typed immediates, value types, block types and constant expressions.
+- `wasm/synth.h` synthesizes typed WebAssembly instruction sequences from V8's opcode table with masked memory addresses and guarded integer divisors.
+  It encodes supported single-result block types directly as value types via `EncodeSingleResultBlockType`.
+  It also synthesizes GC operations, structured control flow with bounded loops, reference branches, acyclic calls, `try_table` handlers, and span wrappers.
+  Additional family files synthesize atomic operations, bulk memory and table instructions, wide arithmetic, array segments and SIMD lanes.
+  `wasm/synth_builtins.cc` adds typed calls to pure compile-time builtins (weight `0` by default), which stay safe inside loops and obey `SynthContext::allow_pure_builtins` and `allow_imported_string_constants`.
+  Dedicated family files also synthesize custom descriptors, legacy exception handling, and, when enabled by the module, `stringref` instructions.
+
+**Type canonicalizer limit and reset.** `DecodeWasmModule` registers new type groups in V8's process-global `TypeCanonicalizer`, which has a hard type limit.
+The process-wide `TypingManager` reads the type count before each uncached analysis and guards the table with a shared/exclusive lock.
+
+- The `wasm.typing.type_limit` tunable sets the type threshold, `wasm.typing.allow_reset` controls resets and `wasm.typing.max_cache_entries` with `wasm.typing.max_cache_bytes` bound the process-wide LRU cache.
+- Type sections above the small-module type bound serialize under an exclusive lock and refuse before exceeding V8's `TypeCanonicalizer` capacity.
+- At the threshold, if `wasm.typing.allow_reset` is nonzero and V8 has no live native module, the manager takes an exclusive lock.
+- Under the exclusive lock, it empties the cache, resets V8's type table and increments the epoch.
+- Analyses from an older epoch stay readable, but `CheckFunctionBody` reports them as stale.
+- When resets are off or V8 has a live native module, the manager refuses the analysis with a reason and keeps the process alive.
+- Section 14 covers the WebAssembly fuzzing pipeline, secondary parsers, termination guards, state isolation, selection rules, and coverage tools.
+
 ## 5. Stages
 
 The worker loop in `engine/fuzzer.cc` calls the stages in a fixed order. The stages delegate their decisions to strategies and components.
@@ -144,6 +188,7 @@ The chain uses only the `CodeGen` mutator until 3 of its results run without an 
 The importer replaces top-level `load()` and `d8.file.execute()` calls with the statements of the loaded file, so that each program is self-contained.
 It removes the loads of `mjsunit.js`, because the prelude supplies their functions. It also removes the loads that it cannot resolve.
 The V8 parser in the Redline process checks each imported file before the file runs in a target.
+If an import execution fails with an OOM or Wasm trap-handler error (`IsImportOomError` in `engine/fuzzer.h`), Redline replaces the target process. Later imports then run in a clean process.
 
 ### 5.2 Pick
 
@@ -189,13 +234,40 @@ A new function gets parameter types that enough visible variables have, as in Fu
 `JitOptimize`, `JitBaseline` and `HotLoop` can also compile a method, a getter, a setter or a class constructor of a visible variable.
 The calls then use the receiver (`o.m()`, `get.call(o)`, `new C()`). Thus `this` and the home object have their usual values in the compiled code.
 
-A **mutator** changes a program. Mutators insert generated code (`CodeGen`, `JitStress`) or change code in place (`Input`, `Operation`, `Expression`, `PropertyAccessor`, `Call`, `CallSiteStress`).
+A **mutator** changes a program. Mutators insert generated code (`CodeGen`, `JitStress`, `JitCompound`, `WasmInsert`, `WasmJsDrive`) or change code in place (`Input`, `Operation`, `Expression`, `PropertyAccessor`, `Call`, `CallSiteStress`, `WasmByteFlip`).
 Other mutators copy code from a partner (`Splice`, `Combine`), change the structure (`Remove`, `Wrap`, `Duplicate`, `Reorder`), or ask the target (`Explore`, `Probing`, `Fixup`).
+`WasmByteFlip` has weight 0 by default and makes blind byte changes to one `WasmBytesLiteral` after the 8-byte header.
+`WasmInvalid` has weight 0 by default and writes a typed invalid `WasmBytesLiteral` inside a guarded try block (`wasm/invalid_edit.h`).
+`WasmInsert` has weight 0 by default and inserts typed instruction sequences into reachable points of one `WasmBytesLiteral` function body.
+It inserts void sequences, transforms the stack top, replaces leaf values or wraps a contiguous instruction span in a control block.
+Each candidate edit goes through `CheckFunctionBody` before `WasmInsert` accepts it.
+`WasmJsDrive` has weight 0 by default and inserts plain JavaScript statements that drive an existing `WasmBytesLiteral` module.
+It lives across `mutators/wasm_js_drive*.cc` with shared AST and binding helpers in `mutators/wasm_drive_helpers.h`.
+It analyzes the module bytes at mutation time and picks a tunable-weighted drive mode.
+The core modes cover optimized JS callers, tiering and deopt calls, multi-instance resource sharing with GC operations, compile and serialization paths, and JSPI.
+The facility modes cover worker threads, buffer and table life cycles, module and code GC, exceptions and stacks, and `d8` debugger and profiler hooks.
+Only `module_lifecycle_weight` among the facility modes defaults to 1.
+The other facility mode weights and `tier_debug_chance` default to 0 because they add non-determinism or keep debug state.
+REPRL resets in `d8` do not clear Wasm debug state.
+A later `Remove` or `Splice` edit could drop `%WasmLeaveDebugging()` and keep the worker in debug mode.
+REPRL resets also do not remove the isolate listener added by `%EnableCodeLoggingForTesting()`, so `code_logging_chance` defaults to 0.
+The `js-inline` mode (`js_inline_weight` defaults to 0) exercises JS-to-Wasm and Wasm-to-JS inlining, OSR callers, eager deopts, GC roundtrips and well-known imports.
+`WasmJsDrive` stops early when existing modules, Wasm bytes or driver blocks exceed the `max_program_*` tunables.
+REPRL resets also leave `d8.test.FastCAPI` call counters unchanged, so drivers do not read those counters.
+`WasmModuleEdit` has weight 0 by default and applies custom metadata, `stringref`, and subtyping gap edits to one `WasmBytesLiteral` module.
+Each candidate passes full `AnalyzeModule` validation.
+`ModuleGraph` (`mutators/module_mutators.h`) has weight 0 by default and mutates multi-part `d8 --bundle` ES module graphs.
+`DynamicImport` (`generators/module_generators.h`) has weight 0 by default and generates dynamic `import()` calls with optional import attributes.
 `redline mutate --list` shows the mutators and generators with their weights. A weight of 0 disables a mutator or a generator.
+
+**Donor material bank.** With `--material=PATH`, Redline parses donor `.js` files into `MaterialBank` (`corpus/material.h`) without executing them, and feeds their `// Flags:` into the imported flag pool.
+`Splice` and `Combine` can pick partners from `MaterialBank` (`material.partner_chance`).
+A chain can also start from a `Fuse` root (`material.fuse_chance`).
+`Fuse` compacts and merges 2 or 3 donors with renamed bindings, `try/catch` guards and cross-donor glue statements.
 
 One link of the chain works like this:
 
-1. The mutator strategy picks a mutator. A mutator that needs a partner is eligible only when the corpus has at least two programs.
+1. The mutator strategy picks a mutator. A mutator that needs a partner is eligible when the corpus has at least two programs or the session has a `MaterialBank`.
 2. `ApplyMutation` copies the tree of the parent. The mutator edits the copy through a `Builder` (9.3).
    It makes from one change up to its own maximum, or exactly `stages.mutate.rounds` changes if that value is above 0.
 3. If the mutator finds nothing to do, the link costs no execution. Like Fuzzilli's `MutationEngine`, the worker then picks a mutator again for the same link, at most 3 times (`noop_retries`).
@@ -270,6 +342,7 @@ For each execution, Redline writes the script, sends a command and waits for a s
 | `timed_out` | The script ran longer than the timeout. Redline kills the target. |
 
 - Redline replaces the target after a timeout, after a crash and after `max_execs_before_respawn` executions. This limits the state in one process.
+- With tunable `target.respawn_after_isolate_mutation` (default `0`), Redline also replaces the target when a completed execution calls an isolate-mutating runtime native (`CallsIsolateMutatingNative` in `engine/fuzzer.h`).
 - With `randomize_d8_flags`, each new target process gets a random set of extra d8 flags, for example `--maglev-assert` or `--maglev-non-eager-inlining` (`engine/d8_flags.h`).
   `d8_flag_profile` selects the flag list: `maglev` (the default), `turbolev`, `runtime`, `fuzzilli` or `fuzzilli-wasm`. The `turbolev` list has Turbolev, Turboshaft, Turbofan verifier and inlining-limit flags.
   The `fuzzilli` list draws the non-Wasm flags of the V8 profile of Fuzzilli with the same probabilities, ranges and conditions. The `fuzzilli-wasm` list also draws the Wasm flags of that profile.
@@ -284,6 +357,7 @@ For each execution, Redline writes the script, sends a command and waits for a s
   In normal mode, a draw can start from the `// Flags:` set of an imported test (`flags.imported_chance`).
   It can also start from a random flag set that found more new edges than the mean (`flags.affinity_chance`).
   The importer removes the `// Flags:` flags that the denylist of `tools/clusterfuzz/js_fuzzer/exceptions.js` rejects, and the flags that write logs or traces (`IsAllowedTestFlag`).
+  `Program::flags` keeps resource-limit flags for that seed, and `FilterImportedFlags` removes those limit flags before `RecordImportedFlags` adds a set to the shared pool.
   A mutant gets the flags of its parents (`Program::flags`, at most 6). A worker prefers a seed that shares a flag with its process (`flags.seed_affinity_tries`).
   Redline saves `Program::flags` in the `// redline-flags:` comment of a corpus file (5.7). A program that Redline reads again from `DIR/corpus` gets these flags back.
   If a process with new random flags stops before its handshake, Redline starts it again without them. `D8FlagBlacklist` then blocks the flag that stopped it for the rest of the session. A pinned process keeps its flags.
@@ -292,7 +366,10 @@ For each execution, Redline writes the script, sends a command and waits for a s
   If the CHECK does not crash the target, the session does not start. If the DCHECK does not crash it, the session also does not start.
   With `--allow-no-dcheck`, Redline only writes a warning for the DCHECK.
   With `--hole-fuzzing`, `--sandbox-fuzzing`, `--sandbox-trap-fuzzing` or `--sandbox-testing` in the d8 flags of the target, a failed CHECK or DCHECK does not crash d8. Then Redline does not do these tests (`FiltersCrashProbes`).
+  Startup initialization and crash probes use a 10 s minimum timeout (`kInitTimeoutUs` and `kCrashProbeTimeoutUs`), so short timeouts do not stop loaded targets.
 - A session uses a short timeout (`FuzzConfig::Load` in `engine/config.cc`), because a mutant that runs longer is almost always an endless loop.
+  `import_timeout_ms` (`--import-timeout-ms`, default `0` uses `timeout_ms`) sets a separate timeout for seed import.
+  It applies to import execution, determinism checks, import minimization, and edge checks.
 - By default, the target decides if a program is valid: an uncaught SyntaxError without a stack frame marks it invalid.
   With `syntax_check`, the V8 parser in the Redline process checks each mutant first.
 - The default prelude defines the mjsunit assertion functions so that they do not throw.
@@ -376,7 +453,7 @@ Without a focus, `--focus-optimized=false` (the default) still excludes non-targ
 The other new features of the program stay claimed, but they do not make a candidate.
 Thus the corpus grows only with programs that do new things in the changed component, and the minimizer works only for them.
 The focus factor is 1 in the focus and `unfocused` (default 0.1) outside it.
-The status line shows `focus found/total` and `target found/total`.
+The status line shows `focus found/total` and `target found/total (line found/total)`.
 
 ### 5.5 Accept
 
@@ -467,8 +544,8 @@ With one test, `dataflow` can remove a group of prelude statements that the prog
 - The minimized script goes to `NAME.repro.js`, after two comment lines: the signature and the d8 command. The d8 command has absolute paths. d8 runs this file without the prelude.
 - Then Redline removes the d8 flags that `NAME.repro.js` does not need. It removes chunks of halving size from the flags of the target, down to single flags.
   A list of flags passes if the script crashes with the signature in each of `crash_flag_runs` fresh plain d8 processes.
-  `--allow-natives-syntax` stays if the script calls a runtime function with `%`. A flag that the script needs to parse stays, because the script cannot crash without it.
-  `--single-threaded` and `--random-seed` always stay, because they make a plain d8 run more deterministic. `--stress-runs` also always stays.
+  `--allow-natives-syntax` stays if the script calls a runtime function with `%`. `--bundle` stays if the script uses `d8 --bundle` markers. A flag that the script needs to parse stays, because the script cannot crash without it.
+  `--single-threaded` and `--random-seed` always stay, because they make a plain d8 run more deterministic. `--stress-runs` and `--fuzzing` also always stay.
   The search stops after `crash_flag_processes` processes or `crash_flag_budget_sec`, and 0 for one of them turns it off.
   The report gives the result in `repro_flags`, and the d8 command of `NAME.repro.js` uses it.
   The search does not run if a flag has its value in a separate word.
@@ -478,7 +555,7 @@ With one test, `dataflow` can remove a group of prelude statements that the prog
   Else `NAME.repro.js` gets all flags of the target, as without the search.
   If this count is complete with a miss and the search removed flags, Redline also counts all flags of the target.
   `NAME.repro.js` always stays. The report and the crash event give the last count in `repro_rate` and `repro_rate_note`.
-  The check runs at most two counts. Each process takes at most the timeout of the target plus 10 s. After a stop request, the check starts no new process.
+  The check runs at most two counts. Each process takes at most the timeout of the target plus 10 s. If a process hits the time limit, Redline retries it up to twice at twice that limit. After a stop request, the check starts no new process.
 - `NAME.js` keeps its meaning: the program alone, without the prelude statements. Redline uses the minimized program for `NAME.js` only if it also crashes with the same signature behind its prelude (`min_program_verified`). With `prelude.on_demand`, this prelude is the part for the minimized program.
 - The node counts of `minimized:`, `min_nodes_before` and `min_nodes_after` are the counts of the program alone, as in `NAME.js`.
   `min_script_nodes` and `min_prelude_statements` give the nodes of the whole tree and its top-level prelude statements.
@@ -642,16 +719,22 @@ Each preset selects `rarity`, `rarity-partner` and `adaptive`. Without a preset,
 | Preset | d8 flags added | Higher weights |
 |---|---|---|
 | `default` | none | none |
-| `maglev` | `--maglev --no-turbofan --jit-fuzzing`, and random Maglev flags | JIT, deoptimization, OSR, elements-kind and shape generators |
-| `turbolev` | `--turbolev --turbolev-future --jit-fuzzing`, and random Turbolev flags | the same generators as `maglev` |
+| `maglev` | `--maglev --no-turbofan --jit-fuzzing --optimize-on-next-call-optimizes-to-maglev`, and random Maglev flags | `JitCompound`, and JIT, deoptimization, OSR, elements-kind and shape generators |
+| `turbolev` | `--turbolev --turbolev-future --jit-fuzzing`, and random Turbolev flags | `JitCompound`, and the same generators as `maglev` |
 | `fuzzilli` | random flags from the `fuzzilli` profile (including tier flags) | the same generators as `turbolev` |
 | `runtime` | `--no-turbofan --no-maglev --no-sparkplug`, and random flags from the `runtime` profile | property, prototype, proxy, freeze and shape generators. The JIT generators are off. |
 | `parser` | none | class, destructuring, arrow, template, label, `using`, `eval` and `with` generators, and `Splice` and `Combine` |
 | `builtins` | random flags from the `runtime` profile | discovered-API, builtin-call, method-call, string, typed-array, collection and worker generators |
-| `wasm` | random flags from the `fuzzilli-wasm` profile | `WasmModule`, and JIT, OSR and typed-array generators |
+| `wasm` | random flags from the `fuzzilli-wasm` profile | `WasmModule`, `V8WasmModule`, JIT, OSR, and typed-array generators, plus `WasmInsert`, `WasmJsDrive`, `WasmModuleEdit`, and `WasmInvalid` |
+| `modules` | `--bundle --js-defer-import-eval --js-import-bytes --future`, and random flags from the `fuzzilli` profile | `ModuleGraph`, `DynamicImport`, async, promise, JIT, object, class and closure generators |
 
 The `WasmModule` generator builds WebAssembly modules that are valid by construction.
+It stores the bytes of each module in one `WasmBytesLiteral` leaf node, so generic mutators and reducers do not change single bytes.
 Its default weight is 0, so a session without the `wasm` preset generates no WebAssembly modules.
+When V8 builds with `V8_WASM_RANDOM_FUZZERS`, the `V8WasmModule` generator calls V8's in-process random module generator (`wasm/v8_random_module.h`).
+Without `V8_WASM_RANDOM_FUZZERS`, `V8WasmModule` stays registered as inapplicable so `presets/wasm.json` still loads.
+Its default weight is 0 outside the `wasm` preset, and it wraps the bytes in one `WasmBytesLiteral` node.
+`InitializeV8` passes `--wasm-allow-mixed-eh-for-testing` and `--wasm-staging` to the in-process V8 so decoding and generation match `d8`.
 The `maglev` and `turbolev` presets set `stages.mutate.focus_chain` to 0.3.
 A preset must not raise the weight of a generator that resembles one known bug (section 10 tells why).
 
@@ -664,7 +747,10 @@ Also, the AST of V8 lives in a Zone that belongs to an Isolate.
 ### 9.1 The tree and node ids
 
 - The tree has the shape of ESTree, the AST format of tools such as acorn and esprima.
-  Each literal type has its own node kind, and so do `%Name(...)` runtime calls. The printer derives the parentheses from precedence.
+  Each literal type has its own node kind, and so do `%Name(...)` runtime calls.
+  A byte array that starts with the 8-byte WebAssembly header parses as one `WasmBytesLiteral` leaf node.
+  It prints as a numeric array, and generic mutators do not edit its bytes.
+  The printer derives the parentheses from precedence.
 - One X-macro list in `fast/ast.h` defines all node kinds. `ForEachChildSlot` (`fast/ast_visit.h`) has no default case, so the compiler reports a new kind that it does not handle.
 - Nodes are plain structs in an arena that belongs to one program. The arena owns all nodes, so a mutator can detach a subtree and forget it.
 - Each node has an id that is unique in its tree. `Tree::Copy` keeps the ids, so an id that the shell shows stays valid in the next mutation step.
@@ -672,11 +758,11 @@ Also, the AST of V8 lives in a Zone that belongs to an Isolate.
 
 ### 9.2 Parser, printer and syntax oracle
 
-- The parser (`fast/parser.cc`) is a recursive-descent parser for scripts: ES2024, plus the V8 extensions that tests use. It does not parse modules.
+- The parser (`fast/parser.cc`) is a recursive-descent parser for scripts, ES modules and `d8 --bundle` multi-part bundles: ES2024, plus the V8 extensions that tests use.
 - The parser does not report early errors that keep the tree shape, for example duplicate declarations. V8 is the validity oracle instead.
   The parser must reject what FAST cannot represent, and it must never make a tree that prints to a program with a different meaning.
 - The printer (`fast/printer.cc`) always writes semicolons. Its output parses back to a tree that prints to the same text.
-- The syntax oracle (`SyntaxChecker` in `base/v8_runtime.h`) compiles a script but never runs it. The target executes each program.
+- The syntax oracle (`SyntaxChecker` in `base/v8_runtime.h`) compiles a script, an ES module or each part of a `d8 --bundle` program, and never runs it. The target executes each program.
 
 ### 9.3 Scope analysis and the Builder
 
@@ -713,7 +799,7 @@ These checks protect the design. [CONTRIBUTE.md](CONTRIBUTE.md) tells when to ru
 Such a generator is a template of one bug. It finds that bug again, and little else.
 A lower weight does not solve the problem: the weight changes how often the generator runs, not what its programs do. Make the generator more general instead.
 
-The V8 bots build Redline, because the root `BUILD.gn` adds it to `gn_all` on Linux. The bots do not run these checks.
+The basic Linux64 bots build Redline: they set `v8_build_redline=true`, and then the root `BUILD.gn` adds it to `gn_all`. The bots do not run these checks.
 
 ## 11. Measuring a change
 
@@ -731,6 +817,7 @@ A worker owns its target, its coverage map, its random generator, its isolate fo
 | seen edges and crash edges | atomic operations on 64-bit words |
 | mutator and generator strategies | no state between calls, or a mutex of their own (`adaptive`). The swarm mask of a worker is a thread-local value. |
 | flaky-edge counts, crash bookkeeping, event log | a mutex each |
+| WebAssembly typing cache and type canonicalizer | a shared/exclusive lock for epochs and resets, and a mutex for the cache |
 | counters | atomic counters |
 
 - Each worker seeds its random generator from the session seed and its worker number.
@@ -758,3 +845,96 @@ A worker owns its target, its coverage map, its random generator, its isolate fo
 | Run all workers in one process, with one corpus and one coverage map. | The workers need no protocol to exchange programs. |
 | Keep the pipeline fixed, and make the decisions pluggable. | The loop stays easy to read, and a decision can change without a change to the loop. |
 | Build the target with `v8_redline=true`, and also accept `v8_fuzzilli=true`. | Redline can change its coverage runtime and its builtin without changes to Fuzzilli. It can also run the same d8 binary as Fuzzilli and older V8 revisions. |
+
+## 14. WebAssembly fuzzing
+
+### 14.1 Data flow
+
+**Module literal parsing.** `fast/lexer.cc` (`TryScanFastWasmBytes`) fast-scans unparenthesized decimal arrays starting with `[0, 97, 115, 109, 1, 0, 0, 0]`. When it falls back, `fast/parser.cc` (`TryParseWasmBytesLiteral`) matches any integer-literal array in `0..255` without sparse holes or legacy octals. The parser stores matching arrays as one `WasmBytesLiteral` leaf node (`fast/ast.h`). Standard mutators and type guesses treat `WasmBytesLiteral` as an opaque array leaf (`fast/ast_visit.h`, `core/builder.cc`).
+
+**In-process V8 decoding and analysis.** `base/v8_runtime.cc` (`InitializeV8`) starts the in-process V8 engine with `--wasm-allow-mixed-eh-for-testing`, `--wasm-staging`, and `--no-compilation-cache`. Mutators and helpers call `wasm::AnalyzeModule` (`wasm/typing.cc`). `TypingManager` checks an LRU cache keyed by hash and raw bytes (`wasm.typing.max_cache_entries` and `wasm.typing.max_cache_bytes`). On a miss, `AnalyzeModule` calls V8's `DecodeWasmModule` with `WasmEnabledFeatures::All()` so every shipped, staged, and experimental proposal decodes. It then walks every defined function body with V8's `WasmFullDecoder` and `RecordingInterface`. That pass records offsets, opcodes, control nesting, operand stack types (`stack_pool` bounded by `wasm.typing.max_stack_pool_entries`), and trailing dead bytes (`unreachable_gaps`). Secondary passes check recursion-group spans (`wasm/typing_types.cc`), element initializers, custom section names, the call graph (`wasm/typing_call_graph.cc`), and loop-control slices (`wasm/typing_control.cc`).
+
+**Type canonicalizer limit and epochs.** V8 stores decoded recursion groups in a process-global `TypeCanonicalizer` under `wasm.typing.type_limit`. On a cache miss, if types reach `type_limit`, `TypingManager` tries a reset under an exclusive `epoch_mutex` lock (ordered before `cache_mutex`). Modules above the small-module type bound take an exclusive `epoch_mutex` lock and cap added-type estimates with `kV8MaxWasmTypes`. If that sum reaches `TypeCanonicalizer` capacity, they refuse early. A reset runs only when `wasm.typing.allow_reset` holds and `NativeModuleCount()` equals zero. It clears the cache, resets `TypeCanonicalizer`, and increments `epoch`. Concurrent readers hold a shared `epoch_mutex` lock during small-module analysis and body checks, so `CheckFunctionBody` reports `kStale` after a reset.
+
+**Bytecode and section edits.** Valid-module mutators and reducers rewrite modules along separate paths:
+
+- **Function-body edits.** `WasmInsert` updates single function bodies. `wasm/wire_edit.cc` builds a candidate body, prepends new RLE local declarations when needed, and updates the LEB128 body length. `wasm/body_edit.cc` (`CheckAndApplyBodyEdit`) rejects bodies larger than `max_body_bytes` and calls `wasm::CheckFunctionBody`. `CheckFunctionBody` runs V8's `ValidateFunctionBody` under `CheckFeaturesForModule(detected)` (excluding un-detected experimental and pre-staged features). Those check features cover shipped, staged, and detected features, plus `stringref` when `stringref_literals` or any `stringref`-family type appears. On `kStale`, `CheckAndApplyBodyEdit` re-analyzes the module once and retries. Once valid, `ReplaceFunctionBodyRange` splices the body and rebuilds the code section framing.
+- **Whole-module edits.** `WasmModuleEdit` calls `ApplyModuleSectionEdits` (`wasm/module_edit.cc`). It builds replacements, appends, `stringref` additions, `DataCount` updates, and custom sections in canonical order. Each candidate runs through full `wasm::AnalyzeModule` checking before writing back to `WasmBytesLiteral`. (`WasmInvalid` builds intentionally invalid modules via `wasm/invalid_edit.cc` inside guarded JavaScript `try` blocks.)
+
+**JavaScript drivers.** `WasmJsDrive` (`mutators/wasm_js_drive*.cc`) scans the FAST tree for `WasmBytesLiteral` nodes outside `Worker(...)` calls, shuffles them, and runs `wasm::AnalyzeModule`. `ResolveTargetBinding` (`mutators/wasm_drive_helpers.cc`) reuses existing `Uint8Array` or array bindings, hoists inline arrays above enclosing `try` blocks, or clones literals up to `max_inline_clone_bytes`. In `js-inline` mode, `AppendInlineCandidateSuite` (`wasm/inline_edit.h`) appends small inlineable exports and re-analyzes the module before generating caller code.
+
+### 14.2 Where V8 decides and where Redline parses twice
+
+**What V8 decides.** V8 acts as the oracle for wire syntax, type canonicalization, subtyping, stack typing, and validity:
+
+- `wasm/opcodes.cc` derives opcode tables, names, fixed signatures, and proposal tags from V8's `WasmOpcodes` tables.
+- `ModuleAnalysis::IsSubtypeOf` (`wasm/typing_types.cc`) checks heap and value subtyping using V8's canonical type IDs and supertype chains.
+- WebAssembly checking accepts edits only after V8 accepts them in `CheckFunctionBody` or `AnalyzeModule`.
+- `wasm/v8_random_module.cc` wraps V8's random module generator when built with `V8_WASM_RANDOM_FUZZERS`.
+
+**Where Redline keeps a second parser and why.** Redline runs secondary parsers when V8 exposes runtime descriptors instead of editable wire, AST, or control structures:
+
+- **Explicit recursion groups (`wasm/typing_types.cc`).** V8's `WasmModule` canonicalizes types and drops `0x4e rec` boundaries. `ScanTypeSectionRecGroups` re-parses the type section to recover explicit recursion-group spans. `VerifyRecGroupsMatchV8Module` checks decoded counts and kinds against V8 and fails `AnalyzeModule` cleanly on disagreement.
+- **Active element initializers and custom section names (`wasm/typing.cc`).** V8 keeps unevaluated segment expressions and raw custom section bounds. Redline decodes `ref.func` and `ref.null` expressions (within `max_known_table_slots` and `max_init_table_slots`) to find `call_indirect` targets. It also reads custom section names.
+- **Sections, RLE locals, and entity records (`wasm/wire_edit.cc`, `wasm/module_edit.cc`).** V8 builds internal runtime objects rather than mutable wire syntax. Redline decodes and encodes LEB128 section vectors, RLE local runs (`EditFunctionLocalDecl`, `BuildLocalDeclsWithExtraLocals`), and type entries (`ParseTypeSection`, `EncodeTypeSection`). It also handles globals, tables, and memories (`kMemory64`, `kShared`) so structural edits preserve earlier indices.
+- **Instruction immediates and `MemArg` flags (`wasm/opcodes.cc`, `wasm/typing_control.cc`).** `RecordingInterface` reports opcodes, offsets, and stack types without decoded immediates. Redline decodes `MemArgInstruction` flags, alignment, memory index, memory order, offset, and lane bytes (`DecodeMemArgInstruction`, `EncodeMemArgInstruction`). It also decodes branch depths and index immediates for slices and rewrites.
+- **FAST JavaScript driver inspection (`mutators/wasm_drive_helpers.cc`).** `ResolveTargetBinding` and `CollectWasmProgramStats` walk FAST instead of executing JS in V8. FAST preserves un-lowered variable declarations, `new WebAssembly.Instance(mod, imp)` sites, `try` blocks, and statement slots for in-place patching.
+
+Every Wasm edit from these secondary parsers still passes V8 checking (`CheckFunctionBody` or `AnalyzeModule`), except `WasmInvalid` which injects intentional faults.
+
+### 14.3 Termination rules and known limits
+
+**Protected loop control and wait timeouts (`wasm/typing_control.cc`).** `AnalyzeModuleLoopControl` marks loop branches, exit branches, enclosing control headers, and full bodies of unconditional no-exit loops as `protected_loop_control`. A module-wide backward slice protects operand producers, local reads and writes (`protected_locals`), and global reads and writes (`is_protected_loop_control`). It also flags live frame producers (`top_feeds_loop_control`, `frame_feeds_loop_control`) and `i32.atomic.wait` or `i64.atomic.wait` timeout producers. Synthesized waits push `(0 & 0)` (`wasm/synth_atomics.cc`) so single constant flips cannot create negative blocking timeouts. `WasmInsert` skips protected instructions, protected local writes, and live control slices.
+
+**Call-graph and indirect-call acyclicity (`wasm/typing_call_graph.cc`).** `AnalyzeCallGraphAndTableWrites` tracks direct calls, tail calls, `ref.func` edges, and table writes (`table.set`, `table.fill`, `table.grow`, `table.copy`, `table.init`). Indirect calls, stack switches (`resume`, `resume_throw`, `resume_throw_ref`, `switch`), and callers reaching them set `func_reaches_untrusted`, so `CanFunctionReach` assumes they reach every function. Direct call and `return_call` synthesis reject callees whose call graph reaches the caller (`CanFunctionReach`). Pure builtins (`wasm:js-string`, `wasm:text-encoder`, `wasm:text-decoder`) cannot call back into user code, so `CanFunctionReach` allows them inside loops when enabled. Other imports count as untrusted. `call_indirect` and `return_call_indirect` require unshared, non-truncated, immutable tables (`slots_immutable()`, not imported, exported, mutated, or non-null initialized) with acyclic slots. `call_ref` and `return_call_ref` forbid signatures whose canonical subtypes can reach the caller (`IsCallRefSigAcyclicCached`). Tail calls and calls inside loops additionally reject `has_external_funcref_source`, function parameters, and imported or exported globals.
+
+**Loop bounds and size caps (`wasm/synth_control.cc`).** Bounded loop synthesis (`CanSynthBoundedLoop`) runs only at `site_loop_depth == 0` when local counts stay below `wasm.synth.max_locals_for_loop`. Loops allocate a fresh `i32` counter and exit via `i32.lt_u` or `i32.ge_u` under small caps (`max_loop_iters`, `max_wrap_loop_iters`). Span wrapping skips loop wrappers whenever the span contains a loop or call. `WasmInsert` throttles inside loops (`loop_edit_chance`), and mutators cap body and module bytes (`max_body_bytes`, `max_module_bytes`). `WasmJsDrive` bounds reentrant import callbacks using `mutators.WasmJsDrive.max_reentrant_depth`.
+
+**Known limits.** Termination guarantees have explicit boundaries:
+
+- **Heap and indirect data flow.** `AnalyzeModuleLoopControl` traces Wasm locals and globals. It does not track loop counters in linear memory, GC structs or arrays, tables, or JavaScript host objects.
+- **Pre-existing and cross-boundary callbacks.** Outside loops, non-tail `call_ref` relies on module-internal subtype acyclicity (`IsCallRefSigAcyclicCached`) even when `has_external_funcref_source` holds. Pre-existing `atomic.wait` sites in input seeds can also block until notified.
+
+### 14.4 State that can survive a program and avoidance by mutators
+
+**In-process Redline state.** In-process decoding shares V8's `TypeCanonicalizer` across worker threads. `TypingManager` resets it under exclusive `epoch_mutex` only when reaching `type_limit` with `allow_reset` nonzero and zero native modules. Wasm generators and mutators consume only their passed `Random` stream and sort or traverse candidates deterministically so global type state never changes generated outputs.
+
+**In-target state (`d8` REPRL worker).** Redline reuses one target `d8` process across many executions over REPRL and replaces it on crash, timeout, or `max_execs_before_respawn`. Unpatched `d8` builds leak `%SetWasmCompileControls`, `%DisallowWasmCodegen`, and `%WasmEnterDebugging()` across REPRL executions (`RunWasmReprlResetCheck`). Even patched resets leave `%EnableCodeLoggingForTesting()` listeners and `d8.test.FastCAPI` counters alive, and REPRL children keep compilation caches and type tables until respawn.
+
+**How each WebAssembly component avoids leaking state:**
+
+- **`WasmModule` and `V8WasmModule`.** Instantiate modules into fresh local bindings per program without installing persistent global hooks, listeners, or host debuggers.
+- **`WasmInsert`.** Edits only static module wire bytes while keeping `(0 & 0)` wait timeouts, loop bounds, protected globals, and immutable tables intact.
+- **`WasmModuleEdit` and `WasmInvalid`.** `WasmModuleEdit` caps byte growth (`max_module_bytes`). `WasmInvalid` places fault probes inside guarded `try` blocks with `WebAssembly.validate` and guarded `.then` rejection handlers, skipping oversized programs.
+- **`WasmJsDrive`.** Name helpers store fallback bags in null-prototype objects (`MakeNullProtoObject`) and escape UTF-8 names (`OwnPropAccess`, `PropAccess`, `SafeProp`). `GuardedTry`, `IfFunctionGuard`, and async `.catch(() => {})` isolate exceptions. `tier_debug_chance` and `code_logging_chance` default to `0`. `debugger_profiler_weight` stays `0` by default and in `presets/wasm.json` because `d8` writes `v8.prof` if a mutation breaks `setOnProfileEndListener`. `%RuntimeEvaluateREPL` catches async errors. Workers under `worker_threads_weight` (default `0`) coordinate via bounded `Atomics.wait`, `finally { postMessage(...) }`, and `terminate`/`terminateAndWait`, and `WasmJsDrive` avoids mutating inside `Worker(...)` ASTs. Drivers ignore persistent `d8.test.FastCAPI` counters.
+
+### 14.6 Edit selection, synthesis families, and tunable naming
+
+**Registration and applicability.** All Wasm mutators (`WasmByteFlip`, `WasmInsert`, `WasmModuleEdit`, `WasmJsDrive`, `WasmInvalid`) construct with weight `0` (`mutators/mutator.h`). `WasmModule` and `V8WasmModule` also register at weight `0`. `presets/wasm.json` enables `WasmModule`, `V8WasmModule`, `WasmInsert`, `WasmJsDrive`, `WasmModuleEdit`, and `WasmInvalid` with their Wasm tunables alongside JS and JIT generators (`JitOptimize`, `OsrLoop`, `TypedArrayOps`) under `fuzzilli-wasm`. Other runs activate Wasm mutators via presets, `--mutator`, `--mutator-weights`, or `--tunable`.
+
+**Bucket-filtered weighted selection.** `WasmInsert` and `WasmModuleEdit` define one `*_weight` tunable per edit kind. Each collects eligible sites per bucket, filtering protected code, `unreachable_gaps`, loop throttling (`loop_edit_chance`), and missing features. It then zeroes empty buckets and draws an active kind with `rng.Weighted(...)`. In `WasmInsert` (`wasm/synth*.cc`), `RollbackGuard` restores bytes on construction failure, while section and body mutators discard temporary plans or buffers. Retries continue up to `max_attempts`. `WasmJsDrive` similarly selects eligible mode weights (`*_weight`) via `rng.Weighted(...)` after checking `max_program_*` limits.
+
+**Synthesis families (`wasm/synth*.cc`).** Expression and statement synthesis uses weight and chance tunables across these entrypoints:
+
+- **Leaf values (`EmitValue` at depth `0` or under `wasm.synth.leaf_chance`).** Constants, `local.get`, `global.get`, `ref.null`, `ref.func`, GC default constructors, and `string.const`.
+- **Inner expressions (`EmitValue`).** At positive depth, value synthesis emits fixed opcodes, loads, calls, `select`, `block`, `if`, bounded `loop`, branches, and `try_table`. Separate helpers generate ref branches, `call_ref`, `call_indirect`, GC ops, atomics, memory, tables, wide math, and SIMD lanes. Additional builders add descriptors, legacy EH, `stringref`, and builtins.
+- **Void sequences (`EmitVoidSequence`).** Drops, `local.set`, `global.set`, stores, calls, control blocks, branches, returns, ref branches, indirect calls, tail calls, and `try_table` drive side effects. Void emitters also generate GC writes, atomics, bulk memory, table edits, wide math, and array segments. Separate void builders cover `unreachable`, `nop`, `throw_ref`, descriptors, legacy EH, `stringref`, and builtins.
+- **Transforms and wrappers (`EmitTopTransform`, `EmitWrapSpan`).** Transforms apply unary, binary, wide, SIMD-lane, `local.tee`, and GC ops over a stack value. Span wrappers add `block`, `if`, bounded `loop`, or `try_table` around stack-balanced ranges.
+
+**Tunable naming rule.** Every tunable follows `<scope>.<component>.<snake_case_setting>`:
+
+- `generators.WasmModule.{<setting>_probability,max_*}` and `generators.V8WasmModule.{<setting>_{weight,chance},max_*,min_input_bytes,loop_min_iterations,arg_range}`
+- `mutators.<Mutator>.<setting>_{weight,chance}` and `{max,min}_*` (besides count or step tunables such as `arg_range`, `grow_delta`, `wrapper_tierup_calls`)
+- `wasm.typing.<setting>`, `wasm.synth.<setting>_{weight,chance}`, `wasm.synth.trap_<kind>_chance`, and `wasm.synth.{max,min}_*`
+
+### 14.7 Defaults turned off and why
+
+The table lists built-in defaults that stay off in JS and default runs. `presets/wasm.json` enables `V8WasmModule`, `WasmInsert`, `WasmJsDrive`, `WasmModuleEdit`, `WasmInvalid`, and the measured Wasm tunables (keeping `WasmByteFlip`, `tier_debug_chance`, `code_logging_chance`, `debugger_profiler_weight`, and `unmasked_mem_chance` at `0`).
+
+| Area | Weight-0 or disabled default | Why it stays off by default |
+|---|---|---|
+| JS baseline isolation | `WasmModule`, `V8WasmModule`, and all Wasm mutators (`weight = 0`) | Keeps default JavaScript runs and Fuzzilli JS comparisons free of Wasm overhead until a preset or flag enables them. |
+| Trivial OOB traps | `wasm.synth.unmasked_mem_chance = 0.0` | Masks memory addresses into bounds so execution reaches deeper ops instead of trapping on most loads and stores. |
+| Pure builtin calls | `wasm.synth.{builtin_call,void_builtin_call}_weight = 0` | Avoids zero-candidate draws in modules without imported `wasm:js-string`, `text-encoder`, or `text-decoder` signatures. |
+| Specialized module edits | `mutators.WasmModuleEdit.{custom_section,stringref,subtype_gap}_weight = 0` | Prevents custom metadata, `kSectionStringRef`, or deep subtype gaps from skewing baseline module edits. |
+| Persistent or noisy `WasmJsDrive` modes | `tier_debug_chance`, `code_logging_chance`, `debugger_profiler_weight`, `worker_threads_weight`, `memory_lifecycle_weight`, `exceptions_stacks_weight`, `js_inline_weight`, and optional `*_chance` probes (`0`) | Avoids persistent isolate state across REPRL executions, `v8.prof` leaks, and worker or profiler noise. `presets/wasm.json` enables the safe subset while keeping `tier_debug_chance`, `code_logging_chance`, and `debugger_profiler_weight` at `0`. |

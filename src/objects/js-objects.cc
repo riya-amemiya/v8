@@ -13,10 +13,11 @@
 #include "src/common/assert-scope.h"
 #include "src/common/globals.h"
 #include "src/date/date.h"
+#include "src/debug/debug.h"
 #include "src/execution/arguments.h"
 #include "src/execution/frames.h"
+#include "src/execution/isolate-inl.h"
 #include "src/execution/isolate-utils.h"
-#include "src/execution/isolate.h"
 #include "src/handles/handles-inl.h"
 #include "src/handles/maybe-handles.h"
 #include "src/heap/factory-inl.h"
@@ -193,12 +194,16 @@ Handle<Object> JSReceiver::GetDataProperty(LookupIterator* it,
         auto accessors = it->GetAccessors();
         // Special handling for AccessorInfo, which behaves like a data
         // property.
-        if (allow_allocation && IsAccessorInfo(*accessors)) {
+        Isolate* isolate = it->isolate();
+        if (allow_allocation && !isolate->is_execution_terminating() &&
+            IsAccessorInfo(*accessors)) {
           auto info = Cast<AccessorInfo>(accessors);
           if (info->getter_side_effect_type() ==
               SideEffectType::kHasNoSideEffect) {
-            v8::TryCatch try_catch(
-                reinterpret_cast<v8::Isolate*>(it->isolate()));
+            std::optional<Isolate::ExceptionScope> exception_scope;
+            if (isolate->has_exception()) exception_scope.emplace(isolate);
+            SuppressDebug suppress_debug(isolate->debug());
+            v8::TryCatch try_catch(reinterpret_cast<v8::Isolate*>(isolate));
             try_catch.SetVerbose(false);
             try_catch.SetCaptureMessage(false);
             Handle<Object> result;
@@ -208,7 +213,7 @@ Handle<Object> JSReceiver::GetDataProperty(LookupIterator* it,
           }
         }
         it->NotFound();
-        return it->isolate()->factory()->undefined_value();
+        return isolate->factory()->undefined_value();
       }
       case LookupIterator::TYPED_ARRAY_INDEX_NOT_FOUND:
         return it->isolate()->factory()->undefined_value();
@@ -259,7 +264,12 @@ MaybeHandle<Object> JSReceiver::TryGetDataProperty(LookupIterator* it) {
             SideEffectType::kHasNoSideEffect) {
           return {};
         }
-        v8::TryCatch try_catch(reinterpret_cast<v8::Isolate*>(it->isolate()));
+        Isolate* isolate = it->isolate();
+        if (isolate->is_execution_terminating()) return {};
+        std::optional<Isolate::ExceptionScope> exception_scope;
+        if (isolate->has_exception()) exception_scope.emplace(isolate);
+        SuppressDebug suppress_debug(isolate->debug());
+        v8::TryCatch try_catch(reinterpret_cast<v8::Isolate*>(isolate));
         try_catch.SetVerbose(false);
         try_catch.SetCaptureMessage(false);
         Handle<Object> result;
@@ -651,7 +661,7 @@ Maybe<bool> JSReceiver::SetOrCopyDataProperties(
   }
 
   // 4. Repeat for each element nextKey of keys in List order,
-  const uint32_t keys_len = keys->ulength().value();
+  const uint32_t keys_len = keys->length().value();
   for (uint32_t i = 0; i < keys_len; ++i) {
     DirectHandle<Object> next_key(keys->get(i), isolate);
     if (!excluded_properties.empty() &&
@@ -751,40 +761,81 @@ Tagged<String> JSReceiver::class_name() {
 }
 
 namespace {
+
+bool IsValidConstructorName(Isolate* isolate, DirectHandle<String> name) {
+  return name->length() != 0 &&
+         !name->Equals(ReadOnlyRoots(isolate).Object_string());
+}
+
+MaybeDirectHandle<String> GetTemplateClassName(
+    Isolate* isolate, Tagged<Object> maybe_constructor) {
+  if (!IsFunctionTemplateInfo(maybe_constructor)) return {};
+  Tagged<Object> class_name =
+      Cast<FunctionTemplateInfo>(maybe_constructor)->class_name();
+  if (IsUndefined(class_name)) return {};
+  return handle(Cast<String>(class_name), isolate);
+}
+
 std::pair<MaybeDirectHandle<JSFunction>, DirectHandle<String>>
 GetConstructorHelper(Isolate* isolate, DirectHandle<JSReceiver> receiver) {
   DisallowGarbageCollection no_gc;
+  const bool allow_access =
+      isolate->context().is_null() || !IsAccessCheckNeeded(*receiver) ||
+      isolate->MayAccess(isolate->native_context(), Cast<JSObject>(receiver));
+
   // If the object was instantiated simply with base == new.target, the
   // constructor on the map provides the most accurate name.
-  // Don't provide the info for prototypes, since their constructors are
-  // reclaimed and replaced by Object in OptimizeAsPrototype.
-  if (!IsJSProxy(*receiver) && receiver->map()->new_target_is_base() &&
-      !receiver->map()->is_prototype_map()) {
-    DirectHandle<Object> maybe_constructor(receiver->map()->GetConstructor(),
-                                           isolate);
-    if (IsJSFunction(*maybe_constructor)) {
-      DirectHandle<JSFunction> constructor =
-          Cast<JSFunction>(maybe_constructor);
-      DirectHandle<String> name = JSFunction::GetDebugName(
-          isolate, constructor, AllowAllocation{false});
-      if (name->length() != 0 &&
-          !name->Equals(ReadOnlyRoots(isolate).Object_string())) {
-        return std::make_pair(indirect_handle(constructor, isolate), name);
-      }
-    } else if (IsFunctionTemplateInfo(*maybe_constructor)) {
-      DirectHandle<FunctionTemplateInfo> function_template =
-          Cast<FunctionTemplateInfo>(maybe_constructor);
-      if (!IsUndefined(function_template->class_name())) {
-        return std::make_pair(
-            MaybeHandle<JSFunction>(),
-            handle(Cast<String>(function_template->class_name()), isolate));
+  if (!IsJSProxy(*receiver) && receiver->map()->new_target_is_base()) {
+    Tagged<Object> maybe_constructor = receiver->map()->GetConstructor();
+    DirectHandle<String> name;
+    if (GetTemplateClassName(isolate, maybe_constructor).ToHandle(&name)) {
+      return std::make_pair(MaybeHandle<JSFunction>(), name);
+    }
+    if (IsJSFunction(maybe_constructor)) {
+      Tagged<JSFunction> constructor = Cast<JSFunction>(maybe_constructor);
+      if (!allow_access) {
+        // Do not query JS-modifiable properties on inaccessible receivers;
+        // fall back to the static API template name when available.
+        Tagged<SharedFunctionInfo> shared = constructor->shared();
+        if (shared->IsApiFunction()) {
+          name = SharedFunctionInfo::DebugName(
+              isolate, direct_handle(shared, isolate), AllowAllocation{false});
+          if (IsValidConstructorName(isolate, name)) {
+            return std::make_pair(MaybeHandle<JSFunction>(), name);
+          }
+        }
+      } else if (!receiver->map()->is_prototype_map()) {
+        // Skip prototype maps so prototypes resolve via Symbol.toStringTag
+        // and the prototype chain rather than classifying as instances of
+        // their own constructor: non-API prototype maps already use Object
+        // (via OptimizeAsPrototype, InitClassPrototype, or
+        // NewFunctionPrototype), while API prototype maps retain their
+        // IsApiFunction() constructor in OptimizeAsPrototype.
+        DirectHandle<JSFunction> constructor_handle(constructor, isolate);
+        name = JSFunction::GetDebugName(isolate, constructor_handle,
+                                        AllowAllocation{false});
+        if (IsValidConstructorName(isolate, name)) {
+          return std::make_pair(constructor_handle, name);
+        }
       }
     }
+  }
+  if (!allow_access) {
+    return std::make_pair(MaybeHandle<JSFunction>(),
+                          handle(receiver->class_name(), isolate));
   }
   bool is_hidden_prototype = false;
   for (PrototypeIterator it(isolate, receiver, kStartAtReceiver); !it.IsAtEnd();
        it.AdvanceIgnoringProxies()) {
+    // Skip access checks when no context is active (e.g., during heap snapshot
+    // generation under NullContextForSnapshotScope); otherwise stop before
+    // inspecting or advancing past any holder that fails MayAccess().
+    // Access to |receiver| was already checked above.
     auto current = PrototypeIterator::GetCurrent<JSReceiver>(it);
+    if (!receiver.is_identical_to(current) && !isolate->context().is_null() &&
+        !it.HasAccess()) {
+      break;
+    }
 
     LookupIterator it_to_string_tag(
         isolate, receiver, isolate->factory()->to_string_tag_symbol(), current,
@@ -799,16 +850,10 @@ GetConstructorHelper(Isolate* isolate, DirectHandle<JSReceiver> receiver) {
     // If current object is a hidden prototype then the most accurate name
     // is the class name of its constructor's template.
     if (is_hidden_prototype) {
-      DirectHandle<Object> maybe_constructor(current->map()->GetConstructor(),
-                                             isolate);
-      if (IsFunctionTemplateInfo(*maybe_constructor)) {
-        DirectHandle<FunctionTemplateInfo> function_template =
-            Cast<FunctionTemplateInfo>(maybe_constructor);
-        if (!IsUndefined(function_template->class_name())) {
-          return std::make_pair(
-              MaybeHandle<JSFunction>(),
-              handle(Cast<String>(function_template->class_name()), isolate));
-        }
+      DirectHandle<String> name;
+      if (GetTemplateClassName(isolate, current->map()->GetConstructor())
+              .ToHandle(&name)) {
+        return std::make_pair(MaybeHandle<JSFunction>(), name);
       }
     }
 
@@ -834,8 +879,7 @@ GetConstructorHelper(Isolate* isolate, DirectHandle<JSReceiver> receiver) {
             isolate, direct_handle(constructor->shared(), isolate),
             AllowAllocation{false});
 
-        if (name->length() != 0 &&
-            !name->Equals(ReadOnlyRoots(isolate).Object_string())) {
+        if (IsValidConstructorName(isolate, name)) {
           return std::make_pair(constructor, name);
         }
       }
@@ -1372,7 +1416,7 @@ MaybeDirectHandle<Object> JSReceiver::DefineProperties(
       KeyAccumulator::GetKeys(isolate, props, KeyCollectionMode::kOwnOnly,
                               ALL_PROPERTIES));
   // 6. Let descriptors be an empty List.s
-  const uint32_t capacity = keys->ulength().value();
+  const uint32_t capacity = keys->length().value();
   std::vector<PropertyDescriptor> descriptors(capacity);
   size_t descriptors_index = 0;
   // 7. Repeat for each element nextKey of keys in List order,
@@ -2267,7 +2311,7 @@ Maybe<bool> JSReceiver::SetIntegrityLevel(Isolate* isolate,
   no_conf_no_write.set_configurable(false);
   no_conf_no_write.set_writable(false);
 
-  const uint32_t keys_len = keys->ulength().value();
+  const uint32_t keys_len = keys->length().value();
   if (level == SEALED) {
     for (uint32_t i = 0; i < keys_len; ++i) {
       DirectHandle<Object> key(keys->get(i), isolate);
@@ -2311,7 +2355,7 @@ Maybe<bool> GenericTestIntegrityLevel(Isolate* isolate,
   ASSIGN_RETURN_ON_EXCEPTION(isolate, keys,
                              JSReceiver::OwnPropertyKeys(isolate, receiver));
 
-  const uint32_t keys_len = keys->ulength().value();
+  const uint32_t keys_len = keys->length().value();
   for (uint32_t i = 0; i < keys_len; ++i) {
     DirectHandle<Object> key(keys->get(i), isolate);
     PropertyDescriptor current_desc;
@@ -2380,8 +2424,8 @@ typename HandleType<Object>::MaybeType JSReceiver::ToPrimitive(
   DirectHandle<Object> exotic_to_prim;
   ASSIGN_RETURN_ON_EXCEPTION(
       isolate, exotic_to_prim,
-      Object::GetMethod(isolate, receiver,
-                        isolate->factory()->to_primitive_symbol()));
+      JSReceiver::GetMethod(isolate, receiver,
+                            isolate->factory()->to_primitive_symbol()));
   if (!IsUndefined(*exotic_to_prim)) {
     DirectHandle<Object> hint_string =
         isolate->factory()->ToPrimitiveHintString(hint);
@@ -2534,7 +2578,7 @@ V8_WARN_UNUSED_RESULT Maybe<bool> FastGetOwnValuesOrEntries(
     count++;
   }
 
-  DCHECK_LE(count, values_or_entries->ulength().value());
+  DCHECK_LE(count, values_or_entries->length().value());
   *result = FixedArray::RightTrimOrEmpty(isolate, values_or_entries, count);
   return Just(true);
 }
@@ -2561,7 +2605,7 @@ MaybeDirectHandle<FixedArray> GetOwnValuesOrEntries(
       KeyAccumulator::GetKeys(isolate, object, KeyCollectionMode::kOwnOnly,
                               key_filter, GetKeysConversion::kConvertToString));
 
-  const uint32_t keys_len = keys->ulength().value();
+  const uint32_t keys_len = keys->length().value();
   values_or_entries = isolate->factory()->NewFixedArray(keys_len);
   uint32_t length = 0;
 
@@ -2592,7 +2636,7 @@ MaybeDirectHandle<FixedArray> GetOwnValuesOrEntries(
     values_or_entries->set(length, *value);
     length++;
   }
-  DCHECK_LE(length, values_or_entries->ulength().value());
+  DCHECK_LE(length, values_or_entries->length().value());
   return FixedArray::RightTrimOrEmpty(isolate, values_or_entries, length);
 }
 
@@ -3325,7 +3369,7 @@ bool JSObject::IsUnmodifiedApiObject(FullObjectSlot o) {
   Tagged<Object> maybe_constructor = map->GetConstructor();
   if (!IsJSFunction(maybe_constructor)) return false;
   Tagged<JSObject> js_object = Cast<JSObject>(object);
-  if (js_object->elements()->ulength().value() != 0) return false;
+  if (js_object->elements()->length().value() != 0) return false;
   // Check that the object is not a key in a WeakMap (over-approximation).
   if (!IsUndefined(js_object->GetIdentityHash())) return false;
 
@@ -4753,7 +4797,7 @@ DirectHandle<NumberDictionary> CreateElementDictionary(
       !object->HasSlowStringWrapperElements()) {
     const uint32_t length = IsJSArray(*object)
                                 ? Smi::ToUInt(Cast<JSArray>(object)->length())
-                                : object->elements()->ulength().value();
+                                : object->elements()->length().value();
     new_element_dictionary =
         length == 0 ? isolate->factory()->empty_slow_element_dictionary()
                     : object->GetElementsAccessor()->Normalize(isolate, object);
@@ -5010,9 +5054,9 @@ bool JSObject::HasEnumerableElements() {
     case PACKED_SEALED_ELEMENTS:
     case PACKED_NONEXTENSIBLE_ELEMENTS:
     case PACKED_DOUBLE_ELEMENTS: {
-      uint32_t length = IsJSArray(object)
-                            ? Smi::ToUInt(Cast<JSArray>(object)->length())
-                            : object->elements()->ulength().value();
+      const uint32_t length = IsJSArray(object)
+                                  ? Smi::ToUInt(Cast<JSArray>(object)->length())
+                                  : object->elements()->length().value();
       return length > 0;
     }
     case HOLEY_SMI_ELEMENTS:
@@ -5023,7 +5067,7 @@ bool JSObject::HasEnumerableElements() {
       Tagged<FixedArray> elements = Cast<FixedArray>(object->elements());
       const uint32_t length = IsJSArray(object)
                                   ? Smi::ToUInt(Cast<JSArray>(object)->length())
-                                  : elements->ulength().value();
+                                  : elements->length().value();
       Isolate* isolate = Isolate::Current();
       for (uint32_t i = 0; i < length; i++) {
         if (!elements->is_the_hole(isolate, i)) return true;
@@ -5033,7 +5077,7 @@ bool JSObject::HasEnumerableElements() {
     case HOLEY_DOUBLE_ELEMENTS: {
       const uint32_t length = IsJSArray(object)
                                   ? Smi::ToUInt(Cast<JSArray>(object)->length())
-                                  : object->elements()->ulength().value();
+                                  : object->elements()->length().value();
       // Zero-length arrays would use the empty FixedArray...
       if (length == 0) return false;
       // ...so only cast to FixedDoubleArray otherwise.
@@ -5072,7 +5116,7 @@ bool JSObject::HasEnumerableElements() {
           0) {
         return true;
       }
-      return object->elements()->ulength().value() > 0;
+      return object->elements()->length().value() > 0;
     case WASM_ARRAY_ELEMENTS:
       UNIMPLEMENTED();
 
@@ -5721,7 +5765,7 @@ void JSObject::ValidateElements(Isolate* isolate, Tagged<JSObject> object) {
 
 bool JSObject::WouldConvertToSlowElements(uint32_t index) {
   if (!HasFastElements()) return false;
-  const uint32_t capacity = elements()->ulength().value();
+  const uint32_t capacity = elements()->length().value();
   uint32_t new_capacity;
   return ShouldConvertToSlowElements(this, capacity, index, &new_capacity);
 }
@@ -5815,7 +5859,7 @@ Maybe<bool> JSObject::AddDataElement(Isolate* isolate,
                *object, Cast<NumberDictionary>(elements), index, &new_capacity)
                ? BestFittingFastElementsKind(*object)
                : dictionary_kind;
-  } else if (ShouldConvertToSlowElements(*object, elements->ulength().value(),
+  } else if (ShouldConvertToSlowElements(*object, elements->length().value(),
                                          index, &new_capacity)) {
     kind = dictionary_kind;
   }
@@ -5898,7 +5942,7 @@ void JSObject::TransitionElementsKind(Isolate* isolate,
   } else {
     DCHECK((IsSmiElementsKind(from_kind) && IsDoubleElementsKind(to_kind)) ||
            (IsDoubleElementsKind(from_kind) && IsObjectElementsKind(to_kind)));
-    const uint32_t c = object->elements()->ulength().value();
+    const uint32_t c = object->elements()->length().value();
     if (ElementsAccessor::ForKind(to_kind)
             ->GrowCapacityAndConvert(isolate, object, c)
             .IsNothing()) {
@@ -5919,7 +5963,7 @@ static uint32_t HoleyElementsUsage(Tagged<JSObject> object,
   Isolate* isolate = Isolate::Current();
   const uint32_t limit = IsJSArray(object)
                              ? Smi::ToUInt(Cast<JSArray>(object)->length())
-                             : store->ulength().value();
+                             : store->length().value();
   uint32_t used = 0;
   for (uint32_t i = 0; i < limit; ++i) {
     if (!store->is_the_hole(isolate, i)) ++used;
@@ -5937,7 +5981,7 @@ uint32_t JSObject::GetFastElementsUsage() {
     case PACKED_SEALED_ELEMENTS:
     case PACKED_NONEXTENSIBLE_ELEMENTS:
       return Is<JSArray>(this) ? Smi::ToUInt(Cast<JSArray>(this)->length())
-                               : store->ulength().value();
+                               : store->length().value();
     case FAST_SLOPPY_ARGUMENTS_ELEMENTS:
       store = Cast<SloppyArgumentsElements>(store)->arguments();
       [[fallthrough]];
@@ -5949,7 +5993,7 @@ uint32_t JSObject::GetFastElementsUsage() {
     case FAST_STRING_WRAPPER_ELEMENTS:
       return HoleyElementsUsage(this, Cast<FixedArray>(store));
     case HOLEY_DOUBLE_ELEMENTS:
-      if (elements()->ulength().value() == 0) return 0;
+      if (elements()->length().value() == 0) return 0;
       return HoleyElementsUsage(this, Cast<FixedDoubleArray>(store));
 
     case SLOW_SLOPPY_ARGUMENTS_ELEMENTS:

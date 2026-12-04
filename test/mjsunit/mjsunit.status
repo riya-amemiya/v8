@@ -156,9 +156,10 @@
   # CRASH. See unittests.status for details (v8:13945).
   'verify-check-false': [FAIL, NO_VARIANTS, ['official_build', CRASH]],
   'verify-assert-false': [NO_VARIANTS, ['mode == release and dcheck_always_on == False', PASS], ['mode == debug', FAIL]],
-  'compiler/constant-field-hole-crash': [FAIL, NO_VARIANTS, ['official_build', CRASH]],
-  'maglev/constant-field-hole-crash': [FAIL, NO_VARIANTS, ['official_build', CRASH]],
-  'maglev/regress-590080869': [FAIL, NO_VARIANTS],
+  # --hole-fuzzing is only available on Linux.
+  'compiler/constant-field-hole-crash': [FAIL, NO_VARIANTS, ['official_build', CRASH], ['system != linux', SKIP]],
+  'maglev/constant-field-hole-crash': [FAIL, NO_VARIANTS, ['official_build', CRASH], ['system != linux', SKIP]],
+  'maglev/regress-590080869': [FAIL, NO_VARIANTS, ['system != linux', SKIP]],
 
   ##############################################################################
   # Tests with different versions for release and debug.
@@ -174,6 +175,9 @@
 
   # This test should always fail: %AssertNotPeeled() in a peeled loop.
   'turbolev/assert-not-peeled-fail': [FAIL],
+
+  # --hole-fuzzing is only available on Linux.
+  'hole-fuzzing': [PASS, ['system != linux', SKIP]],
 
   # This test variant makes only sense on arm.
   'math-floor-of-div-nosudiv': [PASS, SLOW, ['arch not in [arm, arm64]', SKIP]],
@@ -276,6 +280,7 @@
   'cross-realm-filtering': [SKIP],
 
   # Tests that need to run sequentially (e.g. due to memory consumption).
+  'compiler/regress-590725423': [PASS, HEAVY],
   'd8/d8-worker-shutdown*': [PASS, HEAVY],
   'huge-typedarrays-*': [PASS, HEAVY],
   'json2': [PASS, SLOW, HEAVY],
@@ -286,6 +291,7 @@
   'regress/regress-1320641': [PASS, HEAVY],
   'regress/regress-1447343': [PASS, HEAVY],
   'regress/regress-571944332': [PASS, HEAVY],
+  'regress/regress-591311439': [PASS, HEAVY, NO_VARIANTS, ['not sandbox', SKIP], ['isolates', SKIP], ['lower_limits_mode', SKIP]],
   'regress/wasm/regress-523591366': [PASS, HEAVY],
   'wasm/grow-huge-memory': [PASS, HEAVY],
   'wasm/grow-huge-memory-resizable-buffer': [PASS, HEAVY],
@@ -519,6 +525,7 @@
 ['mode == debug', {
   # Skip slow tests in debug mode.
   'array-functions-prototype-misc': [SKIP],
+  'compiler/regress-590725423': [SKIP],
   'compiler/regress-808472': [SKIP],
   'compiler/regress-1161357': [SKIP],
   'es6/promise-all-overflow-2': [SKIP],
@@ -631,6 +638,7 @@
 ##############################################################################
 ['simulator_run', {
   # Skip/annotate tests that are too slow on simulators.
+  'compiler/regress-590725423': [SKIP],
   'random-bit-correlations': [SLOW],
   'regress/regress-crbug-941743': [SKIP],
   'regress/regress-crbug-1041232': [SKIP],
@@ -865,6 +873,8 @@
 
   'sandbox/regress/regress-334120897': [SKIP],
   'sandbox/regress/regress-349502157': [SKIP],
+  'sandbox/regress/regress-513487394': [SKIP],
+  'sandbox/regress/regress-513487394-switch': [SKIP],
   'sandbox/regress/regress-572826713': [SKIP],
   'sandbox/regress/regress-574792351': [SKIP],
   'sandbox/regress/regress-575053489': [SKIP],
@@ -875,6 +885,7 @@
   'sandbox/regress/regress-581855680-1': [SKIP],
   'sandbox/regress/regress-581855680-2': [SKIP],
   'sandbox/regress/regress-585680021': [SKIP],
+  'sandbox/regress/regress-590962346': [SKIP],
   'sandbox/regress-537948358': [SKIP],
   'sandbox/regress-558640961': [SKIP],
   'sandbox/wasm-inlining-sigcheck': [SKIP],
@@ -995,6 +1006,7 @@
   'wasm/gc-casts-exnref': [SKIP],
   'wasm/gc-casts-invalid': [SKIP],
   'wasm/js-wrapper-typechecks': [SKIP],
+  'wasm/legacy-eh-new-features-invalid': [SKIP],
   'wasm/mixed-eh-invalid': [SKIP],
   'wasm/turboshaft/regress-crbug-533179188': [SKIP],
   'wasm/wasm-inlining-catch-unreachable': [SKIP],
@@ -1028,7 +1040,10 @@
   'regress/wasm/regress-493529579': [SKIP],
   'regress/wasm/regress-493521637': [SKIP],
   'regress/wasm/regress-557846268': [SKIP],
+  'regress/wasm/regress-586579761': [SKIP],
   'regress/wasm/regress-wasmfx-unreachable-resume': [SKIP],
+  'sandbox/regress/regress-513487394': [SKIP],
+  'sandbox/regress/regress-513487394-switch': [SKIP],
   'wasm/cont-bind': [SKIP],
   'wasm/regress-496645739': [SKIP],
   'wasm/regress-497667917': [SKIP],
@@ -1410,6 +1425,7 @@
 
   # These tests rely on TurboFan being enabled and suppress flag contradiction
   # checks (--flag-processing-mode=ignore-contradictions or --fuzzing).
+  'compiler/constant-field-hole-crash': [SKIP],
   'ensure-growing-store-learns': [SKIP],
   'regress/regress-390675705': [SKIP],
 
@@ -1517,6 +1533,7 @@
   'regress/regress-crbug-1276923': [SKIP],
   'regress/regress-crbug-540324230': [SKIP],
   'regress/regress-crbug-854299': [SKIP],
+  'string-indexof-simd': [SKIP],
   'wasm/memory-resizable-buffer-array-concat': [SKIP],
   'wasm/memory-resizable-buffer-array-flat-flatmap-from': [SKIP],
   'wasm/memory-resizable-buffer-array-flat-grows-detaches': [SKIP],
@@ -1541,6 +1558,7 @@
 # 32-bit platforms
 ['arch in (ia32, arm, riscv32)', {
   # Needs >2GB of available contiguous memory.
+  'compiler/regress-590725423': [SKIP],
   'wasm/grow-huge-memory': [SKIP],
   'wasm/grow-huge-memory-resizable-buffer': [SKIP],
   'wasm/huge-memory': [SKIP],
@@ -1782,6 +1800,7 @@
 
   # BUG(v8:11745) The test allocates too much memory, making it slow on TSAN.
   'compiler/regress-crbug-11564': [SKIP],
+  'compiler/regress-590725423': [SKIP],
 
   # BUG(v8:12822): Flakes on TSAN.
   'regress/regress-crbug-1239907': [SKIP],
@@ -2137,6 +2156,7 @@
   'maglev/regress-588321630': [SKIP],
   'maglev/regress-590928508': [SKIP],
   'sandbox/regress/regress-575053489': [SKIP],
+  'sandbox/regress/regress-585341230': [SKIP],
   'turboshaft/regress-539984773': [SKIP],
   'turboshaft/regress-587014652': [SKIP],
 
@@ -2594,12 +2614,14 @@
   'regress/regress-1449567': [SKIP],
   'regress/regress-crbug-1209152': [SKIP],
   'regress/regress-crbug-1191886': [SKIP],
+  'string-indexof-simd': [SKIP],
   'tools/processor': [SKIP],
   'tools/processor-bigint': [SKIP],
   'wasm/multiple-code-spaces': [SKIP],
   'wasm/multi-memory': [SKIP],
   'wasm/multi-memory64': [SKIP],
   'wasm/drumbrake/drumbrake': [SKIP],
+  'wasm/memory-copy-inline-overlapping': [SKIP],
   'unicode-test': [SKIP],
 
   # https://crbug.com/591035666
@@ -2689,6 +2711,7 @@
   'regress/wasm/regress-493307331': [SKIP],
 
   # Test writes snapshot to /dev/null
+  'compiler/regress-591331365': [SKIP],
   'regress/regress-494583765' : [SKIP],
 }],
 
@@ -2795,6 +2818,10 @@
 
 ##############################################################################
 ['variant == slow_path', {
+  # These tests allocate a ~max-capacity array; in slow_path, array concat
+  # and spread take minutes and can exceed the heap limit.
+  'compiler/regress-590725423': [SKIP],
+
   # This tests creates a pretty big array and calls Array.prototype.slice on
   # it. In the slow path, this results in one runtime call per element, which
   # takes several minutes overall.
@@ -2905,6 +2932,7 @@
   'wasm/js-to-wasm-invalid-sig': [SKIP],
   'wasm/shuffles': [SKIP],
   'wasm/stack-switching-params': [SKIP],
+  'wasm/wasmfx-large-entry-wrapper*': [SKIP],
   'wasm/cont-bind': [SKIP],
   'wasm/half-shuffles': [SKIP],
   'wasm/quarter-shuffles': [SKIP],
@@ -3036,6 +3064,7 @@
   'compiler/native-context-specialization-hole-check': [SKIP],
   'compiler/test-literal-map-migration': [SKIP],
   'compiler/fast-api-sequences-x64': [SKIP],
+  'maglev/array-push-smi-to-object-transition': [SKIP],
 
   # TODO(v8:12031): Reimplement elements kinds transitions when concurrent
   # inlining.
@@ -3096,6 +3125,7 @@
   'wasm/growable-stacks': [SKIP],
   'wasm/growable-stacks-simd': [SKIP],
   'wasm/test-growable-tail-call-*': [SKIP],
+  'wasm/wasmfx-large-entry-wrapper*': [SKIP],
   'regress/wasm/regress-421055121': [SKIP],
   'regress/wasm/regress-513250424': [SKIP],
   'regress/wasm/regress-520777574': [SKIP],
@@ -3208,12 +3238,12 @@
 }],  # 'not js_shared_memory'
 
 ##############################################################################
-['variant == always_sparkplug or variant == always_sparkplug_and_stress_regexp_jit', {
+['variant == always_sparkplug or variant == always_sparkplug_and_stress_regexp_jit or variant == sparkplug_reg_cache', {
   # Tests that rely on turbofan
   'wasm/bigint-opt': [SKIP],
   # BUG(501108091): Sparkplug code is not correctly merged.
   'regress/regress-1497251': [SKIP],
-}], # variant == always_sparkplug or variant == always_sparkplug_and_stress_regexp_jit
+}], # variant == always_sparkplug or variant == always_sparkplug_and_stress_regexp_jit or variant == sparkplug_reg_cache
 
 ##############################################################################
 ['variant == stress_regexp_jit or variant == always_sparkplug_and_stress_regexp_jit', {
@@ -3294,6 +3324,7 @@
   'wasm/growable-stacks': [SKIP],
   'wasm/growable-stacks-simd': [SKIP],
   'wasm/test-growable-tail-call-*': [SKIP],
+  'wasm/wasmfx-large-entry-wrapper*': [SKIP],
   'regress/wasm/regress-v8-14471': [SKIP],
   'regress/wasm/regress-336852356': [SKIP],
   'regress/wasm/regress-336358915': [SKIP],
@@ -3363,8 +3394,9 @@
 }],  # variant in [jit_fuzzing, jit_fuzzing_maglev]
 
 ##############################################################################
-['variant in [no_lfa, always_sparkplug_and_stress_regexp_jit, stress_concurrent_inlining]', {
+['variant in [no_lfa, always_sparkplug_and_stress_regexp_jit, stress_concurrent_inlining, sparkplug_reg_cache]', {
   # https://crbug.com/453967876
+  # The register-cache variants use --always-sparkplug.
   'osr-elements-kind': [FAIL],
 }],
 
@@ -3648,6 +3680,7 @@
   'regress/regress-4255-4': [SKIP],
   'regress/regress-crbug-1191886': [SKIP],
   'string-indexof-2': [SKIP],
+  'string-indexof-simd': [SKIP],
   'unicodelctest': [SKIP],
   'unicodelctest-no-optimization': [SKIP],
 

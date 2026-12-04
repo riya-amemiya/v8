@@ -156,7 +156,6 @@ namespace internal {
   V(StringSubstring)                                            \
   V(SuspendGeneratorBaseline)                                   \
   V(TypeConversion)                                             \
-  V(TypeConversion_Baseline)                                    \
   V(TypeConversionNoContext)                                    \
   V(Typeof)                                                     \
   V(UnaryOp_Baseline)                                           \
@@ -978,10 +977,10 @@ class WasmFXSuspendDescriptor final
     : public StaticCallInterfaceDescriptor<WasmFXSuspendDescriptor> {
   INTERNAL_DESCRIPTOR()
   SANDBOXING_MODE(kSandboxed)
-  DEFINE_RESULT_AND_PARAMETERS(1, kTag, kContinuation, kArgBuffer)
+  DEFINE_RESULT_AND_PARAMETERS(1, kTagIndex, kContinuation, kArgBuffer)
   DEFINE_RESULT_AND_PARAMETER_TYPES(
       MachineType::IntPtr(),         // Result: arg buffer
-      MachineType::TaggedPointer(),  // Param 0: tag.
+      MachineType::IntPtr(),         // Param 0: tag index.
       MachineType::TaggedPointer(),  // Param 1: continuation.
       MachineType::IntPtr())         // Param 2: arg buffer.
   DECLARE_DESCRIPTOR(WasmFXSuspendDescriptor)
@@ -995,11 +994,11 @@ class WasmFXSwitchDescriptor final
     : public StaticCallInterfaceDescriptor<WasmFXSwitchDescriptor> {
   INTERNAL_DESCRIPTOR()
   SANDBOXING_MODE(kSandboxed)
-  DEFINE_RESULT_AND_PARAMETERS(1, kTag, kContinuation, kTargetStack, kArgBuffer,
-                               kSig)
+  DEFINE_RESULT_AND_PARAMETERS(1, kTagIndex, kContinuation, kTargetStack,
+                               kArgBuffer, kSig)
   DEFINE_RESULT_AND_PARAMETER_TYPES(
       MachineType::IntPtr(),         // Result: arg buffer
-      MachineType::TaggedPointer(),  // Param 0: tag.
+      MachineType::IntPtr(),         // Param 0: tag index.
       MachineType::TaggedPointer(),  // Param 1: continuation.
       MachineType::IntPtr(),         // Param 2: target stack.
       MachineType::IntPtr(),         // Param 3: arg buffer.
@@ -1787,16 +1786,6 @@ class TypeConversionNoContextDescriptor final
   DECLARE_DESCRIPTOR(TypeConversionNoContextDescriptor)
 
   static constexpr auto registers();
-};
-
-class TypeConversion_BaselineDescriptor final
-    : public StaticCallInterfaceDescriptor<TypeConversion_BaselineDescriptor> {
- public:
-  INTERNAL_DESCRIPTOR()
-  SANDBOXING_MODE(kSandboxed)
-  DEFINE_PARAMETERS_NO_CONTEXT(kArgument, kSlot)
-  DEFINE_PARAMETER_TYPES(MachineType::AnyTagged(), MachineType::UintPtr())
-  DECLARE_DESCRIPTOR(TypeConversion_BaselineDescriptor)
 };
 
 class SingleParameterOnStackDescriptor final
@@ -2802,11 +2791,9 @@ class SuspendGeneratorBaselineDescriptor final
  public:
   INTERNAL_DESCRIPTOR()
   SANDBOXING_MODE(kSandboxed)
-  DEFINE_PARAMETERS_NO_CONTEXT(kGeneratorObject, kSuspendId, kBytecodeOffset,
-                               kRegisterCount)
+  DEFINE_PARAMETERS_NO_CONTEXT(kGeneratorObject, kSuspendId, kRegisterCount)
   DEFINE_PARAMETER_TYPES(MachineType::AnyTagged(),  // kGeneratorObject
                          MachineType::IntPtr(),     // kSuspendId
-                         MachineType::IntPtr(),     // kBytecodeOffset
                          MachineType::IntPtr(),     // kRegisterCount
   )
   DECLARE_DESCRIPTOR(SuspendGeneratorBaselineDescriptor)

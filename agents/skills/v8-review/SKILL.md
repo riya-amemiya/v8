@@ -219,7 +219,11 @@ Run all selected reviewers concurrently, passing each reviewer only its own
      `.cc` for helpers not using `this`); avoid `#if V8_TARGET_ARCH_...` in
      shared code; flag edits to generated files (`out/`) or unrelated drive-by
      refactors.
-   - **API surface, flags & presubmit**: Swallowed errors or defensive
+   - **API clarity & strong types**: Prefer `base::StrongAlias`, `enum class`,
+     or `base::Flags` over raw `bool` function parameters whose meaning is
+     unclear at call sites (avoiding bare `bool` arguments or `/*param=*/false`
+     comments; obvious single-argument setters like `set_foo(bool)` are fine).
+   - **Error handling, flags & presubmit**: Swallowed errors or defensive
      workarounds instead of `CHECK`/`DCHECK`/`UNREACHABLE()` (never suggest
      defensive fallbacks that mask unexpected states or invariant violations),
      error fallbacks bypassing subsequent checks, unused parameters/fields, dead
@@ -251,10 +255,9 @@ Run all selected reviewers concurrently, passing each reviewer only its own
      nodes/instructions/registers, Zone memory bloat, and (on hot/high-volume
      paths) missing `reserve()`, unnecessary copies, or poor struct field
      packing.
-   - **Types & containers**: Strong types / `enum class` / `base::Flags` over
-     boolean flags; V8 containers (`base::SmallVector`, `base::Vector`,
-     `base::UniqueArray`, `absl::flat_hash_map`, `absl::flat_hash_set`,
-     `base::FunctionRef`).
+   - **V8 containers**: Prefer V8 containers and callables (`base::SmallVector`,
+     `base::Vector`, `base::UniqueArray`, `absl::flat_hash_map`,
+     `absl::flat_hash_set`, `base::FunctionRef`).
 
 7. `tests`:
 
@@ -282,8 +285,12 @@ Run all selected reviewers concurrently, passing each reviewer only its own
      test variants unless testing tier-up/OSR (`assertOptimized()` requires
      `--maglev`/`--turbolev`/`--turbofan`); `--allow-natives-syntax` with no
      space after `%` (`%Foo()`); `--stack-size=100` on stack-exhaustion tests;
-     no CPU-burning warmup loops or fuzzer boilerplate (`__f_0`, `__v_0`,
-     `__wrapTC`, swallowed `catch (e) {}`).
+     sandbox tests (`--sandbox-testing` / `Sandbox.`) resolve in-sandbox field
+     offsets and instance type IDs dynamically where possible via
+     `Sandbox.getFieldOffset` / `Sandbox.getInstanceTypeIdFor` or named-field
+     helpers rather than hardcoded numeric offsets; no CPU-burning warmup loops
+     or fuzzer boilerplate (`__f_0`, `__v_0`, `__wrapTC`, swallowed
+     `catch (e) {}`).
 
 8. `style-comments`:
 

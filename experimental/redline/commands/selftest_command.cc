@@ -40,7 +40,19 @@
 #include "experimental/redline/commands/command.h"
 #include "experimental/redline/commands/flags_command.h"
 #include "experimental/redline/commands/selftest_checker.h"
+#include "experimental/redline/commands/selftest_modules.h"
 #include "experimental/redline/commands/selftest_selection.h"
+#include "experimental/redline/commands/selftest_v8_wasm_gen.h"
+#include "experimental/redline/commands/selftest_wasm_builtins.h"
+#include "experimental/redline/commands/selftest_wasm_control.h"
+#include "experimental/redline/commands/selftest_wasm_gc.h"
+#include "experimental/redline/commands/selftest_wasm_insert.h"
+#include "experimental/redline/commands/selftest_wasm_invalid.h"
+#include "experimental/redline/commands/selftest_wasm_js_drive.h"
+#include "experimental/redline/commands/selftest_wasm_module_edit.h"
+#include "experimental/redline/commands/selftest_wasm_opcov.h"
+#include "experimental/redline/commands/selftest_wasm_typing.h"
+#include "experimental/redline/commands/selftest_wasm_wire.h"
 #include "experimental/redline/core/environment.h"
 #include "experimental/redline/core/program.h"
 #include "experimental/redline/core/random.h"
@@ -353,8 +365,7 @@ void RunD8FlagProfileChecks(Checker* checker) {
   for (const char* flag :
        {"--turbo-verify", "--turbo-verify-allocation", "--efficiency-mode",
         "--battery-saver-mode", "--no-short-builtin-calls",
-        "--maglev-assert-stack-size", "--stress-background-compile",
-        "--lazy-new-space-shrinking"}) {
+        "--maglev-assert-stack-size", "--stress-background-compile"}) {
     if (draws_any(D8FlagProfile::kTurbolev, {flag}).empty()) {
       missing_new += std::string(" turbolev:") + flag;
     }
@@ -750,6 +761,148 @@ void RunCrashSignatureChecks(Checker* checker) {
       "crash signature: a failed CSA_DCHECK names its builtin and message",
       d.text == "csa regexp-test-tq-csa.cc:174 Torque assert 'Is<A>(o)' failed",
       d.text);
+
+  // Recorded ThreadSanitizer report texts.
+  const CrashSignature tsan_race = CrashSignature::FromOutput(
+      0, 66,
+      "==================\n"
+      "WARNING: ThreadSanitizer: data race (pid=24781)\n"
+      "  Write of size 8 at 0x7e9b00080008 by main thread (mutexes: write "
+      "M0):\n"
+      "    #0 operator|= src/base/flags.h:47:11 (d8+0xa03eff)\n"
+      "    #1 v8::internal::PagedSpaceBase::SetLinearAllocationArea("
+      "unsigned long, unsigned long) src/heap/paged-spaces.cc:435:13 "
+      "(d8+0xa03eff)\n"
+      "SUMMARY: ThreadSanitizer: data race src/base/flags.h:47:11 in "
+      "operator|=\n"
+      "==================\n");
+  checker->Check("crash signature: TSan report reads kind and SUMMARY function",
+                 tsan_race.text == "tsan data race operator|=", tsan_race.text);
+
+  const CrashSignature tsan_cf = CrashSignature::FromOutput(
+      0, 66,
+      "WARNING: ThreadSanitizer: data race (pid=3187405)\n"
+      "  Read of size 8 at 0x7ea200056b80 by thread T1:\n"
+      "    #0 0x55ad577064dc in "
+      "v8::internal::compiler::JSObjectRef::GetOwnConstantElementFromHeap("
+      "v8::internal::FixedArrayBase, v8::internal::ElementsKind, unsigned int) "
+      "const src/base/memory.h:34:3\n"
+      "SUMMARY: ThreadSanitizer: data race src/base/memory.h:34:3 in "
+      "v8::internal::compiler::JSObjectRef::GetOwnConstantElementFromHeap("
+      "v8::internal::FixedArrayBase, v8::internal::ElementsKind, unsigned int) "
+      "const\n");
+  checker->Check(
+      "crash signature: TSan report strips parameters and const qualifiers",
+      tsan_cf.text ==
+          "tsan data race "
+          "v8::internal::compiler::JSObjectRef::GetOwnConstantElementFromHeap",
+      tsan_cf.text);
+
+  const CrashSignature tsan_mutex = CrashSignature::FromOutput(
+      0, 66,
+      "WARNING: ThreadSanitizer: use of an invalid mutex "
+      "(e.g. uninitialized or destroyed) (pid=5297)\n"
+      "    #0 pthread_mutex_lock "
+      "sanitizer_common/sanitizer_common_interceptors.inc:4481:3 "
+      "(d8+0x536ceb)\n"
+      "    #1 LockNativeHandle src/base/platform/mutex.cc:128:16 "
+      "(d8+0x1fbfa49)\n"
+      "SUMMARY: ThreadSanitizer: use of an invalid mutex "
+      "(e.g. uninitialized or destroyed) src/base/platform/mutex.cc:128:16 in "
+      "LockNativeHandle\n");
+  checker->Check(
+      "crash signature: TSan report keeps multi-word kind before pid",
+      tsan_mutex.text ==
+          "tsan use of an invalid mutex (e.g. uninitialized or destroyed) "
+          "LockNativeHandle",
+      tsan_mutex.text);
+
+  const CrashSignature tsan_fallback = CrashSignature::FromOutput(
+      6, 0,
+      "WARNING: ThreadSanitizer: data race (pid=900)\n"
+      "    #0 __tsan_memcpy tsan_rtl.cpp:10:1 (d8+0x100)\n"
+      "    #1 void v8::internal::Foo(int) src/foo.cc:12:3 (d8+0x200)\n"
+      "SUMMARY: ThreadSanitizer: data race tsan_rtl.cpp:10:1 in "
+      "__tsan_memcpy\n"
+      "Received signal 6\n"
+      "==== C stack trace ===============================\n"
+      "./d8(___interceptor_backtrace+0x10)[0x10]\n"
+      "./d8(__interceptor_abort+0x20)[0x20]\n");
+  checker->Check(
+      "crash signature: TSan skips __tsan and interceptor noise frames",
+      tsan_fallback.text == "tsan data race v8::internal::Foo",
+      tsan_fallback.text);
+
+  const CrashSignature tsan_unsym = CrashSignature::FromOutput(
+      6, 0,
+      "WARNING: ThreadSanitizer: data race (pid=3915204)\n"
+      "    #0 <null> <null> (race_js.so+0x1342)\n"
+      "SUMMARY: ThreadSanitizer: data race (/tmp/race_js.so+0x1342)\n"
+      "Received signal 6\n"
+      "==== C stack trace ===============================\n"
+      "./d8(___interceptor_backtrace+0x102) [0x564e36bc9762]\n"
+      "./d8(__interceptor_abort+0x86) [0x564e36baaa46]\n");
+  checker->Check("crash signature: unsymbolized TSan abort beats sig6",
+                 tsan_unsym.text == "tsan data race", tsan_unsym.text);
+
+  const CrashSignature sig_noise = CrashSignature::FromOutput(
+      11, 0,
+      "Received signal 11 SEGV_ACCERR 000041414141\n"
+      "==== C stack trace ===============================\n"
+      "./d8(___interceptor_backtrace+0x102) [0x5555]\n"
+      "./d8(_ZN2v84base5debug10StackTraceC1Ev+0x46) [0x5556]\n"
+      "./d8(_ZN2v88internal16RedlineExtension7RedlineERKN2v820FunctionCallback"
+      "InfoINS2_5ValueEEE+0x10) [0x5557]\n");
+  checker->Check(
+      "crash signature: signal stack trace skips ___interceptor frames",
+      sig_noise.text ==
+          "sig11 SEGV_ACCERR v8::internal::RedlineExtension::Redline",
+      sig_noise.text);
+
+  auto accerr_trace = [&](const char* top, int depth) {
+    std::string text = trace(top, depth);
+    const size_t at = text.find("SEGV_MAPERR");
+    text.replace(at, 11, "SEGV_ACCERR");
+    return text;
+  };
+  const CrashSignature a_acc = CrashSignature::FromOutput(
+      11, 0, accerr_trace("_ZN2v88internal4Top1Ev", 57));
+  const CrashSignature c_acc = CrashSignature::FromOutput(
+      11, 0, accerr_trace("_ZN2v88internal4Top1Ev", 2));
+  const CrashSignature other_acc = CrashSignature::FromOutput(
+      11, 0, accerr_trace("_ZN2v88internal4Top2Ev", 2));
+  const CrashSignature bare_map =
+      CrashSignature::FromOutput(11, 0, "no frames");
+  const CrashSignature bare_acc{"sig11 SEGV_ACCERR", 0};
+  checker->Check(
+      "crash signature: `Matches` tolerates `SEGV_MAPERR` vs `SEGV_ACCERR` "
+      "with identical frames",
+      a.Matches(a_acc) && c.Matches(c_acc) && !c.Matches(other_acc) &&
+          !c.Matches(d) &&
+          !CrashSignature::TextsMatch("sig11 SEGV_MAPERR", bare_acc.text) &&
+          !bare_map.Matches(bare_acc),
+      c.text + " vs " + c_acc.text + " / " + other_acc.text);
+
+  const CrashSignature non_frame = CrashSignature::FromOutput(
+      11, 0,
+      "Received signal 11 SEGV_MAPERR 0000\n"
+      "#0 unrelated line before stack\n"
+      "#0 0x5555 in v8::internal::RealFn() src/foo.cc:1:2\n");
+  const CrashSignature op_div_tsan = CrashSignature::FromOutput(
+      11, 0,
+      "Received signal 11 SEGV_MAPERR 0000\n"
+      "#0 void v8::internal::Foo::operator/(int) (d8+0x1234)\n");
+  const CrashSignature op_div_asan = CrashSignature::FromOutput(
+      11, 0,
+      "Received signal 11 SEGV_MAPERR 0000\n"
+      "#0 0x5555 in void v8::internal::Foo::operator/(int) src/foo.cc:12:3\n");
+  checker->Check(
+      "crash signature: ignores non-frame `#0` lines and keeps `operator/`",
+      non_frame.text == "sig11 SEGV_MAPERR v8::internal::RealFn" &&
+          op_div_tsan.text ==
+              "sig11 SEGV_MAPERR v8::internal::Foo::operator/" &&
+          op_div_asan.text == "sig11 SEGV_MAPERR v8::internal::Foo::operator/",
+      non_frame.text + " | " + op_div_tsan.text + " | " + op_div_asan.text);
 }
 
 // Offline: the d8 bundle of a state-dependent crash (MakeReprlBundle).
@@ -1559,6 +1712,56 @@ void RunCoalesceChecks(Checker* checker) {
                      clean.reruns, history.reruns, dropped.reruns));
   }
   {
+    // `--import-all` keeps a deterministic program even if reruns drop all
+    // claimed edges, but drops it if a rerun fails.
+    SharedCoverage shared;
+    const bool ok = shared.Initialize(255, 32, &error);
+    const std::vector<uint8_t> b = EdgeBitmap({30, 31, 32});
+    (void)shared.ClaimNewEdges(b.data());
+    CheckRun lose_all;
+    lose_all.succeeded = true;
+    lose_all.missing = {30, 31, 32};
+    CheckRun fail_run;
+    fail_run.succeeded = false;
+    CheckRules import_all_rules;
+    import_all_rules.min_reruns = 1;
+    import_all_rules.keep_without_edges = true;
+    auto run_with = [&](std::vector<uint32_t> claimed,
+                        std::vector<CheckRun> runs, const CheckRules& r) {
+      size_t next = 0;
+      return RunDeterminismCheck(
+          shared, r, std::move(claimed), true,
+          [&](const std::vector<uint32_t>& edges, CheckRun* run) {
+            if (next < runs.size()) {
+              *run = runs[next++];
+            } else {
+              run->succeeded = true;
+            }
+            std::vector<uint32_t> missing;
+            std::set_intersection(edges.begin(), edges.end(),
+                                  run->missing.begin(), run->missing.end(),
+                                  std::back_inserter(missing));
+            run->missing = std::move(missing);
+            return true;
+          });
+    };
+    const CheckResult kept = run_with({30}, {lose_all}, import_all_rules);
+    const CheckResult failed_after_drop =
+        run_with({31}, {lose_all, fail_run}, import_all_rules);
+    CheckRules normal_rules;
+    normal_rules.min_reruns = 1;
+    const CheckResult rejected = run_with({32}, {lose_all}, normal_rules);
+    checker->Check(
+        "coalesce: --import-all keeps deterministic run after losing all edges",
+        ok && kept.survived && kept.converged && kept.deterministic &&
+            kept.edges.empty() && kept.dropped == 1 && !shared.IsSeen(30) &&
+            shared.AnyFlaky({30}) && !failed_after_drop.survived &&
+            !failed_after_drop.deterministic && !shared.IsSeen(31) &&
+            !rejected.survived && !shared.IsSeen(32),
+        StringPrintf("kept=%d fail=%d rej=%d", kept.survived,
+                     failed_after_drop.survived, rejected.survived));
+  }
+  {
     // The parts of the Finalize executions add up.
     const std::vector<uint64_t> split = SplitByEdges(10, {3, 1});
     const std::vector<uint64_t> even = SplitByEdges(5, {0, 0});
@@ -1767,18 +1970,23 @@ void RunCommitCostChecks(Checker* checker) {
     const uint64_t capped = TightenedProbeTimeout(config, first, 400000);
     config.probe_timeout_tighten_factor = 0;
     const uint64_t off = TightenedProbeTimeout(config, first, 20000);
+    const uint64_t raised = MinimizerProbeTimeout(config, 400000, 3000000);
+    const uint64_t raised_cap = MinimizerProbeTimeout(config, 1000000, 3000000);
     checker->Check(
         "commit: a kept reduction tightens the probe timeout to 2.5 times its "
         "run time plus 50 ms, between 50 ms and the first timeout",
         first == 520000 && tight == 100000 && floor == 50000 &&
-            capped == first && off == first,
+            capped == first && off == first && raised == 2020000 &&
+            raised_cap == 3000000,
         StringPrintf("first %llu, tight %llu, floor %llu, capped %llu, off "
-                     "%llu us",
+                     "%llu, raised %llu, raised_cap %llu us",
                      static_cast<unsigned long long>(first),
                      static_cast<unsigned long long>(tight),
                      static_cast<unsigned long long>(floor),
                      static_cast<unsigned long long>(capped),
-                     static_cast<unsigned long long>(off)));
+                     static_cast<unsigned long long>(off),
+                     static_cast<unsigned long long>(raised),
+                     static_cast<unsigned long long>(raised_cap)));
   }
   {
     // A program that the minimizer did not change: the edges of all runs of
@@ -2261,6 +2469,87 @@ void RunFlagMinimizerChecks(Checker* checker) {
           !KeepReproFlag("--allow-natives-syntax", false) &&
           !KeepReproFlag("--jit-fuzzing", true),
       "");
+  const FlagMinimization fuzzing_kept = MinimizeFlags(
+      {"--fuzzing", "--jit-fuzzing"},
+      [](const std::string& flag) { return KeepReproFlag(flag, false); },
+      [](const std::vector<std::string>&) { return true; },
+      [] { return false; });
+  checker->Check(
+      "crash flags: the search always keeps --fuzzing",
+      KeepReproFlag("--fuzzing", false) && KeepReproFlag("--fuzzing", true) &&
+          !KeepReproFlag("--no-fuzzing", true) &&
+          fuzzing_kept.flags == std::vector<std::string>{"--fuzzing"},
+      "");
+
+  // Fake `/bin/bash` runner checks for `PlainCrashRunner`: a transient timeout
+  // retries, a persistent hang or clean miss still fails, and `SEGV_ACCERR`
+  // with the same stack frame matches.
+  const std::string count_file =
+      StringPrintf("/tmp/redline-cf-runner.%d", static_cast<int>(getpid()));
+  auto stack_err = [](const char* code, const char* sym) {
+    return StringPrintf(
+        "Received signal 11 %s 414141414141\n\n"
+        "==== C stack trace ===============================\n\n"
+        "./d8(%s+0x10)[0x5555]\n[end of stack trace]\n",
+        code, sym);
+  };
+  auto crash_cmd = [](const char* code, const char* sym) {
+    return StringPrintf(
+        "printf '%%s\\n' 'Received signal 11 %s 414141414141' '' "
+        "'==== C stack trace ===============================' '' "
+        "'./d8(%s+0x10)[0x5555]' '[end of stack trace]' >&2; kill -11 $$",
+        code, sym);
+  };
+  const CrashSignature wanted = CrashSignature::FromOutput(
+      11, 0, stack_err("SEGV_MAPERR", "_ZN2v88internal3FooEv"));
+  TargetOptions fake_target;
+  fake_target.executable = "/bin/bash";
+  fake_target.extra_env = {{"COUNT_FILE", count_file}};
+  auto reset_count = [&] { unlink(count_file.c_str()); };
+  const std::string crash_foo =
+      crash_cmd("SEGV_MAPERR", "_ZN2v88internal3FooEv");
+  const std::string count_prefix =
+      "n=0; [ -e \"$COUNT_FILE\" ] && read -r n < \"$COUNT_FILE\"; "
+      "n=$((n+1)); echo \"$n\" > \"$COUNT_FILE\"; ";
+
+  reset_count();
+  PlainCrashRunner retry_runner(fake_target, wanted, 1'000'000);
+  const int retry_hits = retry_runner.Count(
+      {"-c",
+       count_prefix + "if [ \"$n\" -eq 1 ]; then sleep 4; fi; " + crash_foo},
+      5);
+  const int retry_runs = retry_runner.last_runs();
+  const int retry_procs = retry_runner.processes();
+
+  PlainCrashRunner hang_runner(fake_target, wanted, 100'000);
+  const int hang_hits = hang_runner.Count({"-c", "sleep 2"}, 5);
+  const int hang_runs = hang_runner.last_runs();
+
+  reset_count();
+  PlainCrashRunner miss_runner(fake_target, wanted, 5'000'000);
+  const int miss_hits = miss_runner.Count(
+      {"-c",
+       count_prefix + "if [ \"$n\" -eq 1 ]; then exit 0; fi; " + crash_foo},
+      5);
+  const int miss_runs = miss_runner.last_runs();
+  const int miss_procs = miss_runner.processes();
+
+  PlainCrashRunner segv_runner(fake_target, wanted, 5'000'000);
+  const bool acc_same = segv_runner.Crashes(
+      {"-c", crash_cmd("SEGV_ACCERR", "_ZN2v88internal3FooEv")}, 2, 2);
+  const bool acc_other = segv_runner.Crashes(
+      {"-c", crash_cmd("SEGV_ACCERR", "_ZN2v88internal3BarEv")}, 2, 2);
+  reset_count();
+  checker->Check(
+      "crash flags: `PlainCrashRunner` retries transient timeouts without "
+      "hiding misses",
+      retry_hits == 5 && retry_runs == 5 && retry_procs == 6 &&
+          hang_hits == 0 && hang_runs == 5 && miss_hits == 4 &&
+          miss_runs == 5 && miss_procs == 5 && acc_same && !acc_other,
+      StringPrintf("retry=%d/%d(%dp) hang=%d/%d miss=%d/%d(%dp) acc=%d/%d",
+                   retry_hits, retry_runs, retry_procs, hang_hits, hang_runs,
+                   miss_hits, miss_runs, miss_procs, acc_same ? 1 : 0,
+                   acc_other ? 1 : 0));
 }
 
 // Offline: the plain test of an amplified crash. Its processes follow the
@@ -2633,6 +2922,12 @@ std::string RunReproLine(const std::string& repro,
       .text;
 }
 
+bool PlainMatchesSignature(const std::string& plain,
+                           const std::string& signature) {
+  return !signature.empty() && !plain.empty() && plain.front() != '(' &&
+         CrashSignature::TextsMatch(plain, signature);
+}
+
 // A crash behind the default prelude, in a short session. The crash
 // minimizer reduces the tree of the prelude and the program. NAME.repro.js
 // must keep the 2 prelude helpers that the program reaches, and no other
@@ -2649,7 +2944,8 @@ void RunCrashReproCheck(Checker* checker, const TargetOptions& target,
   const char* crash_call =
       fuzzilli_target ? "fuzzilli('FUZZILLI_CRASH'" : "redline('REDLINE_CRASH'";
   const CrashSession session = RunCrashSession(
-      target, {}, {StringPrintf("assertThrows(() => %s, 1));\n", crash_call)});
+      target, {"--timeout-ms=5000"},
+      {StringPrintf("assertThrows(() => %s, 1));\n", crash_call)});
   const std::string& repro = session.repro;
   // Two header lines, then the script.
   const size_t first_line = repro.find('\n');
@@ -2710,7 +3006,7 @@ void RunCrashReproCheck(Checker* checker, const TargetOptions& target,
                   nodes_before == orig_nodes && nodes_after == js_nodes &&
                   script_before > nodes_before && absolute &&
                   ReportValue(report, "repro_rate") == "5/5" &&
-                  !signature.empty() && plain == signature;
+                  PlainMatchesSignature(plain, signature);
   checker->Check(
       name, ok,
       StringPrintf("%s, %.0f s, helpers \"%s\", min_tree %s, "
@@ -2743,8 +3039,9 @@ void RunCrashOnDemandCheck(Checker* checker, const TargetOptions& target,
       fuzzilli_target ? "fuzzilli('FUZZILLI_CRASH'" : "redline('REDLINE_CRASH'";
   const std::string program =
       StringPrintf("assertThrows(() => %s, 1));\n", crash_call);
-  const CrashSession session =
-      RunCrashSession(target, {"--tunable=prelude.on_demand=1"}, {program});
+  const CrashSession session = RunCrashSession(
+      target, {"--tunable=prelude.on_demand=1", "--timeout-ms=5000"},
+      {program});
   // The session set the tunable of this process.
   TunableRegistry::Instance().Reset();
   // The prelude statements that the program gets. The crash needs 2 of
@@ -2785,7 +3082,7 @@ void RunCrashOnDemandCheck(Checker* checker, const TargetOptions& target,
               StringPrintf("on demand (prelude.on_demand=1), %zu of %zu "
                            "statements",
                            part, on_demand->statements()) &&
-          rate == "5/5" && !signature.empty() && plain == signature,
+          rate == "5/5" && PlainMatchesSignature(plain, signature),
       StringPrintf("%s, %.0f s, helpers \"%s\", min_tree %s, "
                    "min_prelude_statements %s, min_program_verified %s, "
                    "prelude \"%s\", repro_rate %s, plain d8 run \"%s\", "
@@ -2826,7 +3123,7 @@ void RunCrashFallbackCheck(Checker* checker, const TargetOptions& target,
     const char* crash_call = fuzzilli_target ? "fuzzilli('FUZZILLI_CRASH'"
                                              : "redline('REDLINE_CRASH'";
     session = RunCrashSession(
-        target, {"--prelude=" + prelude},
+        target, {"--prelude=" + prelude, "--timeout-ms=5000"},
         {StringPrintf("if (f.toString().includes(\"/*keep*/\")) %s, 1);\n",
                       crash_call)});
     error = session.error;
@@ -2862,14 +3159,20 @@ void RunCrashFlagsCheck(Checker* checker, const TargetOptions& target,
   // Crash kind 7 crashes only with --hole-fuzzing.
   const char* crash_call =
       fuzzilli_target ? "fuzzilli('FUZZILLI_CRASH'" : "redline('REDLINE_CRASH'";
+  TargetOptions session_target = target;
+  if (std::none_of(
+          session_target.args.begin(), session_target.args.end(),
+          [](const std::string& arg) { return IsFlag(arg, "fuzzing"); })) {
+    session_target.args.push_back("--fuzzing");
+  }
   const CrashSession session =
-      RunCrashSession(target,
-                      {"--d8-extra-args=--hole-fuzzing",
+      RunCrashSession(session_target,
+                      {"--d8-extra-args=--hole-fuzzing", "--timeout-ms=5000",
                        R"(--config={"crash_flag_budget_sec": 1000})"},
                       {StringPrintf("%s, 7);\n", crash_call)});
   // The flags that the search keeps, in the order of the target.
   std::vector<std::string> expected;
-  for (const std::string& arg : target.args) {
+  for (const std::string& arg : session_target.args) {
     if (KeepReproFlag(arg, /*natives=*/false)) {
       expected.push_back(arg);
     }
@@ -2882,20 +3185,25 @@ void RunCrashFlagsCheck(Checker* checker, const TargetOptions& target,
   const std::string flags = ReportValue(session.report, "repro_flags");
   const std::vector<std::string> words = RunLineWords(session.repro);
   const std::string plain =
-      words.empty() ? "" : RunReproLine(session.repro, target);
+      words.empty() ? "" : RunReproLine(session.repro, session_target);
   const size_t temporary =
       ListFiles(session.dir + "/out/crashes", ".tmp").size();
   RemoveTree(session.dir);
   const std::string signature = ReportValue(session.report, "signature");
   const std::string note = ReportValue(session.report, "repro_flags_note");
   const std::string rate = ReportValue(session.report, "repro_rate");
+  const bool kept_fuzzing =
+      words.size() >= 3 && std::any_of(words.begin() + 1, words.end() - 1,
+                                       [](const std::string& word) {
+                                         return IsFlag(word, "fuzzing");
+                                       });
   const bool ok =
       flags == expected_text && words.size() == expected.size() + 2 &&
       std::equal(expected.begin(), expected.end(), words.begin() + 1) &&
-      note.find(", budget used up") == std::string::npos &&
+      kept_fuzzing && note.find(", budget used up") == std::string::npos &&
       note.find(", the session stopped") == std::string::npos &&
-      rate == "5/5" && temporary == 0 && !signature.empty() &&
-      plain == signature;
+      rate == "5/5" && temporary == 0 &&
+      PlainMatchesSignature(plain, signature);
   checker->Check(
       name, ok,
       StringPrintf("%s, %.0f s, repro_flags \"%s\" (expected \"%s\"), %s, "
@@ -2906,61 +3214,67 @@ void RunCrashFlagsCheck(Checker* checker, const TargetOptions& target,
                    ReportValue(session.report, "repro_rate_note").c_str(),
                    temporary, words.size(), plain.c_str(), signature.c_str(),
                    session.error.empty() ? "" : ", ", session.error.c_str()));
+  checker->Check("crash flags: repro_flags keeps --fuzzing", kept_fuzzing,
+                 StringPrintf("repro_flags \"%s\"", flags.c_str()));
 }
 
-// A program that changes one more protector of the isolate in each run. The
-// protectors stay changed in the next runs of the same process, so the 5th
-// run in one process crashes. `type` names its class, so that two programs
-// can have different sources. The last statement is an unused declaration.
-// The dataflow reducer tests the later statements first, so the first test
-// of the minimizer removes this declaration, and the test passes.
-std::string ProtectorProgram(const char* type, bool fuzzilli_target) {
+// A program that advances a 2-bit isolate state across runs. Both state bits
+// stay across REPRL and `--stress-runs` runs in one process, so the 4th run
+// crashes. `type` names its class, so that two programs can have different
+// sources. The last statement is an unused declaration. The dataflow reducer
+// tests the later statements first, so the first test of the minimizer
+// removes this declaration, and the test passes.
+std::string IsolateStateProgram(const char* type, bool fuzzilli_target) {
   const char* crash_call =
       fuzzilli_target ? "fuzzilli('FUZZILLI_CRASH'" : "redline('REDLINE_CRASH'";
   return StringPrintf(
       "class %s {}\n"
-      "if (!%%TypedArraySpeciesProtector()) {\n"
+      "let blocked = false;\n"
+      "try {\n"
+      "  new Function({toString() { return ''; }});\n"
+      "} catch (e) {\n"
+      "  blocked = true;\n"
+      "}\n"
+      "if (blocked && %%IsEfficiencyModeEnabled()) {\n"
       "  %s, 1);\n"
-      "} else if (!%%RegExpSpeciesProtector()) {\n"
-      "  Object.defineProperty(Uint8Array, Symbol.species, {value: %s});\n"
-      "} else if (!%%PromiseSpeciesProtector()) {\n"
-      "  Object.defineProperty(RegExp, Symbol.species, {value: %s});\n"
-      "} else if (!%%ArraySpeciesProtector()) {\n"
-      "  Object.defineProperty(Promise, Symbol.species, {value: %s});\n"
+      "} else if (blocked) {\n"
+      "  %%SetPriorityBestEffort();\n"
+      "} else if (%%IsEfficiencyModeEnabled()) {\n"
+      "  %%DisallowCodegenFromStrings(true);\n"
+      "  %%SetPriorityUserBlocking();\n"
       "} else {\n"
-      "  Object.defineProperty(Array, Symbol.species, {value: %s});\n"
+      "  %%SetPriorityBestEffort();\n"
       "}\n"
       "var unused = 0;\n",
-      type, crash_call, type, type, type, type);
+      type, crash_call);
 }
 
 // An amplified crash, in a short session without the prelude, with
-// harvest_crashes. Each run of the program changes one more protector of the
-// isolate. The protectors stay changed in the next runs of the same process,
-// and the 5th run crashes. Thus a fresh target with crash_reruns runs does
-// not crash, and the amplify step finds --stress-runs. The minimizer reduces
-// the program with the amplified flags in plain d8 processes. The `// run:`
-// line of NAME.repro.js keeps --stress-runs, and it crashes a plain d8
-// process with the signature.
+// harvest_crashes. Each run of the program advances a 2-bit isolate state that
+// stays across REPRL runs of the same process, and the 4th run crashes. Thus a
+// fresh target with crash_reruns runs does not crash, and the amplify step
+// finds --stress-runs. The minimizer reduces the program with the amplified
+// flags in plain d8 processes. The `// run:` line of NAME.repro.js keeps
+// --stress-runs, and it crashes a plain d8 process with the signature.
 void RunCrashAmplifiedCheck(Checker* checker, const TargetOptions& target,
                             bool fuzzilli_target) {
   const char* name =
       "amplified crashes: an amplified crash gets NAME.repro.js with "
       "--stress-runs";
-  // With min_reruns 5, the 4th determinism rerun of the first program is the
-  // 5th run, and HarvestCrash takes its crash. The second program, with a
-  // different source, makes the test independent of the number of reruns.
-  // The time limit of 2 s stops the minimization before its end. The time
-  // limit starts after the start check, and the first test of the minimizer
-  // removes the unused declaration (ProtectorProgram). Thus the minimizer
-  // accepts this test also on a loaded machine, and the last check must run
-  // after the time limit.
+  // With `clean_min_reruns` 5, the 3rd determinism rerun of the first program
+  // is the 4th run, and `HarvestCrash` takes its crash. The second program,
+  // with a different source, makes the test independent of the number of
+  // reruns. The time limit of 2 s stops the minimization before its end. The
+  // time limit starts after the start check, and the first test of the
+  // minimizer removes the unused declaration (`IsolateStateProgram`). Thus the
+  // minimizer accepts this test also on a loaded machine, and the last check
+  // must run after the time limit.
   const CrashSession session = RunCrashSession(
       target,
-      {"--prelude=none",
-       R"(--config={"crash_history": 0, "crash_amplified_budget_sec": 2, "harvest_crashes": true})"},
-      {ProtectorProgram("C0", fuzzilli_target),
-       ProtectorProgram("C1", fuzzilli_target)});
+      {"--prelude=none", "--timeout-ms=5000",
+       R"(--config={"stages": {"check": {"clean_min_reruns": 5}}, "crash_history": 0, "crash_amplified_budget_sec": 2, "harvest_crashes": true})"},
+      {IsolateStateProgram("C0", fuzzilli_target),
+       IsolateStateProgram("C1", fuzzilli_target)});
   const std::string& report = session.report;
   const std::vector<std::string> words = RunLineWords(session.repro);
   const std::string plain =
@@ -2976,7 +3290,7 @@ void RunCrashAmplifiedCheck(Checker* checker, const TargetOptions& target,
                   ReportValue(report, "min_oracle").starts_with("1 of ") &&
                   stop == "budget" &&
                   !ReportValue(report, "repro_rate").empty() && stress_runs &&
-                  !signature.empty() && plain == signature;
+                  PlainMatchesSignature(plain, signature);
   checker->Check(
       name, ok,
       StringPrintf(
@@ -3018,10 +3332,10 @@ void RunCrashBundleCheck(Checker* checker, const TargetOptions& target,
   }
   const CrashSession session = RunCrashSession(
       target,
-      {"--prelude=none",
+      {"--prelude=none", "--timeout-ms=5000",
        R"(--config={"amplify": {"strategy": "none"}, "crash_bundle_min_budget_sec": 60})"},
-      {ProtectorProgram("C0", fuzzilli_target),
-       ProtectorProgram("C1", fuzzilli_target)},
+      {IsolateStateProgram("C0", fuzzilli_target),
+       IsolateStateProgram("C1", fuzzilli_target)},
       "bundle_min");
   const std::string& report = session.report;
   const std::string crashes = session.dir + "/out/crashes/";
@@ -3064,7 +3378,7 @@ void RunCrashBundleCheck(Checker* checker, const TargetOptions& target,
   const std::string min_rate = ReportValue(report, "bundle_min_rate");
   const bool ok = ReportValue(report, "state_dependent") == "yes" && read &&
                   parts(min) < parts(bundle) && hits(min_rate) >= hits(rate) &&
-                  hits(rate) > 0 && !signature.empty() && plain == signature;
+                  hits(rate) > 0 && PlainMatchesSignature(plain, signature);
   checker->Check(
       name, ok,
       StringPrintf("%s, %.0f s, bundle_rate %s, bundle_min_rate %s, "
@@ -3863,6 +4177,766 @@ void RunImportAllCheck(Checker* checker, const TargetOptions& target) {
   }
 }
 
+enum class WasmReprlProbeState { kReset, kLeaked, kError };
+
+WasmReprlProbeState RunWasmReprlProbe(ScriptRunner* runner, bool restart,
+                                      std::string_view setup_script,
+                                      std::string_view probe_script,
+                                      std::string* detail) {
+  if (restart && runner->child().is_running()) {
+    runner->child().Kill();
+  }
+  ScriptRunner::Result r1;
+  std::string err;
+  if (!runner->Run(setup_script, &r1, &err) || !r1.execution.succeeded()) {
+    *detail = "setup: " + (err.empty() ? Describe(r1.execution) : err);
+    return WasmReprlProbeState::kError;
+  }
+  const uint64_t spawns_before = runner->child().total_spawns();
+  ScriptRunner::Result r2;
+  if (!runner->Run(probe_script, &r2, &err) || !r2.execution.succeeded()) {
+    *detail = "probe: " + (err.empty() ? Describe(r2.execution) : err);
+    return WasmReprlProbeState::kError;
+  }
+  if (runner->child().total_spawns() != spawns_before) {
+    *detail = "target respawned between setup and probe";
+    return WasmReprlProbeState::kError;
+  }
+  const std::string& out = r2.execution.stdout_output;
+  if (out.find("RESET") != std::string::npos &&
+      out.find("LEAKED") == std::string::npos) {
+    *detail = "reset";
+    return WasmReprlProbeState::kReset;
+  }
+  if (out.find("LEAKED") != std::string::npos &&
+      out.find("RESET") == std::string::npos) {
+    *detail = "leaked";
+    return WasmReprlProbeState::kLeaked;
+  }
+  *detail = "unexpected stdout: " + out;
+  return WasmReprlProbeState::kError;
+}
+
+// Checks REPRL Wasm state reset across two runs in one REPRL child.
+// Patched d8 clears all three states. Unpatched d8 leaks all three.
+void RunWasmReprlResetCheck(Checker* checker, const TargetOptions& target) {
+  TargetOptions reprl_target = target;
+  reprl_target.max_execs_before_respawn =
+      std::max(target.max_execs_before_respawn, 50);
+  auto ensure_flag = [&](const char* flag) {
+    if (std::find(reprl_target.args.begin(), reprl_target.args.end(), flag) ==
+        reprl_target.args.end()) {
+      reprl_target.args.push_back(flag);
+    }
+  };
+  ensure_flag("--allow-natives-syntax");
+  ensure_flag("--expose-gc");
+
+  std::string err;
+  std::unique_ptr<ScriptRunner> reprl_runner =
+      ScriptRunner::Create(reprl_target, 0, &err);
+  if (reprl_runner == nullptr || !reprl_runner->Initialize(&err)) {
+    checker->Check("wasm reprl reset: REPRL child initializes cleanly", false,
+                   err);
+    return;
+  }
+
+  static constexpr char kMinimalWasm[] =
+      "const b = new Uint8Array([0,97,115,109,1,0,0,0,1,5,1,96,0,1,127,"
+      "3,2,1,0,7,5,1,1,102,0,0,10,6,1,4,0,65,1,11]);\n";
+  const std::string compile_probe =
+      std::string(kMinimalWasm) +
+      "try { new WebAssembly.Module(b); print('RESET'); }\n"
+      "catch (e) { print(e instanceof RangeError ? 'LEAKED' : "
+      "'ERR:' + e.name + ':' + e.message); }\n";
+  const std::string codegen_probe =
+      std::string(kMinimalWasm) +
+      "try { new WebAssembly.Module(b); print('RESET'); }\n"
+      "catch (e) { print(e instanceof WebAssembly.CompileError ? 'LEAKED' : "
+      "'ERR:' + e.name + ':' + e.message); }\n";
+  const std::string debug_probe =
+      std::string(kMinimalWasm) +
+      "try {\n"
+      "  const i = new WebAssembly.Instance(new WebAssembly.Module(b));\n"
+      "  %WasmTierUpFunction(i.exports.f);\n"
+      "  i.exports.f();\n"
+      "  print(%IsWasmDebugFunction(i.exports.f) ? 'LEAKED' : 'RESET');\n"
+      "} catch (e) { print('ERR:' + e.name + ':' + e.message); }\n";
+  const std::string combined_probe =
+      std::string(kMinimalWasm) +
+      "try {\n"
+      "  const i = new WebAssembly.Instance(new WebAssembly.Module(b));\n"
+      "  %WasmTierUpFunction(i.exports.f);\n"
+      "  i.exports.f();\n"
+      "  print(%IsWasmDebugFunction(i.exports.f) ? 'LEAKED' : 'RESET');\n"
+      "} catch (e) {\n"
+      "  print((e instanceof RangeError ||\n"
+      "         e instanceof WebAssembly.CompileError)\n"
+      "            ? 'LEAKED' : 'ERR:' + e.name + ':' + e.message);\n"
+      "}\n";
+
+  std::string d_compile;
+  std::string d_codegen;
+  std::string d_debug;
+  std::string d_combined;
+  const WasmReprlProbeState s_compile = RunWasmReprlProbe(
+      reprl_runner.get(), false, "%SetWasmCompileControls(0, true);",
+      compile_probe, &d_compile);
+  const WasmReprlProbeState s_codegen =
+      RunWasmReprlProbe(reprl_runner.get(), true, "%DisallowWasmCodegen(true);",
+                        codegen_probe, &d_codegen);
+  const WasmReprlProbeState s_debug =
+      RunWasmReprlProbe(reprl_runner.get(), true, "%WasmEnterDebugging();",
+                        debug_probe, &d_debug);
+  const WasmReprlProbeState s_combined =
+      RunWasmReprlProbe(reprl_runner.get(), true,
+                        "%SetWasmCompileControls(0, true);\n"
+                        "%DisallowWasmCodegen(true);\n"
+                        "%WasmEnterDebugging();\n",
+                        combined_probe, &d_combined);
+
+  const bool all_reset = s_compile == WasmReprlProbeState::kReset &&
+                         s_codegen == WasmReprlProbeState::kReset &&
+                         s_debug == WasmReprlProbeState::kReset &&
+                         s_combined == WasmReprlProbeState::kReset;
+  const bool all_leaked = s_compile == WasmReprlProbeState::kLeaked &&
+                          s_codegen == WasmReprlProbeState::kLeaked &&
+                          s_debug == WasmReprlProbeState::kLeaked &&
+                          s_combined == WasmReprlProbeState::kLeaked;
+  const std::string summary = StringPrintf(
+      "compile=%s codegen=%s debug=%s combined=%s", d_compile.c_str(),
+      d_codegen.c_str(), d_debug.c_str(), d_combined.c_str());
+  if (all_leaked) {
+    checker->Info("wasm reprl reset",
+                  "d8 lacks Wasm REPRL reset (" + summary + ")");
+  }
+  checker->Check(
+      "wasm reprl reset: target behavior matches patched reset or unpatched "
+      "d8",
+      all_reset || all_leaked,
+      all_reset ? "all 3 Wasm states reset across REPRL executions" : summary);
+}
+
+void RunIsolateRespawnOfflineChecks(Checker* checker) {
+  const bool native_hits =
+      CallsIsolateMutatingNative("%DisallowWasmCodegen(true);\n") &&
+      CallsIsolateMutatingNative(
+          "let a = 1; %SetWasmCompileControls (0, 1);") &&
+      CallsIsolateMutatingNative("%SetWasmInstantiateControls();\n") &&
+      CallsIsolateMutatingNative("%WasmEnterDebugging();\n") &&
+      CallsIsolateMutatingNative("%FreezeWasmLazyCompilation(m);\n") &&
+      CallsIsolateMutatingNative("%DisallowCodegenFromStrings(true);\n") &&
+      CallsIsolateMutatingNative("%SetAllowAtomicsWait(false);\n") &&
+      CallsIsolateMutatingNative("%EnableCodeLoggingForTesting();\n") &&
+      CallsIsolateMutatingNative("%SetBatterySaverMode(true);\n") &&
+      CallsIsolateMutatingNative("%SetPriorityBestEffort();\n") &&
+      CallsIsolateMutatingNative("%SetPriorityUserVisible();\n") &&
+      CallsIsolateMutatingNative("%SetPriorityUserBlocking();\n");
+  const bool native_misses =
+      !CallsIsolateMutatingNative("let a = 10 % b;\n") &&
+      !CallsIsolateMutatingNative("%OptimizeFunctionOnNextCall(f);\n") &&
+      !CallsIsolateMutatingNative("let s = '%DisallowWasmCodegen';\n") &&
+      !CallsIsolateMutatingNative("%DisallowWasmCodegenExtra();\n") &&
+      !CallsIsolateMutatingNative("%SetForceSlowPath(true);\n") &&
+      !CallsIsolateMutatingNative("%SetAllocationTimeout(1, 2);\n") &&
+      !CallsIsolateMutatingNative("%SetDispatchTableGCInterval(1);\n");
+  const bool oom_hits =
+      IsImportOomError(
+          "RangeError: WebAssembly.Memory(): could not allocate memory") &&
+      IsImportOomError(
+          "RangeError: Out of memory: Cannot allocate Wasm memory for new "
+          "instance") &&
+      IsImportOomError("RangeError: Array buffer allocation failed") &&
+      !IsImportOomError("ReferenceError: x is not defined");
+  TunableRegistry& registry = TunableRegistry::Instance();
+  const Tunable* tunable =
+      registry.Find("target.respawn_after_isolate_mutation");
+  std::string err;
+  const bool tunable_ok =
+      tunable != nullptr && tunable->is_default() && (*tunable)() == 0 &&
+      !registry.Set("target.respawn_after_isolate_mutation", -1, &err) &&
+      !registry.Set("target.respawn_after_isolate_mutation", 2, &err) &&
+      registry.Set("target.respawn_after_isolate_mutation", 1, &err) &&
+      (*tunable)() == 1;
+  registry.Reset();
+
+  const std::string preset_dir = RedlineDataDir("presets");
+  int presets_checked = 0;
+  int presets_on = 0;
+  for (const std::string& path : ListFiles(preset_dir, ".json")) {
+    presets_checked++;
+    const std::string arg = "--preset=" + path;
+    const char* argv[] = {"redline", "fuzz", arg.c_str()};
+    Flags flags = Flags::Parse(3, argv, 2);
+    FuzzConfig cfg;
+    std::string cfg_err;
+    if (FuzzConfig::Load(flags, &cfg, &cfg_err, /*for_run=*/false) &&
+        tunable != nullptr && (*tunable)() == 1) {
+      presets_on++;
+    }
+    registry.Reset();
+  }
+  checker->Check(
+      "isolate respawn: table, OOM matcher, tunable default 0 across "
+      "presets",
+      native_hits && native_misses && oom_hits && tunable_ok &&
+          presets_checked > 0 && presets_on == 0,
+      StringPrintf("hits=%d misses=%d oom=%d tunable=%d presets=%d/%d",
+                   native_hits, native_misses, oom_hits, tunable_ok, presets_on,
+                   presets_checked));
+}
+
+// Offline: `--import-all` keeps empty-edge seeds during import.
+// Fuzz candidates that lose all claimed edges during reruns are still dropped.
+void RunImportAllFuzzPhaseCheck(Checker* checker) {
+  char dir_tmpl[] = "/tmp/redline-importall-fuzz.XXXXXX";
+  bool ok = false;
+  std::string detail;
+  if (mkdtemp(dir_tmpl) != nullptr) {
+    const std::string dir = dir_tmpl;
+    const std::string imp_dir = dir + "/import";
+    const std::string target_path = dir + "/fake_d8.py";
+    std::string err;
+    const std::string fake_d8 =
+        "#!/usr/bin/python3\n"
+        "import mmap, os, signal, struct\n"
+        "shm_name = os.environ['SHM_ID'].lstrip('/')\n"
+        "fd = os.open('/dev/shm/' + shm_name, os.O_RDWR)\n"
+        "buf = mmap.mmap(fd, 4 + 16)\n"
+        "buf[0:4] = struct.pack('<I', 64)\n"
+        "os.write(101, b'HELO')\n"
+        "if os.read(100, 4) != b'HELO':\n"
+        "  os._exit(2)\n"
+        "counts = {}\n"
+        "mut_idx = 0\n"
+        "def set_edge(e):\n"
+        "  buf[4 + (e // 8)] |= (1 << (e % 8))\n"
+        "while True:\n"
+        "  op = os.read(100, 4)\n"
+        "  if len(op) < 4:\n"
+        "    break\n"
+        "  raw_sz = b''\n"
+        "  while len(raw_sz) < 8:\n"
+        "    chunk = os.read(100, 8 - len(raw_sz))\n"
+        "    if not chunk:\n"
+        "      os._exit(3)\n"
+        "    raw_sz += chunk\n"
+        "  sz = struct.unpack('<Q', raw_sz)[0]\n"
+        "  script = os.pread(102, sz, 0) if sz > 0 else b''\n"
+        "  if b'FUZZILLI_CRASH' in script:\n"
+        "    os.kill(os.getpid(), signal.SIGABRT)\n"
+        "  elif script:\n"
+        "    c = counts.get(script, 0)\n"
+        "    counts[script] = c + 1\n"
+        "    if script == b'let seed_a = 1;\\n':\n"
+        "      if c == 0:\n"
+        "        set_edge(1)\n"
+        "    elif script == b'let seed_b = 2;\\n':\n"
+        "      pass\n"
+        "    else:\n"
+        "      if c == 0:\n"
+        "        set_edge(10 + (mut_idx % 40))\n"
+        "        mut_idx += 1\n"
+        "  os.write(101, b'\\x00\\x00\\x00\\x00')\n"
+        "buf.close()\n"
+        "os.close(fd)\n";
+    if (MakeDirectories(imp_dir, &err) &&
+        WriteStringToFile(imp_dir + "/00.js", "let seed_a = 1;\n", &err) &&
+        WriteStringToFile(imp_dir + "/01.js", "let seed_b = 2;\n", &err) &&
+        WriteStringToFile(target_path, fake_d8, &err) &&
+        chmod(target_path.c_str(), 0700) == 0) {
+      const std::string d8_flag = "--d8=" + target_path;
+      const std::string imp_flag = "--import=" + imp_dir;
+      const std::string out_flag = "--out=" + dir + "/out";
+      std::vector<std::string> storage = {
+          "redline",
+          "fuzz",
+          "--jobs=1",
+          "--seed=1",
+          "--no-introspect",
+          "--quiet",
+          "--no-save-corpus",
+          "--no-component-stats",
+          "--allow-no-dcheck",
+          "--prelude=none",
+          "--timeout-ms=5000",
+          d8_flag,
+          "--target-kind=fuzzilli",
+          "--d8-args=--noop",
+          imp_flag,
+          out_flag,
+          "--import-all",
+          "--import-reruns=1",
+          "--min-reruns=1",
+          "--min-stable-reruns=1",
+          "--max-reruns=4",
+          "--no-minimize",
+          "--no-value-prefix",
+          "--mutator-weights=CodeGen=1",
+          "--generator-weights=IntegerDecl=1",
+          "--max-execs=12",
+      };
+      std::vector<const char*> argv;
+      for (const std::string& s : storage) {
+        argv.push_back(s.c_str());
+      }
+      Flags flags = Flags::Parse(static_cast<int>(argv.size()), argv.data(), 2);
+      FuzzConfig cfg;
+      if (FuzzConfig::Load(flags, &cfg, &err)) {
+        const LogLevel saved = GetLogLevel();
+        SetLogLevel(LogLevel::kError);
+        Fuzzer fuzzer(std::move(cfg));
+        if (fuzzer.Initialize(&err) && fuzzer.Run() == 0) {
+          const uint64_t imp = fuzzer.stats().imports_added.load();
+          const uint64_t cands = fuzzer.stats().candidates.load();
+          const uint64_t added = fuzzer.stats().corpus_added.load();
+          ok = imp == 2 && cands >= 1 && added == imp;
+          detail = StringPrintf("imports=%llu cands=%llu corpus_added=%llu",
+                                static_cast<unsigned long long>(imp),
+                                static_cast<unsigned long long>(cands),
+                                static_cast<unsigned long long>(added));
+        } else {
+          detail = err.empty() ? "run failed" : err;
+        }
+        SetLogLevel(saved);
+      } else {
+        detail = err;
+      }
+    } else {
+      detail = err.empty() ? "setup failed" : err;
+    }
+    TunableRegistry::Instance().Reset();
+    RemoveTree(dir);
+  }
+  checker->Check(
+      "import-all: drops flaky fuzz candidates whose reruns lose all edges", ok,
+      detail);
+}
+
+// Offline: `--import-timeout-ms` also governs import minimization probes and
+// candidate verification inside `Finalize`.
+void RunImportTimeoutFinalizeCheck(Checker* checker) {
+  char dir_tmpl[] = "/tmp/redline-import-timeout-fin.XXXXXX";
+  bool ok = false;
+  std::string detail;
+  if (mkdtemp(dir_tmpl) != nullptr) {
+    const std::string dir = dir_tmpl;
+    const std::string imp_dir = dir + "/import";
+    const std::string target_path = dir + "/fake_d8.py";
+    std::string err;
+    const std::string fake_d8 =
+        "#!/usr/bin/python3\n"
+        "import mmap, os, signal, struct, time\n"
+        "shm_name = os.environ['SHM_ID'].lstrip('/')\n"
+        "fd = os.open('/dev/shm/' + shm_name, os.O_RDWR)\n"
+        "buf = mmap.mmap(fd, 4 + 16)\n"
+        "buf[0:4] = struct.pack('<I', 64)\n"
+        "os.write(101, b'HELO')\n"
+        "if os.read(100, 4) != b'HELO':\n"
+        "  os._exit(2)\n"
+        "while True:\n"
+        "  op = os.read(100, 4)\n"
+        "  if len(op) < 4:\n"
+        "    break\n"
+        "  raw_sz = b''\n"
+        "  while len(raw_sz) < 8:\n"
+        "    chunk = os.read(100, 8 - len(raw_sz))\n"
+        "    if not chunk:\n"
+        "      os._exit(3)\n"
+        "    raw_sz += chunk\n"
+        "  sz = struct.unpack('<Q', raw_sz)[0]\n"
+        "  script = os.pread(102, sz, 0) if sz > 0 else b''\n"
+        "  if b'FUZZILLI_CRASH' in script:\n"
+        "    os.kill(os.getpid(), signal.SIGABRT)\n"
+        "  elif script:\n"
+        "    time.sleep(0.15)\n"
+        "    buf[4] |= (1 << 1)\n"
+        "  os.write(101, b'\\x00\\x00\\x00\\x00')\n"
+        "buf.close()\n"
+        "os.close(fd)\n";
+    if (MakeDirectories(imp_dir, &err) &&
+        WriteStringToFile(imp_dir + "/00.js",
+                          "if (false) {\n  unused();\n}\nconst keep = 1;\n",
+                          &err) &&
+        WriteStringToFile(target_path, fake_d8, &err) &&
+        chmod(target_path.c_str(), 0700) == 0) {
+      const std::string d8_flag = "--d8=" + target_path;
+      const std::string imp_flag = "--import=" + imp_dir;
+      const std::string out_flag = "--out=" + dir + "/out";
+      std::vector<std::string> storage = {
+          "redline",
+          "fuzz",
+          "--jobs=1",
+          "--seed=1",
+          "--no-introspect",
+          "--quiet",
+          "--no-save-corpus",
+          "--no-component-stats",
+          "--allow-no-dcheck",
+          "--prelude=none",
+          "--timeout-ms=50",
+          "--import-timeout-ms=2000",
+          d8_flag,
+          "--target-kind=fuzzilli",
+          "--d8-args=--noop",
+          imp_flag,
+          out_flag,
+          "--import-reruns=1",
+          "--min-reruns=1",
+          "--minimize-imports",
+          "--scheduler=rarity",
+          "--no-value-prefix",
+          "--max-execs=50",
+      };
+      std::vector<const char*> argv;
+      for (const std::string& s : storage) {
+        argv.push_back(s.c_str());
+      }
+      Flags flags = Flags::Parse(static_cast<int>(argv.size()), argv.data(), 2);
+      FuzzConfig cfg;
+      if (FuzzConfig::Load(flags, &cfg, &err)) {
+        const LogLevel saved = GetLogLevel();
+        SetLogLevel(LogLevel::kError);
+        Fuzzer fuzzer(std::move(cfg));
+        if (fuzzer.Initialize(&err) && fuzzer.Run() == 0) {
+          const uint64_t imp = fuzzer.stats().imports_added.load();
+          const uint64_t removed =
+              fuzzer.stats().minimizer_nodes_removed.load();
+          const uint64_t rejected = fuzzer.stats().minimizer_rejected.load();
+          const uint64_t tmo = fuzzer.stats().timed_out.load();
+          ok = imp == 1 && removed > 0 && rejected == 0;
+          detail =
+              StringPrintf("imports=%llu removed=%llu rejected=%llu tmo=%llu",
+                           static_cast<unsigned long long>(imp),
+                           static_cast<unsigned long long>(removed),
+                           static_cast<unsigned long long>(rejected),
+                           static_cast<unsigned long long>(tmo));
+        } else {
+          detail = err.empty() ? "run failed" : err;
+        }
+        SetLogLevel(saved);
+      } else {
+        detail = err;
+      }
+    } else {
+      detail = err.empty() ? "setup failed" : err;
+    }
+    TunableRegistry::Instance().Reset();
+    RemoveTree(dir);
+  }
+  checker->Check(
+      "import: Finalize keeps --import-timeout-ms for minimize and verify", ok,
+      detail);
+}
+
+void RunIsolateRespawnTargetChecks(Checker* checker,
+                                   const TargetOptions& target) {
+  struct ImportCounts {
+    int added = 0;
+    int failed = 0;
+    int timed_out = 0;
+    bool first_failed = false;
+    bool second_added = false;
+    bool first_before_second = false;
+  };
+  auto count_imported = [](const CrashSession& session, ImportCounts* counts) {
+    *counts = ImportCounts{};
+    std::string events, error = session.error;
+    if (!error.empty() ||
+        !ReadFileToString(session.dir + "/out/events.jsonl", &events, &error)) {
+      return false;
+    }
+    size_t start = 0;
+    while (start < events.size()) {
+      size_t end = events.find('\n', start);
+      if (end == std::string::npos) {
+        end = events.size();
+      }
+      JsonValue event;
+      std::string parse_err;
+      if (JsonValue::Parse(std::string_view(events).substr(start, end - start),
+                           &event, &parse_err) &&
+          event.is_object() && event.Get("event").as_string() == "import") {
+        const std::string& res = event.Get("result").as_string();
+        const std::string& file = event.Get("file").as_string();
+        const bool is_first =
+            file.ends_with("/00.js") || file.ends_with("\\00.js");
+        const bool is_second =
+            file.ends_with("/01.js") || file.ends_with("\\01.js");
+        if (res == "added") {
+          counts->added++;
+          if (is_second) {
+            counts->second_added = true;
+            counts->first_before_second = counts->first_failed;
+          }
+        } else if (res == "timed_out") {
+          counts->timed_out++;
+        } else if (res == "failed" || res == "flaky") {
+          counts->failed++;
+          if (is_first) {
+            counts->first_failed = true;
+          }
+        }
+      }
+      start = end + 1;
+    }
+    return true;
+  };
+
+  // 1. Import phase: tunable 0 leaks DisallowWasmCodegen across files, and
+  // tunable 1 respawns cleanly so both files import.
+  const std::vector<std::string> import_pair = {
+      "%DisallowWasmCodegen(true);\n",
+      "new WebAssembly.Module(new Uint8Array([0, 97, 115, 109, 1, 0, 0, "
+      "0]));\n",
+  };
+  const CrashSession off_session =
+      RunCrashSession(target,
+                      {"--import-all", "--prelude=none", "--timeout-ms=5000",
+                       "--tunable=target.respawn_after_isolate_mutation=0"},
+                      import_pair);
+  TunableRegistry::Instance().Reset();
+  ImportCounts off_counts;
+  const bool off_ok = count_imported(off_session, &off_counts);
+  if (!off_session.dir.empty()) {
+    RemoveTree(off_session.dir);
+  }
+  const CrashSession on_session =
+      RunCrashSession(target,
+                      {"--import-all", "--prelude=none", "--timeout-ms=5000",
+                       "--tunable=target.respawn_after_isolate_mutation=1"},
+                      import_pair);
+  TunableRegistry::Instance().Reset();
+  ImportCounts on_counts;
+  const bool on_ok = count_imported(on_session, &on_counts);
+  if (!on_session.dir.empty()) {
+    RemoveTree(on_session.dir);
+  }
+  checker->Check(
+      "isolate respawn: import respawns after isolate-mutating native when "
+      "tunable is 1",
+      off_ok && on_ok && off_counts.added == 1 && off_counts.failed == 1 &&
+          off_counts.timed_out == 0 && on_counts.added == 2 &&
+          on_counts.failed == 0 && on_counts.timed_out == 0,
+      StringPrintf("off %d/%d%s%s on %d/%d%s%s", off_counts.added,
+                   off_counts.failed, off_session.error.empty() ? "" : ": ",
+                   off_session.error.c_str(), on_counts.added, on_counts.failed,
+                   on_session.error.empty() ? "" : ": ",
+                   on_session.error.c_str()));
+
+  // 2. Import phase OOM: `%SetPriorityBestEffort` sets isolate state that
+  // REPRL context resets keep, and tunable 0 stops native respawn. Then the
+  // second file passes only when the OOM error respawned `d8`. Reserve 1
+  // initial page with a 65536-page maximum so OOM hits before the time limit.
+  const std::vector<std::string> oom_pair = {
+      "%SetPriorityBestEffort();\n"
+      "const mems = [];\n"
+      "for (let i = 0; i < 20000; i++) {\n"
+      "  mems.push(new WebAssembly.Memory({initial: 1, maximum: 65536}));\n"
+      "}\n"
+      "throw new Error('OOM_NOT_TRIGGERED');\n",
+      "if (%IsEfficiencyModeEnabled()) {\n"
+      "  throw new Error('OOM_NOT_RESPAWNED');\n"
+      "}\n",
+  };
+  const CrashSession oom_session =
+      RunCrashSession(target,
+                      {"--import-all", "--timeout-ms=10000",
+                       "--tunable=target.respawn_after_isolate_mutation=0"},
+                      oom_pair);
+  TunableRegistry::Instance().Reset();
+  ImportCounts oom_counts;
+  const bool oom_ok = count_imported(oom_session, &oom_counts);
+  if (!oom_session.dir.empty()) {
+    RemoveTree(oom_session.dir);
+  }
+  checker->Check(
+      "isolate respawn: import respawns after WebAssembly.Memory OOM",
+      oom_ok && oom_counts.added == 1 && oom_counts.failed == 1 &&
+          oom_counts.timed_out == 0 && oom_counts.first_failed &&
+          oom_counts.second_added && oom_counts.first_before_second,
+      StringPrintf("added %d failed %d timed_out %d order %d%d%d",
+                   oom_counts.added, oom_counts.failed, oom_counts.timed_out,
+                   oom_counts.first_failed ? 1 : 0,
+                   oom_counts.second_added ? 1 : 0,
+                   oom_counts.first_before_second ? 1 : 0));
+
+  // 3. Fuzz phase: mutants that call SetPriorityBestEffort leak isolate state
+  // across REPRL executions when tunable is 0 and respawn cleanly when it is 1.
+  auto run_fuzz_respawn = [&](int tunable_val, uint64_t* imp_out,
+                              uint64_t* fuzz_out, uint64_t* fail_out,
+                              std::string* out_detail) {
+    char fuzz_dir_tmpl[] = "/tmp/redline-respawn-fuzz.XXXXXX";
+    bool ran = false;
+    if (mkdtemp(fuzz_dir_tmpl) != nullptr) {
+      const std::string dir = fuzz_dir_tmpl;
+      const std::string imp_dir = dir + "/import";
+      std::string err;
+      if (MakeDirectories(imp_dir, &err) &&
+          WriteStringToFile(imp_dir + "/00.js",
+                            "if (%IsEfficiencyModeEnabled()) {\n"
+                            "  throw new Error('FUZZ_NOT_RESPAWNED');\n"
+                            "}\n"
+                            "const f = () => (%SetPriorityBestEffort(), 1);\n",
+                            &err)) {
+        std::string args;
+        for (const std::string& arg : target.args) {
+          args += (args.empty() ? "" : " ") + arg;
+        }
+        const std::string d8_flag = "--d8=" + target.executable;
+        const std::string kind_flag =
+            std::string("--target-kind=") + TargetKindName(target.kind);
+        const std::string args_flag = "--d8-args=" + args;
+        const std::string imp_flag = "--import=" + imp_dir;
+        const std::string out_flag = "--out=" + dir + "/out";
+        const std::string tunable_flag = StringPrintf(
+            "--tunable=salvage.chance=0,target.respawn_after_isolate_mutation=%"
+            "d",
+            tunable_val);
+        std::vector<std::string> storage = {
+            "redline",
+            "fuzz",
+            "--jobs=1",
+            "--seed=1",
+            "--no-introspect",
+            "--quiet",
+            "--no-save-corpus",
+            "--no-component-stats",
+            "--allow-no-dcheck",
+            "--prelude=none",
+            "--timeout-ms=5000",
+            d8_flag,
+            kind_flag,
+            args_flag,
+            imp_flag,
+            out_flag,
+            "--import-all",
+            "--import-reruns=1",
+            "--min-reruns=1",
+            "--initial-programs=0",
+            "--no-minimize",
+            "--no-value-prefix",
+            "--no-prefix-from-scratch",
+            "--mutator-weights=CodeGen=1000000",
+            "--generator-weights=FunctionCall=1000000",
+            "--max-execs=30",
+            tunable_flag,
+        };
+        std::vector<const char*> argv;
+        for (const std::string& s : storage) {
+          argv.push_back(s.c_str());
+        }
+        Flags flags =
+            Flags::Parse(static_cast<int>(argv.size()), argv.data(), 2);
+        FuzzConfig cfg;
+        if (FuzzConfig::Load(flags, &cfg, &err)) {
+          const LogLevel saved = GetLogLevel();
+          SetLogLevel(LogLevel::kError);
+          Fuzzer fuzzer(std::move(cfg));
+          if (fuzzer.Initialize(&err) && fuzzer.Run() == 0) {
+            *imp_out = fuzzer.stats().imports_added.load();
+            *fuzz_out = fuzzer.stats().fuzz_executions.load();
+            *fail_out = fuzzer.stats().failed.load();
+            ran = true;
+          } else {
+            *out_detail = err.empty() ? "run failed" : err;
+          }
+          SetLogLevel(saved);
+        } else {
+          *out_detail = err;
+        }
+      } else {
+        *out_detail = err;
+      }
+      TunableRegistry::Instance().Reset();
+      RemoveTree(dir);
+    }
+    return ran;
+  };
+  uint64_t off_imp = 0, off_fuzz = 0, off_fail = 0;
+  uint64_t on_imp = 0, on_fuzz = 0, on_fail = 0;
+  std::string off_detail, on_detail;
+  const bool off_ran =
+      run_fuzz_respawn(0, &off_imp, &off_fuzz, &off_fail, &off_detail);
+  const bool on_ran =
+      run_fuzz_respawn(1, &on_imp, &on_fuzz, &on_fail, &on_detail);
+  const bool fuzz_ok = off_ran && on_ran && off_imp == 1 && off_fuzz >= 1 &&
+                       off_fail > 0 && on_imp == 1 && on_fuzz >= 1 &&
+                       on_fail == 0;
+  const std::string fuzz_detail =
+      (!off_detail.empty() || !on_detail.empty())
+          ? off_detail + " " + on_detail
+          : StringPrintf("off %llu/%llu/%llu on %llu/%llu/%llu",
+                         static_cast<unsigned long long>(off_imp),
+                         static_cast<unsigned long long>(off_fuzz),
+                         static_cast<unsigned long long>(off_fail),
+                         static_cast<unsigned long long>(on_imp),
+                         static_cast<unsigned long long>(on_fuzz),
+                         static_cast<unsigned long long>(on_fail));
+  checker->Check(
+      "isolate respawn: fuzz phase respawns after isolate-mutating native",
+      fuzz_ok, fuzz_detail);
+}
+
+void RunImportTimeoutTargetCheck(Checker* checker,
+                                 const TargetOptions& target) {
+  auto run_imp = [&](const std::vector<std::string>& extra, int* added,
+                     int* timed_out, std::string* fail_reason) {
+    *added = 0;
+    *timed_out = 0;
+    fail_reason->clear();
+    std::vector<std::string> flags = {"--import-all", "--prelude=none",
+                                      "--import-reruns=1"};
+    flags.insert(flags.end(), extra.begin(), extra.end());
+    const CrashSession session = RunCrashSession(
+        target, flags,
+        {"const end = Date.now() + 900;\nwhile (Date.now() < end) {}\n"});
+    TunableRegistry::Instance().Reset();
+    std::string events, error = session.error;
+    bool read_ok =
+        error.empty() &&
+        ReadFileToString(session.dir + "/out/events.jsonl", &events, &error);
+    if (!session.dir.empty()) {
+      RemoveTree(session.dir);
+    }
+    if (!read_ok) {
+      *fail_reason = error;
+      return false;
+    }
+    size_t start = 0;
+    while (start < events.size()) {
+      size_t end = events.find('\n', start);
+      if (end == std::string::npos) end = events.size();
+      JsonValue ev;
+      std::string perr;
+      if (JsonValue::Parse(std::string_view(events).substr(start, end - start),
+                           &ev, &perr) &&
+          ev.is_object() && ev.Get("event").as_string() == "import") {
+        const std::string& res = ev.Get("result").as_string();
+        if (res == "added")
+          (*added)++;
+        else if (res == "timed_out")
+          (*timed_out)++;
+      }
+      start = end + 1;
+    }
+    return true;
+  };
+  int off_added = 0, off_tmo = 0, on_added = 0, on_tmo = 0;
+  std::string off_err, on_err;
+  const bool off_ok =
+      run_imp({"--timeout-ms=350"}, &off_added, &off_tmo, &off_err);
+  const bool on_ok = run_imp({"--timeout-ms=350", "--import-timeout-ms=5000"},
+                             &on_added, &on_tmo, &on_err);
+  checker->Check(
+      "import: --import-timeout-ms raises the import timeout independently",
+      off_ok && on_ok && off_added == 0 && off_tmo == 1 && on_added == 1 &&
+          on_tmo == 0,
+      StringPrintf("off %d/%d%s%s on %d/%d%s%s", off_added, off_tmo,
+                   off_err.empty() ? "" : ": ", off_err.c_str(), on_added,
+                   on_tmo, on_err.empty() ? "" : ": ", on_err.c_str()));
+}
+
 // Offline: exception line extraction, AST statement salvage and local type
 // propagation.
 void RunSalvageChecks(Checker* checker) {
@@ -4363,13 +5437,13 @@ void RunOnDemandPreludeChecks(Checker* checker) {
     const std::unique_ptr<OnDemandPrelude> from_padded =
         OnDemandPrelude::Build(padded, /*fallback_rules=*/true, &padded_error);
     checker->Check(
-        "prelude: the default prelude splits into 79 statements with 2 in "
+        "prelude: the default prelude splits into 78 statements with 2 in "
         "front of each program",
-        on_demand->statements() == 79 && on_demand->always_kept() == 2 &&
+        on_demand->statements() == 78 && on_demand->always_kept() == 2 &&
             trimmed != prelude && from_bundle != nullptr &&
-            from_bundle->statements() == 79 &&
+            from_bundle->statements() == 78 &&
             from_bundle->always_kept() == 2 && from_padded != nullptr &&
-            from_padded->statements() == 79 && from_padded->always_kept() == 2,
+            from_padded->statements() == 78 && from_padded->always_kept() == 2,
         StringPrintf(
             "%zu statements, %zu always kept%s%s%s%s", on_demand->statements(),
             on_demand->always_kept(),
@@ -4409,6 +5483,7 @@ void RunOnDemandPreludeChecks(Checker* checker) {
             has(throws, "var __redline_call") &&
             throws.find("var __redline_call") <
                 throws.find("var assertThrows =") &&
+            has(text_for("assertTrue(1);\n"), "function assertTrue(") &&
             !has(throws, "var assertEquals ") &&
             !has(throws, "var assertThrowsEquals"),
         StringPrintf("%zu bytes", throws.size()));
@@ -4792,21 +5867,38 @@ void RunOnDemandPreludeTargetCheck(Checker* checker, ScriptRunner* runner) {
   int same = 0;
   int total = 0;
   std::string differs;
-  for (const char* program :
-       {"print(typeof assertEquals, typeof fail, typeof $262);\n",
-        "assertEquals(1, 2);\nassertThrows(() => { null.x; });\n"
-        "assertThrows('null.x');\nprint('ran');\n",
-        "print(assert.sameValue(1, 1), assert.compareArray([1], [1]));\n"
-        "assert.throws(TypeError, () => { null.x; });\n",
-        "print(String(new Test262Error('m')), typeof Test262Error.thrower);\n",
-        "print(typeof $262.global, typeof $262.createRealm().evalScript);\n",
-        "\"use strict\";\nundeclared = 1;\nprint(typeof undeclared);\n",
-        "load('x.js');\nquit();\nprint(typeof d8.file.execute('x.js'));\n",
-        "print(isNeverOptimize(), prettyPrinted(1), deepEquals(1, 1));\n",
-        "let unknown = null;\nunknown.x;\n"}) {
-    const std::string whole = ScriptWithPrelude(prelude, nullptr, program);
+  struct ExpectedCase {
+    const char* program;
+    bool check_outcome = false;
+    Outcome expected_outcome = Outcome::kSucceeded;
+    const char* exact_stdout = nullptr;
+    const char* stdout_substr = nullptr;
+  };
+  const ExpectedCase cases[] = {
+      {"print(typeof assertEquals, typeof fail, typeof $262);\n"},
+      {"assertEquals(1, 2);\nassertThrows(() => { null.x; });\n"
+       "assertThrows('null.x');\nprint('ran');\n"},
+      {"print(assert.sameValue(1, 1), assert.compareArray([1], [1]));\n"
+       "assert.throws(TypeError, () => { null.x; });\n"},
+      {"print(String(new Test262Error('m')), typeof Test262Error.thrower);\n"},
+      {"print(typeof $262.global, typeof $262.createRealm().evalScript);\n"},
+      {"\"use strict\";\nundeclared = 1;\nprint(typeof undeclared);\n"},
+      {"load('x.js');\nquit();\nprint(typeof d8.file.execute('x.js'));\n", true,
+       Outcome::kSucceeded, "undefined\n", nullptr},
+      {"const {load} = {load: 7};\nprint(load);\n", true, Outcome::kSucceeded,
+       "7\n", nullptr},
+      {"print(assertTrue(1), assertTrue(0));\n"},
+      {"assertTrue(true);\n"
+       "function assertTrue(v, m) { return v + ':' + m; }\n"
+       "print(assertTrue(1, 2), assertTrue.toString());\n",
+       true, Outcome::kSucceeded, nullptr, "1:2 function assertTrue(v, m)"},
+      {"print(isNeverOptimize(), prettyPrinted(1), deepEquals(1, 1));\n"},
+      {"let unknown = null;\nunknown.x;\n"},
+  };
+  for (const ExpectedCase& c : cases) {
+    const std::string whole = ScriptWithPrelude(prelude, nullptr, c.program);
     const std::string part =
-        ScriptWithPrelude(prelude, on_demand.get(), program);
+        ScriptWithPrelude(prelude, on_demand.get(), c.program);
     ScriptRunner::Result first, second;
     if (!RunOrFail(checker, runner, "on-demand prelude target", whole,
                    &first) ||
@@ -4815,15 +5907,36 @@ void RunOnDemandPreludeTargetCheck(Checker* checker, ScriptRunner* runner) {
       return;
     }
     total++;
+    auto matches_expected = [&](const Execution& exec) {
+      if (!c.check_outcome) {
+        return true;
+      }
+      if (exec.outcome != c.expected_outcome) {
+        return false;
+      }
+      if (c.exact_stdout != nullptr && exec.stdout_output != c.exact_stdout) {
+        return false;
+      }
+      if (c.stdout_substr != nullptr &&
+          exec.stdout_output.find(c.stdout_substr) == std::string::npos) {
+        return false;
+      }
+      return true;
+    };
     if (first.execution.outcome == second.execution.outcome &&
         first.execution.ExceptionSignature() ==
             second.execution.ExceptionSignature() &&
         (first.execution.outcome != Outcome::kSucceeded ||
          first.execution.stdout_output == second.execution.stdout_output) &&
-        part.size() < whole.size()) {
+        matches_expected(first.execution) &&
+        matches_expected(second.execution) && part.size() < whole.size()) {
       same++;
     } else if (differs.empty()) {
-      differs = program;
+      differs = StringPrintf("%s [whole=%s/%s part=%s/%s]", c.program,
+                             OutcomeName(first.execution.outcome),
+                             first.execution.stdout_output.c_str(),
+                             OutcomeName(second.execution.outcome),
+                             second.execution.stdout_output.c_str());
     }
   }
   checker->Check(
@@ -5058,7 +6171,23 @@ void RunTestFlagChecks(Checker* checker) {
   FuzzConfig cfg;
   cfg.randomize_d8_flags = true;
   Fuzzer fuzzer(std::move(cfg));
-  fuzzer.RecordImportedFlags({"--imported-sentinel", "--blocked-sentinel"});
+  fuzzer.RecordImportedFlags(
+      {"--imported-sentinel", "--blocked-sentinel",
+       "--wasm-max-module-size=128", "--wasm-max-code-space-size-mb=1",
+       "--wasm-max-committed-code-mb=1", "--max-wasm-functions=10",
+       "--max-old-space-size=64"});
+  fuzzer.RecordImportedFlags({"--wasm-max-module-size=64"});
+  const bool resource_limit_ok =
+      IsResourceLimitFlag("--wasm-max-module-size=128") &&
+      IsResourceLimitFlag("--wasm_max_code_space_size_mb=1") &&
+      IsResourceLimitFlag("--wasm-max-committed-code-mb=1") &&
+      IsResourceLimitFlag("--max-wasm-functions=10") &&
+      IsResourceLimitFlag("--max-old-space-size=64") &&
+      !IsResourceLimitFlag("--wasm-shared") &&
+      !IsResourceLimitFlag("--turbolev") &&
+      FilterImportedFlags({"--wasm-shared", "--wasm-max-module-size=128",
+                           "--max-wasm-functions=4", "--turbolev"}) ==
+          std::vector<std::string>{"--wasm-shared", "--turbolev"};
   fuzzer.RecordSpawn({"--blocked-sentinel"}, false);
   fuzzer.RecordProductiveFlags({"--productive-a"}, 10, 1000);
   const size_t productive_first = fuzzer.productive_flag_sets();
@@ -5067,10 +6196,18 @@ void RunTestFlagChecks(Checker* checker) {
   Random draw_rng(11);
   int imported = 0;
   int blocked = 0;
+  int resource_leaked = 0;
   for (int i = 0; i < 50; i++) {
     const std::vector<std::string> drawn = fuzzer.DrawD8Flags(draw_rng);
     imported += contains(drawn, "--imported-sentinel") ? 1 : 0;
     blocked += contains(drawn, "--blocked-sentinel") ? 1 : 0;
+    for (const std::string& arg : drawn) {
+      if (arg.starts_with("--wasm-max-") ||
+          arg.starts_with("--max-wasm-functions") ||
+          arg.starts_with("--max-old-space-size")) {
+        resource_leaked++;
+      }
+    }
   }
   tunable_reg.Set("flags.imported_chance", 0.0, &tunable_err);
   tunable_reg.Set("flags.affinity_chance", 1.0, &tunable_err);
@@ -5082,12 +6219,14 @@ void RunTestFlagChecks(Checker* checker) {
   tunable_reg.Reset();
   checker->Check(
       "test flags: DrawD8Flags uses the imported and productive flag sets",
-      set_ok && imported == 50 && blocked == 0 && productive_first == 0 &&
+      set_ok && resource_limit_ok && imported == 50 && blocked == 0 &&
+          resource_leaked == 0 && productive_first == 0 &&
           fuzzer.productive_flag_sets() == 1 && productive == 50,
-      StringPrintf("imported %d, blocked %d, productive sets %zu then %zu, "
-                   "productive %d",
-                   imported, blocked, productive_first,
-                   fuzzer.productive_flag_sets(), productive));
+      StringPrintf(
+          "resource_ok %d, imported %d, blocked %d, resource_leaked %d, "
+          "productive sets %zu then %zu, productive %d",
+          resource_limit_ok, imported, blocked, resource_leaked,
+          productive_first, fuzzer.productive_flag_sets(), productive));
 
   // A fake target: /bin/bash does the REPRL handshake and answers each
   // execution with the status 0. Use /bin/bash instead of /bin/sh because
@@ -5934,11 +7073,16 @@ void RunMaterialChecks(Checker* checker) {
 
   RunMaterialCompactChecks(checker, syntax.get());
 
-  // 10. `RecordMaterialFlags` fills free pool slots without evicting seeds.
+  // 10. `RecordMaterialFlags` fills free pool slots without evicting seeds
+  // and filters resource-limit flags before pooling.
   {
     files_ok = files_ok && MakeDirectories(dir + "/pool_flags", &err);
-    write_file("/pool_flags/m1.js", "// Flags: --mat-flag-one\nlet m1 = 1;\n");
+    write_file("/pool_flags/m1.js",
+               "// Flags: --mat-flag-one --wasm-max-module-size=128\n"
+               "let m1 = 1;\n");
     write_file("/pool_flags/m2.js", "// Flags: --mat-flag-two\nlet m2 = 2;\n");
+    write_file("/pool_flags/m3.js",
+               "// Flags: --max-wasm-functions=10\nlet m3 = 3;\n");
     MaterialBank pool_bank;
     MaterialBank::Options pool_opts;
     pool_opts.paths = {dir + "/pool_flags"};
@@ -5952,6 +7096,24 @@ void RunMaterialChecks(Checker* checker) {
     fuzzer_partial.RecordImportedFlags({"--seed-flag-0"});
     fuzzer_partial.RecordMaterialFlags(pool_bank);
     const bool added_to_pool = fuzzer_partial.imported_flag_sets() == 3;
+    TunableRegistry& reg = TunableRegistry::Instance();
+    std::string reg_err;
+    reg.Set("flags.imported_chance", 1.0, &reg_err);
+    Random partial_rng(5);
+    bool partial_limit_leaked = false;
+    bool saw_filtered_mat = false;
+    for (int i = 0; i < 30; i++) {
+      for (const std::string& f : fuzzer_partial.DrawD8Flags(partial_rng)) {
+        if (f == "--wasm-max-module-size=128" ||
+            f == "--max-wasm-functions=10") {
+          partial_limit_leaked = true;
+        }
+        if (f == "--mat-flag-one") {
+          saw_filtered_mat = true;
+        }
+      }
+    }
+    reg.Reset();
 
     FuzzConfig cfg_full;
     cfg_full.randomize_d8_flags = true;
@@ -5960,8 +7122,6 @@ void RunMaterialChecks(Checker* checker) {
       fuzzer_full.RecordImportedFlags({StringPrintf("--seed-slot-%d", i)});
     }
     fuzzer_full.RecordMaterialFlags(pool_bank);
-    TunableRegistry& reg = TunableRegistry::Instance();
-    std::string reg_err;
     reg.Set("flags.imported_chance", 1.0, &reg_err);
     Random draw_rng(5);
     bool saw_material = false;
@@ -5975,11 +7135,13 @@ void RunMaterialChecks(Checker* checker) {
     reg.Reset();
     checker->Check(
         "material: RecordMaterialFlags fills free slots without evicting seeds",
-        files_ok && added_to_pool && fuzzer_full.imported_flag_sets() == 2048 &&
+        files_ok && added_to_pool && !partial_limit_leaked &&
+            saw_filtered_mat && fuzzer_full.imported_flag_sets() == 2048 &&
             !saw_material,
-        StringPrintf("partial=%zu full=%zu saw_mat=%d",
-                     fuzzer_partial.imported_flag_sets(),
-                     fuzzer_full.imported_flag_sets(), saw_material));
+        StringPrintf("partial=%zu leak=%d mat=%d full=%zu saw_mat=%d",
+                     fuzzer_partial.imported_flag_sets(), partial_limit_leaked,
+                     saw_filtered_mat, fuzzer_full.imported_flag_sets(),
+                     saw_material));
   }
 
   RemoveTree(dir);
@@ -6009,11 +7171,28 @@ int RunSelftest(const Flags& flags) {
   RunSalvageChecks(&checker);
   RunOnDemandPreludeChecks(&checker);
   RunTestFlagChecks(&checker);
+  RunIsolateRespawnOfflineChecks(&checker);
+  RunImportAllFuzzPhaseCheck(&checker);
+  RunImportTimeoutFinalizeCheck(&checker);
   RunMaterialChecks(&checker);
   RunAmplifiedTestChecks(&checker);
   RunBundleStepChecks(&checker);
   RunNodeKindChecks(&checker);
   RunPresetChecks(&checker);
+  RunModulesOfflineChecks(&checker);
+  // Run before `RunSelectionChecks`, which compiles Wasm via the public API
+  // and leaves live native modules in V8.
+  RunWasmTypingChecks(&checker);
+  RunWasmWireChecks(&checker);
+  RunV8WasmGenChecks(&checker);
+  RunWasmInsertChecks(&checker);
+  RunWasmGcChecks(&checker);
+  RunWasmControlChecks(&checker);
+  RunWasmBuiltinsChecks(&checker);
+  RunWasmJsDriveChecks(&checker);
+  RunWasmModuleEditChecks(&checker);
+  RunWasmInvalidChecks(&checker);
+  RunWasmOpcodeCoverageChecks(&checker);
   std::string testdata = flags.GetString("testdata", DefaultTestdataDir());
   if (testdata.empty()) {
     checker.Check("selection: locate experimental/redline/testdata", false,
@@ -6022,6 +7201,7 @@ int RunSelftest(const Flags& flags) {
     RunSelectionChecks(&checker, testdata,
                        flags.GetBool("write-golden", false));
   }
+  RunWasmTypingBlockedResetCheck(&checker);
   if (flags.GetBool("offline", false)) {
     printf("selftest: %d passed, %d failed\n", checker.passed(),
            checker.failed());
@@ -6457,7 +7637,10 @@ int RunSelftest(const Flags& flags) {
 
   // The session of this check has a worker 0. The coverage map of worker 0
   // has the same name as the map of `runner`, so stop `runner` first.
+  RunWasmBuiltinsExecutionChecks(&checker, runner.get());
+  RunWasmControlExecutionChecks(&checker, runner.get());
   runner.reset();
+  RunWasmReprlResetCheck(&checker, target);
   RunCrashReproCheck(&checker, target, fuzzilli_target);
   RunCrashOnDemandCheck(&checker, target, fuzzilli_target);
   RunCrashFallbackCheck(&checker, target, fuzzilli_target);
@@ -6465,6 +7648,9 @@ int RunSelftest(const Flags& flags) {
   RunCrashAmplifiedCheck(&checker, target, fuzzilli_target);
   RunCrashBundleCheck(&checker, target, fuzzilli_target);
   RunImportAllCheck(&checker, target);
+  RunIsolateRespawnTargetChecks(&checker, target);
+  RunImportTimeoutTargetCheck(&checker, target);
+  RunModulesExecutionChecks(&checker, target);
 
   printf("selftest: %d passed, %d failed\n", checker.passed(),
          checker.failed());

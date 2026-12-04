@@ -693,7 +693,7 @@ RUNTIME_FUNCTION(Runtime_GetProperty) {
       if (IsDoubleElementsKind(elements_kind)) {
         if (Smi::ToInt(*key_obj) >=
             static_cast<int>(
-                lookup_start_object->elements()->ulength().value())) {
+                lookup_start_object->elements()->length().value())) {
           elements_kind = IsHoleyElementsKind(elements_kind) ? HOLEY_ELEMENTS
                                                              : PACKED_ELEMENTS;
           JSObject::TransitionElementsKind(isolate, lookup_start_object,
@@ -1416,7 +1416,7 @@ Maybe<bool> CollectPrivateMembersFromReceiver(
     }
   }
 
-  uint32_t keys_len = keys->ulength().value();
+  const uint32_t keys_len = keys->length().value();
   for (uint32_t i = 0; i < keys_len; ++i) {
     DirectHandle<Object> obj_key(keys->get(i), isolate);
     Handle<Symbol> symbol(Cast<Symbol>(*obj_key), isolate);
@@ -1871,8 +1871,8 @@ RUNTIME_FUNCTION(Runtime_CheckFastIterableToListPrototype) {
     //  - <name, intrinsic marker, property details, property value>
     //    (intrinsic data property).
     // See ApiNatives::AddDataProperty()/AddAccessorProperty() for details.
-    int properties_length = properties->length();
-    for (int i = 0; i < properties_length;) {
+    const uint32_t properties_length = properties->length().value();
+    for (uint32_t i = 0; i < properties_length;) {
       Tagged<Name> name = Cast<Name>(properties->get(i++));
       Tagged<Object> intrinsic_marker_or_details = properties->get(i++);
       if (IsSmi(intrinsic_marker_or_details)) {

@@ -696,7 +696,7 @@ Maybe<bool> ValueSerializer::WriteJSReceiver(
   }
 
   // If we are at the end of the stack, abort. This function may recurse.
-  STACK_CHECK(isolate_, Nothing<bool>());
+  STACK_CHECK(isolate_);
 
   HandleScope scope(isolate_);
   switch (instance_type) {
@@ -781,7 +781,7 @@ Maybe<bool> ValueSerializer::WriteJSReceiver(
 Maybe<bool> ValueSerializer::WriteJSObject(DirectHandle<JSObject> object) {
   DCHECK(!IsCustomElementsReceiverMap(object->map()));
   const bool can_serialize_fast =
-      object->HasFastProperties() && object->elements()->ulength().value() == 0;
+      object->HasFastProperties() && object->elements()->length().value() == 0;
   if (!can_serialize_fast) return WriteJSObjectSlow(object);
 
   DirectHandle<Map> map(object->map(), isolate_);
@@ -866,7 +866,7 @@ Maybe<bool> ValueSerializer::WriteJSArray(DirectHandle<JSArray> array) {
     } else {
       DisallowGarbageCollection no_gc;
       Tagged<FixedArrayBase> raw_elements = array->elements();
-      DCHECK_GE(raw_elements->ulength().value(), length);
+      DCHECK_GE(raw_elements->length().value(), length);
       const uint32_t max_holes = length / 2;
       uint32_t holes = 0;
       switch (elements_kind) {
@@ -1517,7 +1517,7 @@ Maybe<bool> ValueSerializer::WriteHostObject(DirectHandle<JSObject> object) {
 Maybe<uint32_t> ValueSerializer::WriteJSObjectPropertiesSlow(
     DirectHandle<JSObject> object, DirectHandle<FixedArray> keys) {
   uint32_t properties_written = 0;
-  const uint32_t length = keys->ulength().value();
+  const uint32_t length = keys->length().value();
   for (uint32_t i = 0; i < length; i++) {
     DirectHandle<Object> key(keys->get(i), isolate_);
 
@@ -1869,7 +1869,7 @@ MaybeDirectHandle<Object> ValueDeserializer::ReadObject(
     InternalizeStrings internalize_strings) {
   DisallowJavascriptExecution no_js(isolate_);
   // If we are at the end of the stack, abort. This function may recurse.
-  STACK_CHECK(isolate_, MaybeDirectHandle<Object>());
+  STACK_CHECK(isolate_);
 
   MaybeDirectHandle<Object> result = ReadObjectInternal(internalize_strings);
 
@@ -2112,7 +2112,7 @@ MaybeDirectHandle<String> ValueDeserializer::ReadTwoByteString(
 
 MaybeDirectHandle<JSObject> ValueDeserializer::ReadJSObject() {
   // If we are at the end of the stack, abort. This function may recurse.
-  STACK_CHECK(isolate_, MaybeDirectHandle<JSObject>());
+  STACK_CHECK(isolate_);
 
   uint32_t id = next_id_++;
   HandleScope scope(isolate_);
@@ -2135,7 +2135,7 @@ MaybeDirectHandle<JSObject> ValueDeserializer::ReadJSObject() {
 
 MaybeDirectHandle<JSArray> ValueDeserializer::ReadSparseJSArray() {
   // If we are at the end of the stack, abort. This function may recurse.
-  STACK_CHECK(isolate_, MaybeDirectHandle<JSArray>());
+  STACK_CHECK(isolate_);
 
   uint32_t length;
   if (!ReadVarint<uint32_t>().To(&length)) return MaybeDirectHandle<JSArray>();
@@ -2165,7 +2165,7 @@ MaybeDirectHandle<JSArray> ValueDeserializer::ReadSparseJSArray() {
 
 MaybeDirectHandle<JSArray> ValueDeserializer::ReadDenseJSArray() {
   // If we are at the end of the stack, abort. This function may recurse.
-  STACK_CHECK(isolate_, MaybeDirectHandle<JSArray>());
+  STACK_CHECK(isolate_);
 
   // We shouldn't permit an array larger than the biggest we can request from
   // V8. As an additional sanity check, since each entry will take at least one
@@ -2185,7 +2185,7 @@ MaybeDirectHandle<JSArray> ValueDeserializer::ReadDenseJSArray() {
 
   DirectHandle<FixedArray> elements(Cast<FixedArray>(array->elements()),
                                     isolate_);
-  const uint32_t elements_length = elements->ulength().value();
+  const uint32_t elements_length = elements->length().value();
   for (uint32_t i = 0; i < length; i++) {
     SerializationTag tag;
     if (PeekTag().To(&tag) && tag == SerializationTag::kTheHole) {
@@ -2329,7 +2329,7 @@ bool IsValidCollectionKey(Tagged<Object> key) {
 
 MaybeDirectHandle<JSMap> ValueDeserializer::ReadJSMap() {
   // If we are at the end of the stack, abort. This function may recurse.
-  STACK_CHECK(isolate_, MaybeDirectHandle<JSMap>());
+  STACK_CHECK(isolate_);
 
   HandleScope scope(isolate_);
   uint32_t id = next_id_++;
@@ -2379,7 +2379,7 @@ MaybeDirectHandle<JSMap> ValueDeserializer::ReadJSMap() {
 
 MaybeDirectHandle<JSSet> ValueDeserializer::ReadJSSet() {
   // If we are at the end of the stack, abort. This function may recurse.
-  STACK_CHECK(isolate_, MaybeDirectHandle<JSSet>());
+  STACK_CHECK(isolate_);
 
   HandleScope scope(isolate_);
   uint32_t id = next_id_++;
@@ -2867,7 +2867,7 @@ void ThrowDeserializationExceptionIfNonePending(Isolate* isolate) {
 }  // namespace
 
 MaybeDirectHandle<HeapObject> ValueDeserializer::ReadSharedObject() {
-  STACK_CHECK(isolate_, MaybeDirectHandle<HeapObject>());
+  STACK_CHECK(isolate_);
   DCHECK_GE(version_, 15);
 
   uint32_t id = next_id_++;
@@ -2902,7 +2902,7 @@ MaybeDirectHandle<HeapObject> ValueDeserializer::ReadSharedObject() {
 
 MaybeDirectHandle<JSObject> ValueDeserializer::ReadHostObject() {
   if (!delegate_) return MaybeDirectHandle<JSObject>();
-  STACK_CHECK(isolate_, MaybeDirectHandle<JSObject>());
+  STACK_CHECK(isolate_);
   uint32_t id = next_id_++;
   v8::Isolate* v8_isolate = reinterpret_cast<v8::Isolate*>(isolate_);
   v8::Local<v8::Object> object;
@@ -3120,11 +3120,11 @@ Maybe<uint32_t> ValueDeserializer::ReadJSObjectProperties(
 }
 
 bool ValueDeserializer::HasObjectWithID(uint32_t id) {
-  return id < id_map_->ulength().value() && !IsTheHole(id_map_->get(id));
+  return id < id_map_->length().value() && !IsTheHole(id_map_->get(id));
 }
 
 MaybeDirectHandle<JSReceiver> ValueDeserializer::GetObjectWithID(uint32_t id) {
-  if (id >= id_map_->ulength().value()) {
+  if (id >= id_map_->length().value()) {
     return MaybeDirectHandle<JSReceiver>();
   }
   Tagged<Object> value = id_map_->get(id);

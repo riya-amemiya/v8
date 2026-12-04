@@ -583,7 +583,7 @@ RUNTIME_FUNCTION(Runtime_DebugGetLoadedScriptIds) {
   }
 
   // Convert the script objects to proper JS objects.
-  uint32_t instances_len = instances->ulength().value();
+  const uint32_t instances_len = instances->length().value();
   for (uint32_t i = 0; i < instances_len; i++) {
     DirectHandle<Script> script(Cast<Script>(instances->get(i)), isolate);
     instances->set(i, Smi::FromInt(script->id()));
@@ -621,6 +621,7 @@ RUNTIME_FUNCTION(Runtime_DebugOnFunctionCall) {
   DCHECK_EQ(2, args.length());
   DirectHandle<JSFunction> fun = args.at<JSFunction>(0);
   DirectHandle<Object> receiver = args.at(1);
+  DCHECK(isolate->debug()->IsResumeGeneratorCheckFlagConsistent());
   if (isolate->debug()->needs_check_on_function_call()) {
     // Ensure that the callee will perform debug check on function call too.
     DirectHandle<SharedFunctionInfo> shared(fun->shared(), isolate);

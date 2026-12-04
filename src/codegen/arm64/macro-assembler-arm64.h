@@ -1249,14 +1249,13 @@ class V8_EXPORT_PRIVATE MacroAssembler : public MacroAssemblerBase {
       SetIsolateDataSlots set_isolate_data_slots = SetIsolateDataSlots::kYes,
       V8_ASM_BIND Label* return_location = nullptr);
 
-  // Performs a truncating conversion of a floating point number as used by
-  // the JS bitwise operations. See ECMA-262 9.5: ToInt32.
-  // Exits with 'result' holding the answer.
+  // Calls the DoubleToI builtin, which performs the truncating conversion of
+  // a floating point number as used by the JS bitwise operations. See
+  // ECMA-262 9.5: ToInt32. Exits with 'result' holding the zero-extended
+  // answer.
   V8_REG_CLOBBERS(lr)
-  void TruncateDoubleToI(Isolate* isolate, Zone* zone,
-                         V8_REG_OUT Register result,
-                         DoubleRegister double_input, StubCallMode stub_mode,
-                         LinkRegisterStatus lr_status);
+  void CallDoubleToI(V8_REG_OUT Register result, DoubleRegister double_input,
+                     StubCallMode stub_mode, LinkRegisterStatus lr_status);
 
   V8_REG_CLOBBERS_CALLER_SAVED void Float64Mod(VRegister out, VRegister left,
                                                VRegister right);
@@ -2277,13 +2276,16 @@ class V8_EXPORT_PRIVATE MacroAssembler : public MacroAssemblerBase {
                                                 int num_arguments);
 
   // Convenience function: Same as above, but takes the fid instead.
-  V8_REG_CLOBBERS_CALLER_SAVED void CallRuntime(Runtime::FunctionId fid,
-                                                int num_arguments) {
+  V8_REG_CLOBBERS_CALLER_SAVED
+  V8_ASM_NO_FALLTHROUGH_IF(fid, Runtime::IsNonReturning)
+  void CallRuntime(Runtime::FunctionId fid, int num_arguments) {
     CallRuntime(Runtime::FunctionForId(fid), num_arguments);
   }
 
   // Convenience function: Same as above, but takes the fid instead.
-  V8_REG_CLOBBERS_CALLER_SAVED void CallRuntime(Runtime::FunctionId fid) {
+  V8_REG_CLOBBERS_CALLER_SAVED
+  V8_ASM_NO_FALLTHROUGH_IF(fid, Runtime::IsNonReturning)
+  void CallRuntime(Runtime::FunctionId fid) {
     const Runtime::Function* function = Runtime::FunctionForId(fid);
     CallRuntime(function, function->nargs);
   }
@@ -2456,9 +2458,9 @@ class V8_EXPORT_PRIVATE MacroAssembler : public MacroAssemblerBase {
   //
   // This function also stores the new frame information in the top frame, so
   // that the new frame becomes the current frame.
-  V8_REG_CLOBBERS(lr)
-  void EnterExitFrame(V8_REG_SCRATCH const Register& scratch, int extra_space,
-                      StackFrame::Type frame_type);
+  V8_ASM_ENTER_EXIT_FRAME V8_REG_CLOBBERS(lr) void EnterExitFrame(
+      V8_REG_SCRATCH const Register& scratch, int extra_space,
+      StackFrame::Type frame_type);
 
   // Leave the current exit frame, after a C function has returned to generated
   // (JavaScript) code.
@@ -2466,9 +2468,9 @@ class V8_EXPORT_PRIVATE MacroAssembler : public MacroAssemblerBase {
   // This effectively unwinds the operation of EnterExitFrame:
   //  * The frame information is removed from the top frame.
   //  * The exit frame is dropped.
-  V8_REG_IMPLICIT_OUT(lr)
-  void LeaveExitFrame(V8_REG_SCRATCH const Register& scratch,
-                      V8_REG_SCRATCH const Register& scratch2);
+  V8_ASM_LEAVE_EXIT_FRAME V8_REG_IMPLICIT_OUT(lr) void LeaveExitFrame(
+      V8_REG_SCRATCH const Register& scratch,
+      V8_REG_SCRATCH const Register& scratch2);
 
   // Load the global proxy from the current context.
   void LoadGlobalProxy(V8_REG_OUT Register dst);

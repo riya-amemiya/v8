@@ -27,6 +27,16 @@ namespace v8 {
 namespace internal {
 namespace maglev {
 
+namespace {
+
+// Uint32 values in [0, INT32_MAX] truncate to Int32 losslessly.
+bool IsInt32BoundedUint32(const ValueNode* node) {
+  return node->is_uint32() &&
+         Range(0, INT32_MAX).contains(node->GetStaticRange());
+}
+
+}  // namespace
+
 #define TRACE_UNTAGGING(...)                               \
   do {                                                     \
     if (V8_UNLIKELY(v8_flags.trace_maglev_phi_untagging && \
@@ -196,8 +206,11 @@ MaglevPhiRepresentationSelector::ProcessPhi(Phi* node) {
       // If we want to untag {node}, then we'll drop the conversion and use its
       // input instead.
       ValueNode* unwrapped_conv_input = input->input(0).node()->UnwrapAliases();
-      input_reprs.Add(
-          unwrapped_conv_input->properties().value_representation());
+      ValueRepresentation input_repr =
+          IsInt32BoundedUint32(unwrapped_conv_input)
+              ? ValueRepresentation::kInt32
+              : unwrapped_conv_input->properties().value_representation();
+      input_reprs.Add(input_repr);
       untagging_kinds[i] = UntaggingKind::kConversion;
     } else {
       if (Phi* input_phi = input->TryCast<Phi>()) {
@@ -376,8 +389,10 @@ MaglevPhiRepresentationSelector::ProcessPhi(Phi* node) {
       UseRepresentationSet());
 
   // The rules for untagging are that we can only widen input representations,
-  // i.e. promote Int32 -> Float64 -> HoleyFloat64. We cannot convert from Int32
-  // to Uint32 and vise versa, but both can be converted to Float64.
+  // i.e. promote Int32 -> Float64 -> HoleyFloat64. Unbounded Uint32 inputs
+  // cannot convert losslessly to Int32 (bounded Uint32 inputs whose static
+  // range fits in Int32 were already classified as Int32 above), but both
+  // Int32 and Uint32 can be converted to Float64.
   //
   // Inputs can always be used as more generic uses, and tighter uses always
   // block more generic inputs. So, we can find the minimum generic use and
@@ -809,7 +824,9 @@ void MaglevPhiRepresentationSelector::UntagConversionInput(
     TRACE_UNTAGGING(TRACE_INPUT_LABEL << ": Bypassing conversion");
     new_input = bypassed_input;
   } else {
-    Opcode conv_opcode = GetOpcodeForConversion(from_repr, repr, truncating);
+    bool is_truncating = truncating || (repr == ValueRepresentation::kInt32 &&
+                                        IsInt32BoundedUint32(bypassed_input));
+    Opcode conv_opcode = GetOpcodeForConversion(from_repr, repr, is_truncating);
     switch (conv_opcode) {
       case Opcode::kChangeInt32ToFloat64: {
         new_input = GetReplacementForPhiInputConversion<ChangeInt32ToFloat64>(
@@ -894,8 +911,11 @@ void MaglevPhiRepresentationSelector::UntagBackedgePhiInput(
 
   DCHECK_EQ(input_phi->value_representation(), ValueRepresentation::kTagged);
 
-  eager_deopt_frame_ =
-      phi->merge_state()->AsLoopHeader()->backedge_deopt_frame();
+  BasicBlock* backedge = phi->predecessor_at(input_index);
+  eager_deopt_frame_ = &backedge->control_node()
+                            ->Cast<JumpLoop>()
+                            ->eager_deopt_info()
+                            ->top_frame();
   switch (repr) {
     case ValueRepresentation::kInt32: {
       if (NodeTypeIs(phi->type(), NodeType::kSmi)) {
@@ -906,12 +926,12 @@ void MaglevPhiRepresentationSelector::UntagBackedgePhiInput(
         // that an UnsafeSmiUntag should be enough.
         phi->change_input(
             input_index, AddNewNodeNoInputConversionAtBlockEnd<CheckedSmiUntag>(
-                             phi->predecessor_at(input_index), {input_phi}));
+                             backedge, {input_phi}));
       } else {
         phi->change_input(
             input_index,
             AddNewNodeNoInputConversionAtBlockEnd<CheckedNumberToInt32>(
-                phi->predecessor_at(input_index), {input_phi}));
+                backedge, {input_phi}));
       }
       break;
     }
@@ -919,15 +939,14 @@ void MaglevPhiRepresentationSelector::UntagBackedgePhiInput(
       phi->change_input(
           input_index,
           AddNewNodeNoInputConversionAtBlockEnd<CheckedNumberToFloat64>(
-              phi->predecessor_at(input_index), {input_phi}));
+              backedge, {input_phi}));
       break;
     }
     case ValueRepresentation::kHoleyFloat64: {
-      phi->change_input(input_index,
-                        AddNewNodeNoInputConversionAtBlockEnd<
-                            CheckedNumberOrOddballToHoleyFloat64>(
-                            phi->predecessor_at(input_index), {input_phi},
-                            NodeType::kNumberOrUndefined));
+      phi->change_input(input_index, AddNewNodeNoInputConversionAtBlockEnd<
+                                         CheckedNumberOrOddballToHoleyFloat64>(
+                                         backedge, {input_phi},
+                                         NodeType::kNumberOrUndefined));
       break;
     }
     case ValueRepresentation::kTagged:
@@ -1385,6 +1404,21 @@ ProcessResult MaglevPhiRepresentationSelector::UpdateNodePhiInput(
 ProcessResult MaglevPhiRepresentationSelector::UpdateNodePhiInput(
     AssumeType* node, Phi* phi, int input_index, const ProcessingState* state) {
   DCHECK_EQ(input_index, 0);
+  if (!phi->is_tagged()) {
+    // Untagging erases Smi vs. HeapNumber representation (a HeapNumber value
+    // can later canonicalize to a Smi on re-tagging), so any tagged-era type
+    // admitting HeapNumber must also admit Smi.
+    // TODO(496266449): Remove once `kTagged` is split into `kTaggedSigned` and
+    // `kTaggedPointer` and Smi vs. HeapNumber is moved out of NodeType.
+    NodeType asserted = node->asserted_type();
+    if (NodeTypeCanBe(asserted, NodeType::kHeapNumber)) {
+      asserted = UnionType(asserted, NodeType::kSmi);
+      if (NodeTypeIs(phi->GetStaticType(graph_->broker()), asserted)) {
+        return ProcessResult::kRemove;
+      }
+      node->set_asserted_type(asserted);
+    }
+  }
   return ProcessResult::kContinue;
 }
 
@@ -1497,11 +1531,11 @@ ProcessResult MaglevPhiRepresentationSelector::UpdateNodePhiInputForToBoolean(
   DCHECK_EQ(input_index, 0);
   switch (phi->value_representation()) {
     case ValueRepresentation::kInt32:
-      node->template OverwriteWith<Int32ToBoolean>()->set_flip(flip);
+      node->template OverwriteWith<Int32ToBoolean>(flip);
       return ProcessResult::kContinue;
 
     case ValueRepresentation::kFloat64:
-      node->template OverwriteWith<Float64ToBoolean>()->set_flip(flip);
+      node->template OverwriteWith<Float64ToBoolean>(flip);
       return ProcessResult::kContinue;
 
     case ValueRepresentation::kHoleyFloat64: {
@@ -1511,8 +1545,9 @@ ProcessResult MaglevPhiRepresentationSelector::UpdateNodePhiInputForToBoolean(
       ValueNode* input =
           AddNewNodeNoInputConversion<UnsafeHoleyFloat64ToFloat64>(
               reducer_.current_block(), BasicBlockPosition::Start(), {phi});
-      node->template OverwriteWith<Float64ToBoolean>()->set_flip(flip);
-      node->change_input(0, input);
+      Float64ToBoolean* new_node =
+          node->template OverwriteWith<Float64ToBoolean>(flip);
+      new_node->change_input(0, input);
       return ProcessResult::kContinue;
     }
 

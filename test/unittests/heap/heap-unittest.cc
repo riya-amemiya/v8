@@ -62,7 +62,6 @@
 #include "src/heap/marking-barrier.h"
 #include "src/heap/marking-state-inl.h"
 #include "src/heap/memory-reducer.h"
-#include "src/heap/minor-mark-sweep.h"
 #include "src/heap/mutable-page.h"
 #include "src/heap/remembered-set-inl.h"
 #include "src/heap/remembered-set.h"
@@ -112,8 +111,6 @@ namespace internal {
 using HeapTest = TestWithHeapInternalsAndContext;
 
 TEST(Heap, GenerationSizesFromHeapSize) {
-  if (v8_flags.minor_ms) return;
-
   struct GenerationLimit {
     size_t heap_size;
     size_t expected_young_size;
@@ -229,8 +226,8 @@ TEST_F(HeapTest, LimitsComputationBoundariesConstruction) {
 }
 
 TEST_F(HeapTest, InitialOldGenerationAllocationLimit) {
-  if (v8_flags.initial_old_space_size != 0 || v8_flags.initial_heap_size != 0 ||
-      v8_flags.preconfigured_old_space_size != 0 ||
+  if (v8_flags.min_old_space_size != 0 ||
+      v8_flags.initial_old_space_size != 0 || v8_flags.initial_heap_size != 0 ||
       v8_flags.max_old_space_size != 0 || v8_flags.max_heap_size != 0) {
     return;
   }
@@ -283,11 +280,11 @@ TEST_F(HeapTest, InitialOldGenerationAllocationLimit) {
     isolate->Dispose();
   }
 
-  // Explicit --preconfigured-old-space-size overrides constraints without
-  // setting a minimum.
+  // Explicit --initial-old-space-size overrides constraints and
+  // --initial-heap-size without setting a minimum.
   {
-    FlagScope<size_t> preconfigured_old_space(
-        &v8_flags.preconfigured_old_space_size, 20);
+    FlagScope<size_t> initial_heap(&v8_flags.initial_heap_size, 80);
+    FlagScope<size_t> initial_old_space(&v8_flags.initial_old_space_size, 20);
     v8::Isolate::CreateParams create_params;
     create_params.array_buffer_allocator = array_buffer_allocator.get();
     create_params.constraints.set_max_old_generation_size_in_bytes(256 * MB);
@@ -301,12 +298,63 @@ TEST_F(HeapTest, InitialOldGenerationAllocationLimit) {
     isolate->Dispose();
   }
 
-  // Explicit --initial-old-space-size overrides both --preconfigured-old-space-
-  // size and constraints, and sets minimum.
+  // Explicit --initial-heap-size sets the initial limit without setting a
+  // minimum.
+  if (v8_flags.min_semi_space_size == 0 && v8_flags.max_semi_space_size == 0) {
+    FlagScope<size_t> initial_heap(&v8_flags.initial_heap_size, 128);
+    v8::Isolate::CreateParams create_params;
+    create_params.array_buffer_allocator = array_buffer_allocator.get();
+    create_params.constraints.set_max_old_generation_size_in_bytes(256 * MB);
+    create_params.constraints.set_initial_old_generation_size_in_bytes(10 * MB);
+    v8::Isolate* isolate = v8::Isolate::New(create_params);
+    Heap* heap = reinterpret_cast<Isolate*>(isolate)->heap();
+    if (heap->limits()->using_initial_limit()) {
+      EXPECT_GT(heap->OldGenerationAllocationLimitForTesting(), 10u * MB);
+      EXPECT_LE(heap->OldGenerationAllocationLimitForTesting(), 128u * MB);
+    }
+    EXPECT_EQ(0u, heap->limits()->min_old_generation_size());
+    isolate->Dispose();
+  }
+
+  // Explicit --min-old-space-size sets minimum without shrinking the default
+  // initial limit when smaller than 32 MB.
   {
-    FlagScope<size_t> preconfigured_old_space(
-        &v8_flags.preconfigured_old_space_size, 20);
+    FlagScope<size_t> min_old_space(&v8_flags.min_old_space_size, 20);
+    v8::Isolate::CreateParams create_params;
+    create_params.array_buffer_allocator = array_buffer_allocator.get();
+    create_params.constraints.set_max_old_generation_size_in_bytes(256 * MB);
+    v8::Isolate* isolate = v8::Isolate::New(create_params);
+    Heap* heap = reinterpret_cast<Isolate*>(isolate)->heap();
+    if (heap->limits()->using_initial_limit()) {
+      EXPECT_EQ(32u * MB, heap->OldGenerationAllocationLimitForTesting());
+    }
+    EXPECT_EQ(20u * MB, heap->limits()->min_old_generation_size());
+    isolate->Dispose();
+  }
+
+  // Explicit --min-old-space-size and --initial-old-space-size work
+  // independently when initial >= min.
+  {
+    FlagScope<size_t> min_old_space(&v8_flags.min_old_space_size, 20);
     FlagScope<size_t> initial_old_space(&v8_flags.initial_old_space_size, 64);
+    v8::Isolate::CreateParams create_params;
+    create_params.array_buffer_allocator = array_buffer_allocator.get();
+    create_params.constraints.set_max_old_generation_size_in_bytes(256 * MB);
+    create_params.constraints.set_initial_old_generation_size_in_bytes(48 * MB);
+    v8::Isolate* isolate = v8::Isolate::New(create_params);
+    Heap* heap = reinterpret_cast<Isolate*>(isolate)->heap();
+    if (heap->limits()->using_initial_limit()) {
+      EXPECT_EQ(64u * MB, heap->OldGenerationAllocationLimitForTesting());
+    }
+    EXPECT_EQ(20u * MB, heap->limits()->min_old_generation_size());
+    isolate->Dispose();
+  }
+
+  // Explicit --min-old-space-size clamps the initial limit up when larger than
+  // --initial-old-space-size and constraints.
+  {
+    FlagScope<size_t> min_old_space(&v8_flags.min_old_space_size, 64);
+    FlagScope<size_t> initial_old_space(&v8_flags.initial_old_space_size, 20);
     v8::Isolate::CreateParams create_params;
     create_params.array_buffer_allocator = array_buffer_allocator.get();
     create_params.constraints.set_max_old_generation_size_in_bytes(256 * MB);
@@ -354,7 +402,6 @@ TEST_F(HeapTest, ExpectedGenerationLimitsForPhysicalMemory) {
     uint64_t physical_memory;
     uint64_t scavenger;
     uint64_t scavenger_android;
-    uint64_t minor_ms;
   };
 
   static constexpr uint64_t kMB = static_cast<uint64_t>(MB);
@@ -362,19 +409,13 @@ TEST_F(HeapTest, ExpectedGenerationLimitsForPhysicalMemory) {
 
   // Expected young generation limits.
   std::vector<YoungLimit> young_limits = {
-      {512 * kMB, 4 * kMB, 2 * kMB, 32 * kMB},
-      {1 * kGB, 8 * kMB, 2 * kMB, 64 * kMB},
-      {1536 * kMB, 16 * kMB, 4 * kMB, 72 * kMB},
-      {2 * kGB, 16 * kMB, 4 * kMB, 72 * kMB},
-      {3 * kGB, 32 * kMB, 8 * kMB, 72 * kMB},
-      {4 * kGB, 32 * kMB, 8 * kMB, 72 * kMB},
-      {6 * kGB, 32 * kMB, 8 * kMB, 72 * kMB},
-      {8 * kGB - 1, 32 * kMB, 8 * kMB, 72 * kMB},
-      {8 * kGB, 32 * kMB, 32 * kMB, 72 * kMB},
-      {15 * kGB - 1, 32 * kMB, 32 * kMB, 72 * kMB},
-      {15 * kGB, 32 * kMB, 32 * kMB, 72 * kMB},
-      {16 * kGB, 32 * kMB, 32 * kMB, 72 * kMB},
-      {32 * kGB, 32 * kMB, 32 * kMB, 72 * kMB},
+      {512 * kMB, 4 * kMB, 2 * kMB},   {1 * kGB, 8 * kMB, 2 * kMB},
+      {1536 * kMB, 16 * kMB, 4 * kMB}, {2 * kGB, 16 * kMB, 4 * kMB},
+      {3 * kGB, 32 * kMB, 8 * kMB},    {4 * kGB, 32 * kMB, 8 * kMB},
+      {6 * kGB, 32 * kMB, 8 * kMB},    {8 * kGB - 1, 32 * kMB, 8 * kMB},
+      {8 * kGB, 32 * kMB, 32 * kMB},   {15 * kGB - 1, 32 * kMB, 32 * kMB},
+      {15 * kGB, 32 * kMB, 32 * kMB},  {16 * kGB, 32 * kMB, 32 * kMB},
+      {32 * kGB, 32 * kMB, 32 * kMB},
   };
 
   // Expected old generation limits.
@@ -427,12 +468,9 @@ TEST_F(HeapTest, ExpectedGenerationLimitsForPhysicalMemory) {
 #if V8_OS_ANDROID
     // Android enforces 8MB limit on semi-space size unless high-end android
     // mode is enabled.
-    const uint64_t expected_young = v8_flags.minor_ms
-                                        ? young_limit.minor_ms
-                                        : young_limit.scavenger_android;
+    const uint64_t expected_young = young_limit.scavenger_android;
 #else
-    const uint64_t expected_young =
-        v8_flags.minor_ms ? young_limit.minor_ms : young_limit.scavenger;
+    const uint64_t expected_young = young_limit.scavenger;
 #endif
 
     auto [actual_old, actual_young] =
@@ -628,59 +666,7 @@ TEST_F(HeapTest, HeapLayout) {
 
 namespace {
 void ShrinkNewSpace(NewSpace* new_space) {
-  if (!v8_flags.minor_ms) {
-    new_space->heap()->ReduceNewSpaceSizeForTesting();
-    return;
-  }
-  // MinorMS shrinks the space as part of sweeping. Here we fake a GC cycle, in
-  // which we just shrink without marking or sweeping.
-  PagedNewSpace* paged_new_space = PagedNewSpace::From(new_space);
-  Heap* heap = paged_new_space->heap();
-  heap->EnsureSweepingCompleted(
-      Heap::SweepingForcedFinalizationMode::kUnifiedHeap,
-      CompleteSweepingReason::kTesting);
-  GCTracer* tracer = heap->tracer();
-  tracer->StartObservablePause(base::TimeTicks::Now());
-  tracer->StartCycle(GarbageCollector::MARK_COMPACTOR,
-                     GarbageCollectionReason::kTesting, "heap unittest",
-                     GCTracer::MarkingType::kAtomic);
-  tracer->StartAtomicPause();
-  paged_new_space->StartShrinking(paged_new_space->MinimumCapacity());
-  for (auto it = paged_new_space->begin();
-       it != paged_new_space->end() &&
-       (paged_new_space->ShouldReleaseEmptyPage());) {
-    NormalPage* page = *it++;
-    if (page->allocated_bytes() == 0) {
-      paged_new_space->paged_space()->RemovePageFromSpace(page);
-      heap->memory_allocator()->Free(MemoryAllocator::FreeMode::kImmediately,
-                                     page);
-    } else {
-      // The number of live bytes should be zero, because at this point we're
-      // after a GC.
-      DCHECK_EQ(0, page->live_bytes());
-      // We set it to the number of allocated bytes, because FinishShrinking
-      // below expects that all pages have been swept and those that remain
-      // contain live bytes.
-      page->SetLiveBytes(page->allocated_bytes());
-    }
-  }
-  paged_new_space->FinishShrinking();
-  for (NormalPage* page : *paged_new_space) {
-    // We reset the number of live bytes to zero, as is expected after a GC.
-    page->SetLiveBytes(0);
-  }
-  tracer->StopAtomicPause();
-  tracer->StopObservablePause(GarbageCollector::MARK_COMPACTOR,
-                              base::TimeTicks::Now());
-  cppgc::internal::StatsCollector* stats_collector =
-      CppHeap::From(heap->cpp_heap())->stats_collector();
-  stats_collector->NotifyMarkingStarted(
-      cppgc::internal::CollectionType::kMajor,
-      cppgc::Heap::MarkingType::kAtomic,
-      cppgc::internal::MarkingConfig::IsForcedGC::kNotForced);
-  stats_collector->NotifyMarkingCompleted(0);
-  stats_collector->NotifySweepingCompleted(cppgc::Heap::SweepingType::kAtomic);
-  tracer->NotifyFullSweepingCompletedAndStopCycleIfFinished();
+  new_space->heap()->ReduceNewSpaceSizeForTesting();
 }
 }  // namespace
 
@@ -732,13 +718,7 @@ TEST_F(HeapTest, GrowAndShrinkNewSpace) {
   old_capacity = new_space->TotalCapacity();
   ShrinkNewSpace(new_space);
   new_capacity = new_space->TotalCapacity();
-  if (v8_flags.minor_ms) {
-    // Shrinking may not be able to remove any pages if all contain live
-    // objects.
-    CHECK_GE(old_capacity, new_capacity);
-  } else {
-    CHECK_EQ(new_capacity, new_space->MinimumCapacity());
-  }
+  CHECK_EQ(new_capacity, new_space->MinimumCapacity());
 
   // Consecutive shrinking should not affect space capacity.
   old_capacity = new_space->TotalCapacity();
@@ -840,16 +820,6 @@ TEST_F(HeapTest, RememberedSet_InsertOnPromotingObjectToOld) {
 
   // Create a young object and age it one generation inside the new space.
   IndirectHandle<FixedArray> arr = factory->NewFixedArray(1);
-  std::vector<Handle<FixedArray>> handles;
-  if (v8_flags.minor_ms) {
-    NewSpace* new_space = heap->new_space();
-    CHECK_NE(new_space->TotalCapacity(), new_space->MaximumCapacity());
-    // Fill current pages to force MinorMS to promote them.
-    SimulateFullSpace(new_space, &handles);
-    SafepointScope scope(isolate(), kGlobalSafepointForSharedSpaceIsolate);
-    // New empty pages should remain in new space.
-    GrowNewSpaceToMaximumCapacity();
-  }
   InvokeMinorGC();
   CHECK(HeapLayout::InYoungGeneration(*arr));
 
@@ -872,11 +842,7 @@ TEST_F(HeapTest, RememberedSet_InsertOnPromotingObjectToOld) {
 
   EXPECT_TRUE(heap->InOldSpace(*arr));
   EXPECT_TRUE(HeapLayout::InYoungGeneration(arr->get(0)));
-  if (v8_flags.minor_ms) {
-    EXPECT_EQ(1u, GetRememberedSetSize<OLD_TO_NEW_BACKGROUND>(isolate(), *arr));
-  } else {
-    EXPECT_EQ(1u, GetRememberedSetSize<OLD_TO_NEW>(isolate(), *arr));
-  }
+  EXPECT_EQ(1u, GetRememberedSetSize<OLD_TO_NEW>(isolate(), *arr));
 }
 
 namespace {
@@ -930,7 +896,6 @@ TEST_F(HeapTest, Regress978156) {
 TEST_F(HeapTest, SemiSpaceNewSpaceGrowsDuringFullGCIncrementalMarking) {
   if (!v8_flags.incremental_marking) return;
   if (v8_flags.single_generation) return;
-  if (v8_flags.minor_ms) return;
   ManualGCScope manual_gc_scope(isolate());
 
   HandleScope handle_scope(isolate());
@@ -1147,7 +1112,6 @@ TEST_F(
     HeapTest,
     ConservativePinningScavengerDoesntMoveObjectReachableFromStackNoPromotion) {
   if (v8_flags.single_generation) return;
-  if (v8_flags.minor_ms) return;
   if (v8_flags.scavenger_chaos_mode) return;
   v8_flags.scavenger_conservative_object_pinning.Set(true);
   v8_flags.scavenger_precise_object_pinning.Set(false);
@@ -1183,7 +1147,6 @@ TEST_F(
 TEST_F(HeapTest,
        ConservativePinningScavengerDoesntMoveObjectReachableFromStack) {
   if (v8_flags.single_generation) return;
-  if (v8_flags.minor_ms) return;
   v8_flags.scavenger_conservative_object_pinning.Set(true);
   v8_flags.scavenger_precise_object_pinning.Set(false);
   v8_flags.scavenger_promote_quarantined_pages.Set(true);
@@ -1211,7 +1174,6 @@ TEST_F(HeapTest,
 
 TEST_F(HeapTest, ConservativePinningScavengerObjectWithSelfReference) {
   if (v8_flags.single_generation) return;
-  if (v8_flags.minor_ms) return;
   v8_flags.scavenger_conservative_object_pinning.Set(true);
   ManualGCScope manual_gc_scope(isolate());
 
@@ -1230,7 +1192,6 @@ TEST_F(HeapTest, ConservativePinningScavengerObjectWithSelfReference) {
 TEST_F(HeapTest,
        PrecisePinningScavengerDoesntMoveObjectReachableFromHandlesNoPromotion) {
   if (v8_flags.single_generation) return;
-  if (v8_flags.minor_ms) return;
   v8_flags.scavenger_precise_object_pinning.Set(true);
   v8_flags.scavenger_conservative_object_pinning.Set(false);
   v8_flags.scavenger_promote_quarantined_pages.Set(false);
@@ -1253,7 +1214,6 @@ TEST_F(HeapTest,
 
 TEST_F(HeapTest, PrecisePinningScavengerDoesntMoveObjectReachableFromHandles) {
   if (v8_flags.single_generation) return;
-  if (v8_flags.minor_ms) return;
   v8_flags.scavenger_precise_object_pinning.Set(true);
   v8_flags.scavenger_conservative_object_pinning.Set(false);
   v8_flags.scavenger_promote_quarantined_pages.Set(true);
@@ -1327,7 +1287,6 @@ TEST_F(
     HeapTest,
     ConservativePinningScopeScavengeDoesntMoveObjectReachableFromStackNoPromotion) {  // NOLINT(whitespace/line_length)
   if (v8_flags.single_generation) return;
-  if (v8_flags.minor_ms) return;
   v8_flags.scavenger_conservative_object_pinning.Set(false);
   v8_flags.scavenger_precise_object_pinning.Set(false);
   v8_flags.scavenger_promote_quarantined_pages.Set(false);
@@ -1354,7 +1313,6 @@ TEST_F(
 TEST_F(HeapTest,
        ConservativePinningScopeScavengeDoesntMoveObjectReachableFromStack) {
   if (v8_flags.single_generation) return;
-  if (v8_flags.minor_ms) return;
   v8_flags.scavenger_conservative_object_pinning.Set(false);
   v8_flags.scavenger_precise_object_pinning.Set(false);
   v8_flags.scavenger_promote_quarantined_pages.Set(true);
@@ -1410,7 +1368,6 @@ TEST_F(HeapTest,
 
 TEST_F(HeapTest, ScavengerDoesntStrongifyWeakGlobals) {
   if (v8_flags.single_generation) return;
-  if (v8_flags.minor_ms) return;
   v8_flags.scavenger_conservative_object_pinning.Set(false);
   v8_flags.scavenger_precise_object_pinning.Set(false);
   ManualGCScope manual_gc_scope(isolate());
@@ -1475,7 +1432,6 @@ void ConservativePinningScopeScavengeRetainsObjectReachableFromStack(
 TEST_F(HeapTest,
        ConservativePinningScopeScavengeRetainsObjectReachableFromStack) {
   if (v8_flags.single_generation) return;
-  if (v8_flags.minor_ms) return;
   ConservativePinningScopeScavengeRetainsObjectReachableFromStack(
       this, AllocationType::kYoung, [this](Tagged<String> object) {
         EXPECT_TRUE(HeapLayout::InYoungGeneration(object));
@@ -1548,7 +1504,7 @@ TEST_F(HeapTest, ReportStatsAsCrashKeys) {
                sizeof(stats.last_few_messages) - 1);
   stats.last_few_messages[sizeof(stats.last_few_messages) - 1] = '\0';
 
-  heap()->ReportStatsAsCrashKeys(stats);
+  Heap::ReportStatsAsCrashKeys(stats);
   auto remaining_keys = crash_key_store.KeyNames();
 
   auto formatted_size = [](ByteSize size) {
@@ -1561,7 +1517,6 @@ TEST_F(HeapTest, ReportStatsAsCrashKeys) {
     } else {
       return absl::StrFormat("%zuB", bytes);
     }
-
   };
 
   const std::vector<std::pair<std::string, ByteSize>>
@@ -6467,7 +6422,6 @@ TEST_F(HeapTest, Regress618958) {
 }
 
 TEST_F(HeapTest, YoungGenerationLargeObjectAllocationScavenge) {
-  if (v8_flags.minor_ms) return;
   ManualGCScope manual_gc_scope(i_isolate());
   v8::HandleScope scope(v8_isolate());
   Isolate* isolate = i_isolate();
@@ -6497,7 +6451,6 @@ TEST_F(HeapTest, YoungGenerationLargeObjectAllocationScavenge) {
 }
 
 TEST_F(HeapTest, YoungGenerationLargeObjectAllocationMarkCompact) {
-  if (v8_flags.minor_ms) return;
   ManualGCScope manual_gc_scope(i_isolate());
   v8::HandleScope scope(v8_isolate());
   Isolate* isolate = i_isolate();
@@ -6527,7 +6480,6 @@ TEST_F(HeapTest, YoungGenerationLargeObjectAllocationMarkCompact) {
 }
 
 TEST_F(HeapTest, YoungGenerationLargeObjectAllocationReleaseScavenger) {
-  if (v8_flags.minor_ms) return;
   v8::HandleScope scope(v8_isolate());
   Isolate* isolate = i_isolate();
   if (!isolate->serializer_enabled()) return;
@@ -7263,7 +7215,7 @@ TEST_F(HeapTest, CodeLargeObjectSpace) {
     heap->CreateFillerObjectAt(obj.address(), size_in_bytes);
   }
 
-  EXPECT_TRUE(HeapLayout::InAnyLargeSpace(obj));
+  EXPECT_TRUE(TrustedHeapLayout::InAnyLargeSpace(obj));
   heap->RemoveHeapObjectAllocationTracker(&allocation_tracker);
 }
 
@@ -7301,7 +7253,7 @@ TEST_F(TestWithPlatform, CodeLargeObjectSpace64k) {
       heap->CreateFillerObjectAt(obj.address(), size_in_bytes);
     }
 
-    EXPECT_FALSE(HeapLayout::InAnyLargeSpace(obj));
+    EXPECT_FALSE(TrustedHeapLayout::InAnyLargeSpace(obj));
     heap->RemoveHeapObjectAllocationTracker(&allocation_tracker);
   }
 
@@ -7325,7 +7277,7 @@ TEST_F(TestWithPlatform, CodeLargeObjectSpace64k) {
       heap->CreateFillerObjectAt(obj.address(), size_in_bytes);
     }
 
-    EXPECT_TRUE(HeapLayout::InAnyLargeSpace(obj));
+    EXPECT_TRUE(TrustedHeapLayout::InAnyLargeSpace(obj));
     heap->RemoveHeapObjectAllocationTracker(&allocation_tracker);
   }
 
@@ -7683,8 +7635,7 @@ TEST_F(HeapTest, ScavengerShortcutFlatConsToThinString) {
   // Identical pre-GC references must always relocate to the same HeapObject.
   EXPECT_EQ(slots->get(0), slots->get(2));
 
-  if (!v8_flags.minor_ms && !v8_flags.sticky_mark_bits &&
-      !v8_flags.stress_scavenger_conservative_object_pinning) {
+  if (!v8_flags.stress_scavenger_conservative_object_pinning) {
     for (int i = 0; i < 3; ++i) {
       EXPECT_EQ(slots->get(i), *canonical);
       EXPECT_FALSE(IsThinString(slots->get(i)));

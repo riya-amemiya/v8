@@ -505,10 +505,6 @@ void HeapObject::HeapObjectPrint(std::ostream& os) {
     case UNCACHED_EXTERNAL_ONE_BYTE_STRING_TYPE:
     case SHARED_SEQ_TWO_BYTE_STRING_TYPE:
     case SHARED_SEQ_ONE_BYTE_STRING_TYPE:
-    case SHARED_EXTERNAL_TWO_BYTE_STRING_TYPE:
-    case SHARED_EXTERNAL_ONE_BYTE_STRING_TYPE:
-    case SHARED_UNCACHED_EXTERNAL_TWO_BYTE_STRING_TYPE:
-    case SHARED_UNCACHED_EXTERNAL_ONE_BYTE_STRING_TYPE:
     case JS_LAST_DUMMY_API_OBJECT_TYPE:
       // TODO(all): Handle these types too.
       os << "UNKNOWN TYPE " << map()->instance_type();
@@ -963,12 +959,7 @@ void JSGeneratorObject::JSGeneratorObjectPrint(std::ostream& os) {
   os << "\n - function: " << Brief(function());
   os << "\n - context: " << Brief(context());
   os << "\n - receiver: " << Brief(receiver());
-  if (is_executing() || is_closed()) {
-    os << "\n - input: " << Brief(input_or_debug_pos());
-  } else {
-    DCHECK(is_suspended());
-    os << "\n - debug pos: " << Brief(input_or_debug_pos());
-  }
+  os << "\n - input: " << Brief(input());
   const char* mode = "(invalid)";
   switch (static_cast<ResumeMode>(resume_mode())) {
     case kNext:
@@ -998,29 +989,35 @@ void JSGeneratorObject::JSGeneratorObjectPrint(std::ostream& os) {
   if (is_suspended()) {
     DisallowGarbageCollection no_gc;
     Tagged<SharedFunctionInfo> fun_info = function()->shared();
-    if (fun_info->HasSourceCode()) {
-      Tagged<Script> script = Cast<Script>(fun_info->script());
-      Tagged<String> script_name = IsString(script->name())
-                                       ? Cast<String>(script->name())
-                                       : GetReadOnlyRoots().empty_string();
-
-      os << "\n - source position: ";
-      // Can't collect source positions here if not available as that would
-      // allocate memory.
-      Isolate* isolate = Isolate::Current();
-      if (fun_info->HasBytecodeArray() &&
-          fun_info->GetBytecodeArray(isolate)->HasSourcePositionTable()) {
-        os << source_position();
-        os << " (";
-        script_name->PrintUC16(os);
-        Script::PositionInfo info;
-        script->GetPositionInfo(source_position(), &info);
-        os << ", line " << info.line + 1;
-        os << ", column " << info.column + 1;
-      } else {
-        os << kUnavailableString;
+    Isolate* isolate = Isolate::Current();
+    if (fun_info->HasBytecodeArray()) {
+      Tagged<BytecodeArray> bytecode = fun_info->GetBytecodeArray(isolate);
+      int offset = code_offset(bytecode);
+      os << "\n - code offset: " << offset;
+      if (fun_info->HasSourceCode()) {
+        Tagged<Script> script = Cast<Script>(fun_info->script());
+        Tagged<String> script_name = IsString(script->name())
+                                         ? Cast<String>(script->name())
+                                         : GetReadOnlyRoots().empty_string();
+        // Can't collect source positions here if not available as that would
+        // allocate memory.
+        os << "\n - source position: ";
+        if (bytecode->HasSourcePositionTable()) {
+          int pos = bytecode->SourcePosition(offset);
+          os << pos;
+          os << " (";
+          script_name->PrintUC16(os);
+          Script::PositionInfo info;
+          script->GetPositionInfo(pos, &info);
+          os << ", line " << info.line + 1;
+          os << ", column " << info.column + 1;
+          os << ")";
+        } else {
+          os << kUnavailableString;
+        }
       }
-      os << ")";
+    } else if (fun_info->HasSourceCode()) {
+      os << "\n - source position: " << kUnavailableString;
     }
   }
   os << "\n - register file: " << Brief(parameters_and_registers());
@@ -3574,11 +3571,12 @@ void WasmImportData::WasmImportDataPrint(std::ostream& os) {
   PrintHeader(os, "WasmImportData");
   os << "\n - native_context: " << Brief(native_context());
   os << "\n - callable: " << Brief(callable());
-  os << "\n - importing_instance_data: ";
   if (has_importing_instance_data()) {
-    os << Brief(importing_instance_data());
+    os << "\n - importing_instance_data: " << Brief(importing_instance_data());
+  } else if (has_wrapper_handle()) {
+    os << "\n - wrapper_handle: " << Brief(wrapper_handle());
   } else {
-    os << "<empty>";
+    os << "\n - importing_instance_data: <empty>";
   }
   os << "\n - suspend: " << static_cast<int>(suspend());
   os << "\n - wrapper_budget: " << wrapper_budget()->value();
@@ -3616,6 +3614,7 @@ void WasmCapiFunctionData::WasmCapiFunctionDataPrint(std::ostream& os) {
   PrintHeader(os, "WasmCapiFunctionData");
   WasmFunctionDataPrint(os);
   os << "\n - embedder_data: " << Brief(embedder_data());
+  os << "\n - callback: " << AsHex::Address(callback());
   os << "\n";
 }
 

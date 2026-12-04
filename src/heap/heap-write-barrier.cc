@@ -52,11 +52,15 @@ void WriteBarrier::MarkingSlowFromCode(Isolate* isolate,
                                        Tagged<HeapObject> host,
                                        MaybeObjectSlot slot,
                                        Tagged<MaybeObject> value) {
-  // Although generated code filters out Smis before calling the write barrier,
-  // `MarkingFromCode` and `SharedMarkingFromCode` reload `*slot` from memory,
-  // which may have been concurrently overwritten with a Smi on shared objects.
+  // Although generated code filters out Smis and read-only objects before
+  // calling the write barrier, `MarkingFromCode` and `SharedMarkingFromCode`
+  // reload `*slot` from memory, which may have been concurrently overwritten
+  // on shared objects.
   Tagged<HeapObject> value_heap_object;
   if (!value.GetHeapObject(&value_heap_object)) {
+    return;
+  }
+  if (HeapLayout::InReadOnlySpace(value_heap_object)) {
     return;
   }
   // This barrier is called from generated code.
@@ -98,16 +102,14 @@ void WriteBarrier::MarkingSlowFromCppHeapWrappable(
 #endif  // V8_COMPRESS_POINTERS
 
   if (object) {
-    CppHeap::From(heap->cpp_heap())->WriteBarrier(object);
+    heap->cpp_heap()->WriteBarrier(object);
   }
 }
 
 // static
 void WriteBarrier::GenerationalBarrierForCppHeapPointerSlow(
     Heap* heap, Tagged<CppHeapPointerWrapperObjectT> host, void* value) {
-  auto* cpp_heap = heap->cpp_heap();
-  v8::internal::CppHeap::From(cpp_heap)->RememberCrossHeapReferenceIfNeeded(
-      host, value);
+  heap->cpp_heap()->RememberCrossHeapReferenceIfNeeded(host, value);
 }
 
 void WriteBarrier::MarkingSlow(Tagged<InstructionStream> host,
@@ -263,10 +265,10 @@ int WriteBarrier::MarkingFromCode(Isolate* isolate, Address raw_host,
                                   Address raw_slot) {
   Tagged<HeapObject> host = Cast<HeapObject>(Tagged<Object>(raw_host));
   MaybeObjectSlot slot(raw_slot);
-  Address value = (*slot).ptr();
+  Address value = slot.Relaxed_Load().ptr();
 
 #ifdef V8_MAP_PACKING
-  if (slot.address() == host.address()) {
+  if (slot.address() == host.address() && MapWord::IsPacked(value)) {
     // Clear metadata bits and fix object tag.
     value = (value & ~Internals::kMapWordMetadataMask &
              ~Internals::kMapWordXorMask) |
@@ -294,7 +296,8 @@ int WriteBarrier::MarkingFromCode(Isolate* isolate, Address raw_host,
   return 0;
 }
 
-int WriteBarrier::TrustedPointerMarkingFromCode(Address raw_host,
+int WriteBarrier::TrustedPointerMarkingFromCode(Isolate* isolate,
+                                                Address raw_host,
                                                 Address raw_slot,
                                                 Address raw_tag) {
   Tagged<HeapObject> host = Cast<HeapObject>(Tagged<Object>(raw_host));
@@ -302,17 +305,16 @@ int WriteBarrier::TrustedPointerMarkingFromCode(Address raw_host,
   DCHECK(IsValidTrustedPointerTag(tag));
   TrustedPointerSlot slot(raw_slot, tag);
 
-  Isolate* isolate = Isolate::Current();
 #if DEBUG
   DCHECK(!HeapLayout::InWritableSharedSpace(host));
-  DCHECK(IsAnyMarking(isolate));
+  DCHECK(IsMajorMarking(isolate));
+  DCHECK_EQ(isolate->main_thread_local_heap()->marking_barrier(),
+            LocalHeap::Current()->marking_barrier());
   DCHECK(IsExposedTrustedObject(slot.load(isolate)));
 #endif
 
-  if (IsMajorMarking(isolate)) {
-    isolate->main_thread_local_heap()->marking_barrier()->Write(isolate, host,
-                                                                slot);
-  }
+  isolate->main_thread_local_heap()->marking_barrier()->Write(isolate, host,
+                                                              slot);
   // Called by WriteBarrierCodeStubAssembler, which doesn't accept void type
   return 0;
 }
@@ -321,8 +323,16 @@ int WriteBarrier::SharedMarkingFromCode(Isolate* isolate, Address raw_host,
                                         Address raw_slot) {
   Tagged<HeapObject> host = Cast<HeapObject>(Tagged<Object>(raw_host));
   MaybeObjectSlot slot(raw_slot);
-  Address raw_value = (*slot).ptr();
-  Tagged<MaybeObject> value(raw_value);
+  Address value = slot.Relaxed_Load().ptr();
+
+#ifdef V8_MAP_PACKING
+  if (slot.address() == host.address() && MapWord::IsPacked(value)) {
+    // Clear metadata bits and fix object tag.
+    value = (value & ~Internals::kMapWordMetadataMask &
+             ~Internals::kMapWordXorMask) |
+            (uint64_t)kHeapObjectTag;
+  }
+#endif
 
   DCHECK(HeapLayout::InWritableSharedSpace(host));
   // The shared marking barrier will only be reached from client isolates (=
@@ -364,15 +374,13 @@ int WriteBarrier::SharedFromCode(Isolate* isolate, Address raw_host,
 
 // static
 bool WriteBarrier::PageFlagsAreConsistent(Tagged<HeapObject> object) {
-  if (!v8_flags.sticky_mark_bits) {
-    BasePage* metadata = BasePage::FromHeapObject(Isolate::Current(), object);
-    MemoryChunk* chunk = MemoryChunk::FromHeapObject(object);
-    AllocationSpace identity = metadata->owner()->identity();
+  BasePage* metadata = BasePage::FromHeapObject(Isolate::Current(), object);
+  MemoryChunk* chunk = MemoryChunk::FromHeapObject(object);
+  AllocationSpace identity = metadata->owner()->identity();
 
-    // Generation consistency.
-    CHECK_EQ(identity == NEW_SPACE || identity == NEW_LO_SPACE,
-             chunk->InYoungGeneration());
-  }
+  // Generation consistency.
+  CHECK_EQ(identity == NEW_SPACE || identity == NEW_LO_SPACE,
+           chunk->InYoungGeneration());
   return true;
 }
 
@@ -413,13 +421,6 @@ void WriteBarrier::CombinedGenerationalAndSharedEphemeronBarrierSlow(
     DCHECK(!HeapLayout::InWritableSharedSpace(table));
     SharedHeapBarrierSlow(isolate, table, slot);
   }
-}
-
-// static
-void WriteBarrier::CombinedGenerationalAndSharedBarrierSlow(
-    Tagged<HeapObject> object, Address slot, Tagged<HeapObject> value) {
-  CombinedGenerationalAndSharedBarrierSlow(LocalHeap::Current(), object, slot,
-                                           value);
 }
 
 // static
@@ -526,12 +527,12 @@ void ForRangeImpl(Heap* heap, MemoryChunk* source_chunk,
     // residing on uninteresting pages.
     Tagged_t compressed_page;
     if (kModeMask == kDoGenerationalOrShared) {
-      Tagged_t tagged_value = *slot.location();
+      Tagged_t tagged_value = slot.Relaxed_Load_Raw();
       if (HAS_SMI_TAG(tagged_value)) continue;
       compressed_page = tagged_value & kPageMask;
       if (compressed_page == cached_uninteresting_page) {
 #if DEBUG
-        typename TSlot::TObject value = *slot;
+        typename TSlot::TObject value = slot.Relaxed_Load();
         Tagged<HeapObject> value_heap_object;
         if (value.GetHeapObject(&value_heap_object)) {
           CHECK(!HeapLayout::InYoungGeneration(value_heap_object));
@@ -543,7 +544,7 @@ void ForRangeImpl(Heap* heap, MemoryChunk* source_chunk,
       // Fall through to decompressing the pointer and fetching its actual
       // page header flags.
     }
-    typename TSlot::TObject value = *slot;
+    typename TSlot::TObject value = slot.Relaxed_Load();
     Tagged<HeapObject> value_heap_object;
     if (!value.GetHeapObject(&value_heap_object)) continue;
 

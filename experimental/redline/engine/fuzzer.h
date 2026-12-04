@@ -122,8 +122,10 @@ struct FuzzerStats {
 };
 
 // The timeout of a minimizer probe for a program that runs in
-// exec_time_us (FuzzConfig::probe_timeout_*).
-uint64_t MinimizerProbeTimeout(const FuzzConfig& config, uint64_t exec_time_us);
+// exec_time_us (FuzzConfig::probe_timeout_*), capped at `max_timeout_us` when
+// positive or `config.target.timeout_us`.
+uint64_t MinimizerProbeTimeout(const FuzzConfig& config, uint64_t exec_time_us,
+                               uint64_t max_timeout_us = 0);
 // The timeout of the next minimizer probe after the minimizer kept a
 // reduction whose probe ran in accepted_exec_us. The result is between
 // probe_timeout_min_ms and first_timeout_us
@@ -161,6 +163,14 @@ std::string EscapeCommentLine(std::string_view text);
 // The comment lines at the top of a saved corpus file: the lineage, and the
 // d8 flags of the program after kRedlineFlagsPrefix (engine/importer.h).
 std::string CorpusFileHeader(const Program& program);
+
+// True if `source` calls a runtime native that changes isolate state across
+// scripts (`target.respawn_after_isolate_mutation`).
+bool CallsIsolateMutatingNative(std::string_view source);
+
+// True if `output` reports a memory or trap-handler exhaustion error during
+// import.
+bool IsImportOomError(std::string_view output);
 
 // The candidates of the swarm mask draw (core/swarm.h): the weights of the
 // strategies, the core generators and the structural mutators. Returns false
@@ -293,6 +303,7 @@ struct PendingCommit {
   CheckedCandidate candidate;
   std::vector<CommitCredit> credits;
   int merges = 0;
+  uint64_t timeout_us = 0;
 };
 
 // The limits of a merge (FuzzConfig::max_coalesce_*).

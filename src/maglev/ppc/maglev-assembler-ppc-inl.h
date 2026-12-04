@@ -887,6 +887,10 @@ inline void MaglevAssembler::ToUint8Clamped(Register result,
   fcmpu(value, value);
   // Set to 0 if NaN.
   bunordered(min);
+  // Set to 0 if value <= 0.
+  MacroAssembler::LoadDoubleLiteral(scratch, base::Double(0.0));
+  fcmpu(value, scratch);
+  JumpIf(le, min);
   MacroAssembler::LoadDoubleLiteral(scratch, base::Double(255.0));
   fcmpu(value, scratch);
   JumpIf(ge, max);
@@ -1627,11 +1631,18 @@ inline Condition MaglevAssembler::FunctionEntryStackCheck(
   LoadStackLimit(interrupt_stack_limit, StackLimitKind::kInterruptStackLimit);
 
   Register stack_cmp_reg = sp;
-  if (stack_check_offset > kStackLimitSlackForDeoptimizationInBytes) {
+  Label underflow;
+  const bool has_offset =
+      stack_check_offset > kStackLimitSlackForDeoptimizationInBytes;
+  if (has_offset) {
     stack_cmp_reg = temps.AcquireScratch();
-    AddS64(stack_cmp_reg, sp, Operand(-stack_check_offset));
+    SubS64(stack_cmp_reg, sp, Operand(stack_check_offset), LeaveOE, SetRC);
+    blt(&underflow);
   }
   CmpU64(stack_cmp_reg, interrupt_stack_limit);
+  if (has_offset) {
+    bind(&underflow);
+  }
   return ge;
 }
 

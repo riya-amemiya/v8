@@ -28,12 +28,14 @@
 #include "src/execution/isolate-inl.h"
 #include "src/execution/isolate-utils-inl.h"
 #include "src/execution/isolate-utils.h"
+#include "src/execution/messages.h"
 #include "src/execution/microtask-queue.h"
 #include "src/execution/protectors-inl.h"
 #include "src/heap/factory-inl.h"
 #include "src/heap/heap-inl.h"
 #include "src/heap/local-factory-inl.h"
 #include "src/heap/read-only-heap.h"
+#include "src/interpreter/bytecode-array-iterator.h"
 #include "src/logging/counters.h"
 #include "src/logging/log.h"
 #include "src/objects/allocation-site-inl.h"
@@ -1076,7 +1078,7 @@ MaybeHandle<Object> Object::OrdinaryHasInstance(Isolate* isolate,
   if (IsJSBoundFunction(*callable)) {
     // Since there is a mutual recursion here, we might run out of stack
     // space for long chains of bound functions.
-    STACK_CHECK(isolate, MaybeHandle<Object>());
+    STACK_CHECK(isolate);
     DirectHandle<JSCallable> bound_callable(
         Cast<JSBoundFunction>(callable)->bound_target_function(), isolate);
     return Object::InstanceOf(isolate, object, bound_callable);
@@ -1118,8 +1120,8 @@ MaybeHandle<Object> Object::InstanceOf(Isolate* isolate,
   DirectHandle<Object> inst_of_handler;
   ASSIGN_RETURN_ON_EXCEPTION(
       isolate, inst_of_handler,
-      Object::GetMethod(isolate, Cast<JSReceiver>(callable),
-                        isolate->factory()->has_instance_symbol()));
+      JSReceiver::GetMethod(isolate, Cast<JSReceiver>(callable),
+                            isolate->factory()->has_instance_symbol()));
   if (!IsUndefined(*inst_of_handler)) {
     // Call the {inst_of_handler} on the {callable}.
     DirectHandle<Object> result;
@@ -1144,13 +1146,15 @@ MaybeHandle<Object> Object::InstanceOf(Isolate* isolate,
   return result;
 }
 
-// static
-MaybeDirectHandle<Object> Object::GetMethod(Isolate* isolate,
-                                            DirectHandle<JSReceiver> receiver,
-                                            DirectHandle<Name> name) {
-  Handle<Object> func;
+namespace {
+
+MaybeDirectHandle<Object> GetMethodImpl(Isolate* isolate,
+                                        DirectHandle<JSAny> receiver,
+                                        DirectHandle<Name> name) {
+  DCHECK(!IsNullOrUndefined(*receiver));
+  DirectHandle<Object> func;
   ASSIGN_RETURN_ON_EXCEPTION(isolate, func,
-                             JSReceiver::GetProperty(isolate, receiver, name));
+                             Object::GetProperty(isolate, receiver, name));
   if (IsNullOrUndefined(*func)) {
     return isolate->factory()->undefined_value();
   }
@@ -1159,6 +1163,28 @@ MaybeDirectHandle<Object> Object::GetMethod(Isolate* isolate,
                                           func, name, receiver));
   }
   return func;
+}
+
+}  // namespace
+
+// static
+MaybeDirectHandle<Object> Object::GetMethod(Isolate* isolate,
+                                            DirectHandle<JSAny> receiver,
+                                            DirectHandle<Name> name) {
+  if (IsNullOrUndefined(*receiver)) {
+    // Object::GetProperty aborts in LookupIterator::GetRootForNonJSReceiver()
+    // on null/undefined instead of throwing.
+    ErrorUtils::ThrowLoadFromNullOrUndefined(isolate, receiver, name);
+    return MaybeDirectHandle<Object>();
+  }
+  return GetMethodImpl(isolate, receiver, name);
+}
+
+// static
+MaybeDirectHandle<Object> JSReceiver::GetMethod(
+    Isolate* isolate, DirectHandle<JSReceiver> receiver,
+    DirectHandle<Name> name) {
+  return GetMethodImpl(isolate, receiver, name);
 }
 
 namespace {
@@ -1413,7 +1439,7 @@ MaybeHandle<JSAny> JSProxy::GetProperty(Isolate* isolate,
   *was_found = true;
 
   DCHECK(!name->IsAnyPrivate());
-  STACK_CHECK(isolate, kNullMaybeHandle);
+  STACK_CHECK(isolate);
   DirectHandle<Name> trap_name = isolate->factory()->get_string();
   // 1. Assert: IsPropertyKey(P) is true.
   // 2. Let handler be the value of the [[ProxyHandler]] internal slot of O.
@@ -1430,7 +1456,7 @@ MaybeHandle<JSAny> JSProxy::GetProperty(Isolate* isolate,
   DirectHandle<Object> trap;
   ASSIGN_RETURN_ON_EXCEPTION(
       isolate, trap,
-      Object::GetMethod(isolate, Cast<JSReceiver>(handler), trap_name));
+      JSReceiver::GetMethod(isolate, Cast<JSReceiver>(handler), trap_name));
   // 7. If trap is undefined, then
   if (IsUndefined(*trap)) {
     // 7.a Return target.[[Get]](P, Receiver).
@@ -1540,7 +1566,7 @@ MaybeDirectHandle<JSPrototype> JSProxy::GetPrototype(
   Isolate* isolate = Isolate::Current();
   DirectHandle<String> trap_name = isolate->factory()->getPrototypeOf_string();
 
-  STACK_CHECK(isolate, {});
+  STACK_CHECK(isolate);
 
   // 1. Let handler be the value of the [[ProxyHandler]] internal slot.
   // 2. If handler is null, throw a TypeError exception.
@@ -1555,8 +1581,8 @@ MaybeDirectHandle<JSPrototype> JSProxy::GetPrototype(
 
   // 5. Let trap be ? GetMethod(handler, "getPrototypeOf").
   DirectHandle<Object> trap;
-  ASSIGN_RETURN_ON_EXCEPTION(isolate, trap,
-                             Object::GetMethod(isolate, handler, trap_name));
+  ASSIGN_RETURN_ON_EXCEPTION(
+      isolate, trap, JSReceiver::GetMethod(isolate, handler, trap_name));
   // 6. If trap is undefined, then return target.[[GetPrototypeOf]]().
   if (IsUndefined(*trap)) {
     return JSReceiver::GetPrototype(isolate, target);
@@ -3078,7 +3104,7 @@ Maybe<bool> JSProxy::IsArray(DirectHandle<JSProxy> proxy) {
 Maybe<bool> JSProxy::HasProperty(Isolate* isolate, DirectHandle<JSProxy> proxy,
                                  DirectHandle<Name> name) {
   DCHECK(!name->IsAnyPrivate());
-  STACK_CHECK(isolate, Nothing<bool>());
+  STACK_CHECK(isolate);
   // 1. (Assert)
   // 2. Let handler be the value of the [[ProxyHandler]] internal slot of O.
   DirectHandle<Object> handler(proxy->handler(), isolate);
@@ -3095,8 +3121,8 @@ Maybe<bool> JSProxy::HasProperty(Isolate* isolate, DirectHandle<JSProxy> proxy,
   DirectHandle<Object> trap;
   ASSIGN_RETURN_ON_EXCEPTION(
       isolate, trap,
-      Object::GetMethod(isolate, Cast<JSReceiver>(handler),
-                        isolate->factory()->has_string()));
+      JSReceiver::GetMethod(isolate, Cast<JSReceiver>(handler),
+                            isolate->factory()->has_string()));
   // 7. If trap is undefined, then
   if (IsUndefined(*trap)) {
     // 7a. Return target.[[HasProperty]](P).
@@ -3153,7 +3179,7 @@ Maybe<bool> JSProxy::SetProperty(DirectHandle<JSProxy> proxy,
                                  Maybe<ShouldThrow> should_throw) {
   DCHECK(!name->IsAnyPrivate());
   Isolate* isolate = Isolate::Current();
-  STACK_CHECK(isolate, Nothing<bool>());
+  STACK_CHECK(isolate);
   Factory* factory = isolate->factory();
   DirectHandle<String> trap_name = factory->set_string();
 
@@ -3166,8 +3192,8 @@ Maybe<bool> JSProxy::SetProperty(DirectHandle<JSProxy> proxy,
   DirectHandle<JSReceiver> handler(Cast<JSReceiver>(proxy->handler()), isolate);
 
   DirectHandle<Object> trap;
-  ASSIGN_RETURN_ON_EXCEPTION(isolate, trap,
-                             Object::GetMethod(isolate, handler, trap_name));
+  ASSIGN_RETURN_ON_EXCEPTION(
+      isolate, trap, JSReceiver::GetMethod(isolate, handler, trap_name));
   if (IsUndefined(*trap)) {
     PropertyKey key(isolate, name);
     LookupIterator it(isolate, receiver, key, target);
@@ -3203,7 +3229,7 @@ Maybe<bool> JSProxy::DeletePropertyOrElement(DirectHandle<JSProxy> proxy,
   ShouldThrow should_throw =
       is_sloppy(language_mode) ? kDontThrow : kThrowOnError;
   Isolate* isolate = Isolate::Current();
-  STACK_CHECK(isolate, Nothing<bool>());
+  STACK_CHECK(isolate);
   Factory* factory = isolate->factory();
   DirectHandle<String> trap_name = factory->deleteProperty_string();
 
@@ -3216,8 +3242,8 @@ Maybe<bool> JSProxy::DeletePropertyOrElement(DirectHandle<JSProxy> proxy,
   DirectHandle<JSReceiver> handler(Cast<JSReceiver>(proxy->handler()), isolate);
 
   DirectHandle<Object> trap;
-  ASSIGN_RETURN_ON_EXCEPTION(isolate, trap,
-                             Object::GetMethod(isolate, handler, trap_name));
+  ASSIGN_RETURN_ON_EXCEPTION(
+      isolate, trap, JSReceiver::GetMethod(isolate, handler, trap_name));
   if (IsUndefined(*trap)) {
     return JSReceiver::DeletePropertyOrElement(isolate, target, name,
                                                language_mode);
@@ -3507,7 +3533,7 @@ Maybe<bool> JSProxy::DefineOwnProperty(Isolate* isolate,
                                        DirectHandle<Object> key,
                                        PropertyDescriptor* desc,
                                        Maybe<ShouldThrow> should_throw) {
-  STACK_CHECK(isolate, Nothing<bool>());
+  STACK_CHECK(isolate);
   if (IsSymbol(*key) && Cast<Symbol>(key)->IsPrivateInternal()) {
     return JSProxy::SetPrivateSymbol(isolate, proxy, Cast<Symbol>(key), desc,
                                      should_throw);
@@ -3530,7 +3556,7 @@ Maybe<bool> JSProxy::DefineOwnProperty(Isolate* isolate,
   DirectHandle<Object> trap;
   ASSIGN_RETURN_ON_EXCEPTION(
       isolate, trap,
-      Object::GetMethod(isolate, Cast<JSReceiver>(handler), trap_name));
+      JSReceiver::GetMethod(isolate, Cast<JSReceiver>(handler), trap_name));
   // 7. If trap is undefined, then:
   if (IsUndefined(*trap)) {
     // 7a. Return target.[[DefineOwnProperty]](P, Desc).
@@ -3679,7 +3705,7 @@ Maybe<bool> JSProxy::GetOwnPropertyDescriptor(Isolate* isolate,
                                               DirectHandle<Name> name,
                                               PropertyDescriptor* desc) {
   DCHECK(!name->IsAnyPrivate());
-  STACK_CHECK(isolate, Nothing<bool>());
+  STACK_CHECK(isolate);
 
   DirectHandle<String> trap_name =
       isolate->factory()->getOwnPropertyDescriptor_string();
@@ -3699,7 +3725,7 @@ Maybe<bool> JSProxy::GetOwnPropertyDescriptor(Isolate* isolate,
   DirectHandle<Object> trap;
   ASSIGN_RETURN_ON_EXCEPTION(
       isolate, trap,
-      Object::GetMethod(isolate, Cast<JSReceiver>(handler), trap_name));
+      JSReceiver::GetMethod(isolate, Cast<JSReceiver>(handler), trap_name));
   // 7. If trap is undefined, then
   if (IsUndefined(*trap)) {
     // 7a. Return target.[[GetOwnProperty]](P).
@@ -3801,7 +3827,7 @@ Maybe<bool> JSProxy::GetOwnPropertyDescriptor(Isolate* isolate,
 Maybe<bool> JSProxy::PreventExtensions(DirectHandle<JSProxy> proxy,
                                        ShouldThrow should_throw) {
   Isolate* isolate = Isolate::Current();
-  STACK_CHECK(isolate, Nothing<bool>());
+  STACK_CHECK(isolate);
   Factory* factory = isolate->factory();
   DirectHandle<String> trap_name = factory->preventExtensions_string();
 
@@ -3814,8 +3840,8 @@ Maybe<bool> JSProxy::PreventExtensions(DirectHandle<JSProxy> proxy,
   DirectHandle<JSReceiver> handler(Cast<JSReceiver>(proxy->handler()), isolate);
 
   DirectHandle<Object> trap;
-  ASSIGN_RETURN_ON_EXCEPTION(isolate, trap,
-                             Object::GetMethod(isolate, handler, trap_name));
+  ASSIGN_RETURN_ON_EXCEPTION(
+      isolate, trap, JSReceiver::GetMethod(isolate, handler, trap_name));
   if (IsUndefined(*trap)) {
     return JSReceiver::PreventExtensions(isolate, target, should_throw);
   }
@@ -3844,7 +3870,7 @@ Maybe<bool> JSProxy::PreventExtensions(DirectHandle<JSProxy> proxy,
 
 Maybe<bool> JSProxy::IsExtensible(DirectHandle<JSProxy> proxy) {
   Isolate* isolate = Isolate::Current();
-  STACK_CHECK(isolate, Nothing<bool>());
+  STACK_CHECK(isolate);
   Factory* factory = isolate->factory();
   DirectHandle<String> trap_name = factory->isExtensible_string();
 
@@ -3857,8 +3883,8 @@ Maybe<bool> JSProxy::IsExtensible(DirectHandle<JSProxy> proxy) {
   DirectHandle<JSReceiver> handler(Cast<JSReceiver>(proxy->handler()), isolate);
 
   DirectHandle<Object> trap;
-  ASSIGN_RETURN_ON_EXCEPTION(isolate, trap,
-                             Object::GetMethod(isolate, handler, trap_name));
+  ASSIGN_RETURN_ON_EXCEPTION(
+      isolate, trap, JSReceiver::GetMethod(isolate, handler, trap_name));
   if (IsUndefined(*trap)) {
     return JSReceiver::IsExtensible(isolate, target);
   }
@@ -4595,7 +4621,7 @@ Maybe<bool> JSProxy::SetPrototype(Isolate* isolate, DirectHandle<JSProxy> proxy,
                                   DirectHandle<JSPrototype> value,
                                   bool from_javascript,
                                   ShouldThrow should_throw) {
-  STACK_CHECK(isolate, Nothing<bool>());
+  STACK_CHECK(isolate);
   DirectHandle<Name> trap_name = isolate->factory()->setPrototypeOf_string();
   // 1. Assert: Either Type(V) is Object or Type(V) is Null.
   DCHECK(IsJSReceiver(*value) || IsNull(*value));
@@ -4614,7 +4640,7 @@ Maybe<bool> JSProxy::SetPrototype(Isolate* isolate, DirectHandle<JSProxy> proxy,
   DirectHandle<Object> trap;
   ASSIGN_RETURN_ON_EXCEPTION(
       isolate, trap,
-      Object::GetMethod(isolate, Cast<JSReceiver>(handler), trap_name));
+      JSReceiver::GetMethod(isolate, Cast<JSReceiver>(handler), trap_name));
   // 7. If trap is undefined, then return target.[[SetPrototypeOf]]().
   if (IsUndefined(*trap)) {
     return JSReceiver::SetPrototype(isolate, target, value, from_javascript,
@@ -6492,27 +6518,21 @@ bool PropertyCell::CanTransitionTo(PropertyDetails new_details,
 }
 #endif  // DEBUG
 
-int JSGeneratorObject::code_offset() const {
-  DCHECK(IsSmi(input_or_debug_pos()));
-  int code_offset = Smi::ToInt(input_or_debug_pos());
-
-  // The stored bytecode offset is relative to a different base than what
-  // is used in the source position table, hence the subtraction.
-  code_offset -= BytecodeArray::kHeaderSize - kHeapObjectTag;
-  return code_offset;
+int JSGeneratorObject::code_offset(Tagged<BytecodeArray> bytecode) const {
+  int suspend_id = continuation();
+  // Checks is_suspended() without loading continuation() a second time.
+  CHECK_GE(suspend_id, 0);
+  return interpreter::BytecodeArrayIterator::GetGeneratorResumeOffset(
+      bytecode, suspend_id);
 }
 
-int JSGeneratorObject::source_position() const {
-  CHECK(is_suspended());
-  DCHECK(function()->shared()->HasBytecodeArray());
-  Isolate* isolate = Isolate::Current();
-  DCHECK(function()
-             ->shared()
-             ->GetBytecodeArray(isolate)
-             ->HasSourcePositionTable());
-  Tagged<BytecodeArray> bytecode =
-      function()->shared()->GetBytecodeArray(isolate);
-  return bytecode->SourcePosition(code_offset());
+int JSGeneratorObject::source_position(Isolate* isolate) const {
+  DisallowGarbageCollection no_gc;
+  Tagged<SharedFunctionInfo> shared = function()->shared();
+  DCHECK(shared->HasBytecodeArray());
+  Tagged<BytecodeArray> bytecode = shared->GetBytecodeArray(isolate);
+  DCHECK(bytecode->HasSourcePositionTable());
+  return bytecode->SourcePosition(code_offset(bytecode));
 }
 
 // static

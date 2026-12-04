@@ -718,7 +718,7 @@ template <typename IsolateT>
 void EnsureInfosArrayOnScript(DirectHandle<Script> script,
                               ParseInfo* parse_info, IsolateT* isolate) {
   DCHECK(parse_info->flags().is_toplevel());
-  uint32_t script_infos_len = script->infos()->ulength().value();
+  const uint32_t script_infos_len = script->infos()->length().value();
   if (script_infos_len > 0) {
     DCHECK_EQ(script_infos_len,
               static_cast<uint32_t>(parse_info->max_info_id() + 1));
@@ -1474,9 +1474,9 @@ void FinalizeUnoptimizedCompilation(
     compile_state->pending_error_handler()->ReportWarnings(isolate, script);
   }
 
-  bool need_source_positions =
-      v8_flags.stress_lazy_source_positions ||
-      (!flags.collect_source_positions() && isolate->NeedsSourcePositions());
+  bool need_source_positions = v8_flags.stress_lazy_source_positions ||
+                               (!flags.collect_source_positions() &&
+                                isolate->NeedsSourcePositionTables());
 
   for (const auto& finalize_data : finalize_unoptimized_compilation_data_list) {
     DirectHandle<SharedFunctionInfo> shared_info =
@@ -1560,7 +1560,8 @@ void FinalizeUnoptimizedScriptCompilation(
   StressLazy(isolate, script);
 
   script->set_compilation_state(Script::CompilationState::kCompiled);
-  DCHECK_IMPLIES(isolate->NeedsSourcePositions(), script->has_line_ends());
+  DCHECK_IMPLIES(isolate->NeedsSourcePositionsAndLineEnds(),
+                 script->has_line_ends());
 }
 
 void CompileAllWithBaseline(Isolate* isolate,
@@ -2155,13 +2156,19 @@ class ConstantPoolPointerForwarder {
       // We can get an empty scope info (or only the outer scope info) here for
       // a function that is racily getting compiled, which is ok because
       // returning kMissingOwnScopeInfo ensures we will revisit it during
-      // foreground merging.
-      scope_info = Cast<SharedFunctionInfo>(info)->TryGetScopeInfoForMerge();
-      if (scope_info->IsEmpty()) {
+      // foreground merging. Avoid calling SharedFunctionInfo::UniqueIdInScript
+      // / StartPosition here since StartPosition is not thread-safe against
+      // concurrent main-thread lazy compilation.
+      SharedFunctionInfo::MergeScopeInfoKind scope_info_kind =
+          SharedFunctionInfo::MergeScopeInfoKind::kEmpty;
+      scope_info = Cast<SharedFunctionInfo>(info)->TryGetScopeInfoForMerge(
+          &scope_info_kind);
+      if (scope_info_kind == SharedFunctionInfo::MergeScopeInfoKind::kEmpty) {
+        DCHECK(scope_info->IsEmpty());
         return RecordResult::kMissingOwnScopeInfo;
       }
-      if (scope_info->UniqueIdInScript() !=
-          Cast<SharedFunctionInfo>(info)->UniqueIdInScript()) {
+      DCHECK(!scope_info->IsEmpty());
+      if (scope_info_kind == SharedFunctionInfo::MergeScopeInfoKind::kOuter) {
         result = RecordResult::kMissingOwnScopeInfo;
       }
     } else {
@@ -2189,12 +2196,23 @@ class ConstantPoolPointerForwarder {
     return result;
   }
 
-  // Runs the update after the setup functions above specified the work to do.
-  void IterateAndForwardPointers() {
+  // Runs the update during background merging, polling for safepoints between
+  // bytecode arrays.
+  void IterateAndForwardPointersWithSafepoints() {
     DCHECK(HasAnythingToForward());
     for (DirectHandle<BytecodeArray> entry : bytecode_arrays_to_update_) {
       local_heap_->Safepoint();
       DisallowGarbageCollection no_gc;
+      IterateConstantPool(entry->constant_pool());
+    }
+  }
+
+  // Runs the update inside an active foreground DisallowGarbageCollection
+  // scope without polling safepoints.
+  void IterateAndForwardPointers(const DisallowGarbageCollection& no_gc) {
+    USE(no_gc);
+    DCHECK(HasAnythingToForward());
+    for (DirectHandle<BytecodeArray> entry : bytecode_arrays_to_update_) {
       IterateConstantPool(entry->constant_pool());
     }
   }
@@ -2389,14 +2407,14 @@ class ConstantPoolPointerForwarder {
   }
 
   void IterateConstantPool(Tagged<TrustedFixedArray> constant_pool) {
-    uint32_t length = constant_pool->ulength().value();
+    const uint32_t length = constant_pool->length().value();
     for (uint32_t i = 0; i < length; ++i) {
       IterateConstantPoolEntry(constant_pool, i);
     }
   }
 
   void IterateConstantPoolNestedArray(Tagged<FixedArray> nested_array) {
-    uint32_t length = nested_array->ulength().value();
+    const uint32_t length = nested_array->length().value();
     for (uint32_t i = 0; i < length; ++i) {
       IterateConstantPoolEntry(nested_array, i);
     }
@@ -2465,7 +2483,7 @@ void VerifyConstantPoolEntry(Tagged<Object> entry, DirectHandle<Script> script,
     }
   } else if (Is<FixedArray>(entry)) {
     Tagged<FixedArray> nested = Cast<FixedArray>(entry);
-    uint32_t nested_len = nested->ulength().value();
+    const uint32_t nested_len = nested->length().value();
     for (uint32_t idx = 0; idx < nested_len; ++idx) {
       VerifyConstantPoolEntry(nested->get(idx), script, verify_scope_info);
     }
@@ -2498,7 +2516,7 @@ void VerifyCodeMerge(Isolate* isolate, DirectHandle<Script> script) {
       scope_info = scope_info->OuterScopeInfo();
     }
   };
-  uint32_t script_infos_len = script->infos()->ulength().value();
+  const uint32_t script_infos_len = script->infos()->length().value();
   for (uint32_t info_idx = 0; info_idx < script_infos_len; info_idx++) {
     Tagged<ScopeInfo> scope_info;
     if (!script->infos()->get(info_idx).IsWeak()) continue;
@@ -2511,7 +2529,7 @@ void VerifyCodeMerge(Isolate* isolate, DirectHandle<Script> script) {
       if (sfi->HasBytecodeArray()) {
         Tagged<BytecodeArray> bytecode = sfi->GetBytecodeArray(isolate);
         Tagged<TrustedFixedArray> constant_pool = bytecode->constant_pool();
-        uint32_t constant_pool_len = constant_pool->ulength().value();
+        const uint32_t constant_pool_len = constant_pool->length().value();
         for (uint32_t constant_idx = 0; constant_idx < constant_pool_len;
              ++constant_idx) {
           VerifyConstantPoolEntry(constant_pool->get(constant_idx), script,
@@ -2605,8 +2623,8 @@ void BackgroundMergeTask::BeginMergeInBackground(
 
   // Iterate the SFI lists on both Scripts to set up the forwarding table and
   // follow-up worklists for the main thread.
-  uint32_t old_script_infos_len = old_script->infos()->ulength().value();
-  uint32_t new_script_infos_len = new_script->infos()->ulength().value();
+  const uint32_t old_script_infos_len = old_script->infos()->length().value();
+  const uint32_t new_script_infos_len = new_script->infos()->length().value();
   CHECK_EQ(old_script_infos_len, new_script_infos_len);
   for (uint32_t i = 0; i < old_script_infos_len; ++i) {
     MERGE_MODEL_STEP_WITH_SAFEPOINT(BG_INSPECT_SLOT);
@@ -2733,7 +2751,7 @@ void BackgroundMergeTask::BeginMergeInBackground(
       DisallowGarbageCollection no_gc;
       forwarder.UpdateScopeInfo(*new_compiled_data.new_sfi);
     }
-    forwarder.IterateAndForwardPointers();
+    forwarder.IterateAndForwardPointersWithSafepoints();
   }
   persistent_handles_ = local_heap->DetachPersistentHandles();
   state_ = kPendingForegroundWork;
@@ -2754,118 +2772,119 @@ Handle<SharedFunctionInfo> BackgroundMergeTask::CompleteMergeInForeground(
   // need to be updated to point to the cached script's SFI instead. The cached
   // script's SFI's outer scope infos need to be used by the new script's outer
   // SFIs.
-  uint32_t old_script_infos_len = old_script->infos()->ulength().value();
+  const uint32_t old_script_infos_len = old_script->infos()->length().value();
   MERGE_MODEL_STEP_WITH_SAFEPOINT(FG_RESCAN_START);
-  for (uint32_t i = 0; i < old_script_infos_len; ++i) {
+  Handle<SharedFunctionInfo> result;
+  {
+    // Keep the entire foreground merge atomic with respect to GC so weak slots
+    // in old_script->infos() and new_script->infos() cannot be cleared between
+    // scanning, forwarding, and publishing.
     DisallowGarbageCollection no_gc;
-    Tagged<MaybeObject> maybe_old_info = old_script->infos()->get(i);
-    Tagged<MaybeObject> maybe_new_info = new_script->infos()->get(i);
-    if (maybe_new_info == maybe_old_info) continue;
-    if (maybe_new_info.IsSmi()) {
-      DCHECK(maybe_old_info.IsWeak());
-      new_script->infos()->set(i, maybe_old_info);
-      if (!Cast<SharedFunctionInfo>(maybe_old_info.GetHeapObjectAssumeWeak())
-               ->HasScopeInfo()) {
-        continue;
-      }
-    }
-    if (maybe_old_info.IsWeak()) {
-      if (Is<SharedFunctionInfo>(maybe_old_info.GetHeapObjectAssumeWeak())) {
-        MERGE_MODEL_STEP(FG_DETECT_CONCURRENT_SFI);
-        forwarder.set_has_shared_function_info_to_forward();
-      }
-      forwarder.RecordScopeInfos(maybe_old_info);
-    }
-  }
-
-  // If we found anything in the pass before, update the new data that we'll
-  // merge in before actually merging it in.
-  if (forwarder.HasAnythingToForward()) {
-    MERGE_MODEL_STEP_WITH_SAFEPOINT(FG_FORWARD_POINTERS);
-    for (DirectHandle<SharedFunctionInfo> new_sfi : used_new_sfis_) {
-      forwarder.UpdateScopeInfo(*new_sfi);
-      if (new_sfi->HasBytecodeArray()) {
-        forwarder.AddBytecodeArray(new_sfi->GetBytecodeArray(isolate));
-      }
-    }
-    for (const auto& new_compiled_data : new_compiled_data_for_cached_sfis_) {
-      // Unconditionally track the new_compiled_data for updating, even if we
-      // might not use it because old_sfi is already compiled. It's possible
-      // that the old_sfi bytecode is dropped before we decide whether to
-      // actually copy it.
-      Tagged<SharedFunctionInfo> sfi = *new_compiled_data.new_sfi;
-      forwarder.UpdateScopeInfo(sfi);
-      if (new_compiled_data.new_sfi->HasBytecodeArray()) {
-        forwarder.AddBytecodeArray(
-            new_compiled_data.new_sfi->GetBytecodeArray(isolate));
-      }
-    }
-    forwarder.IterateAndForwardPointers();
-  }
-
-  auto compiled_data_it = new_compiled_data_for_cached_sfis_.rbegin();
-
-  // Release the compiled data backwards to make sure that subtrees are always
-  // consistent. Infos in the table are ordered by nesting, so this ensures that
-  // e.g. by the time we release bytecode, its scope infos and sfis are already
-  // in the table as well.
-  // This is important because other background merge tasks as well as
-  // concurrently running optimizing compile jobs might be looking at what we
-  // release here.
-  MERGE_MODEL_STEP_WITH_SAFEPOINT(FG_RELEASE_BACKWARDS_START);
-  for (uint32_t index = 0; index < old_script_infos_len; ++index) {
-    uint32_t i = old_script_infos_len - 1 - index;
-    Tagged<MaybeObject> maybe_old_info = old_script->infos()->get(i);
-    Tagged<MaybeObject> maybe_new_info = new_script->infos()->get(i);
-    if (maybe_new_info == maybe_old_info) {
-      DCHECK_LE(i, kMaxInt);
-      if (compiled_data_it != new_compiled_data_for_cached_sfis_.rend() &&
-          compiled_data_it->cached_sfi->function_literal_id(kRelaxedLoad) >=
-              static_cast<int32_t>(i)) {
-        CHECK_EQ(
-            compiled_data_it->cached_sfi->function_literal_id(kRelaxedLoad), i);
-        Tagged<SharedFunctionInfo> sfi = *compiled_data_it->cached_sfi;
-        if (!sfi->is_compiled() && !sfi->HasDebugInfo(isolate) &&
-            compiled_data_it->new_sfi->is_compiled()) {
-          // Updating existing DebugInfos is not supported; skip merging
-          // compiled data when an uncompiled SFI already has DebugInfo.
-          //
-          // The goal here is to copy every field except script from
-          // new_sfi to cached_sfi. The safest way to do so (including a DCHECK
-          // that no fields were skipped) is to first copy the script from
-          // cached_sfi to new_sfi, and then copy every field using CopyFrom.
-          compiled_data_it->new_sfi->set_script(sfi->script(kAcquireLoad),
-                                                kReleaseStore);
-          MERGE_MODEL_STEP(FG_COPY_FROM);
-          sfi->CopyFrom(*compiled_data_it->new_sfi, isolate);
+    for (uint32_t i = 0; i < old_script_infos_len; ++i) {
+      Tagged<MaybeObject> maybe_old_info = old_script->infos()->get(i);
+      Tagged<MaybeObject> maybe_new_info = new_script->infos()->get(i);
+      if (maybe_new_info == maybe_old_info) continue;
+      if (maybe_new_info.IsSmi()) {
+        DCHECK(maybe_old_info.IsWeak());
+        new_script->infos()->set(i, maybe_old_info);
+        if (!Cast<SharedFunctionInfo>(maybe_old_info.GetHeapObjectAssumeWeak())
+                 ->HasScopeInfo()) {
+          continue;
         }
-        compiled_data_it++;
       }
-    } else if (!maybe_old_info.IsWeak()) {
-      if (maybe_new_info.IsWeak() &&
-          Is<ScopeInfo>(maybe_new_info.GetHeapObjectAssumeWeak())) {
-        // Canonicalize standalone ScopeInfos in case old_script concurrently
-        // allocated a matching ScopeInfo (e.g. via partial eager compile) while
-        // old_script->infos()[i] remained empty.
-        maybe_new_info = MakeWeak(forwarder.UpdateStandaloneScopeInfo(
-            Cast<ScopeInfo>(maybe_new_info.GetHeapObjectAssumeWeak())));
+      if (maybe_old_info.IsWeak()) {
+        if (Is<SharedFunctionInfo>(maybe_old_info.GetHeapObjectAssumeWeak())) {
+          MERGE_MODEL_STEP(FG_DETECT_CONCURRENT_SFI);
+          forwarder.set_has_shared_function_info_to_forward();
+        }
+        forwarder.RecordScopeInfos(maybe_old_info);
       }
-      MERGE_MODEL_STEP(FG_PUBLISH_NEW_SFI);
-      old_script->infos()->set(i, maybe_new_info, kReleaseStore);
     }
-  }
 
-  Tagged<MaybeObject> maybe_toplevel_sfi =
-      old_script->infos()->get(kFunctionLiteralIdTopLevel);
-  CHECK(maybe_toplevel_sfi.IsWeak());
-  Handle<SharedFunctionInfo> result = handle(
-      Cast<SharedFunctionInfo>(maybe_toplevel_sfi.GetHeapObjectAssumeWeak()),
-      isolate);
+    // If we found anything in the pass before, update the new data that we'll
+    // merge in before actually merging it in.
+    if (forwarder.HasAnythingToForward()) {
+      MERGE_MODEL_STEP(FG_FORWARD_POINTERS);
+      for (DirectHandle<SharedFunctionInfo> new_sfi : used_new_sfis_) {
+        forwarder.UpdateScopeInfo(*new_sfi);
+        if (new_sfi->HasBytecodeArray()) {
+          forwarder.AddBytecodeArray(new_sfi->GetBytecodeArray(isolate));
+        }
+      }
+      for (const auto& new_compiled_data : new_compiled_data_for_cached_sfis_) {
+        // Unconditionally track the new_compiled_data for updating, even if we
+        // might not use it because cached_sfi is already compiled, to keep this
+        // decoupled from the CopyFrom eligibility checks below.
+        Tagged<SharedFunctionInfo> sfi = *new_compiled_data.new_sfi;
+        forwarder.UpdateScopeInfo(sfi);
+        if (new_compiled_data.new_sfi->HasBytecodeArray()) {
+          forwarder.AddBytecodeArray(
+              new_compiled_data.new_sfi->GetBytecodeArray(isolate));
+        }
+      }
+      forwarder.IterateAndForwardPointers(no_gc);
+    }
+
+    auto compiled_data_it = new_compiled_data_for_cached_sfis_.rbegin();
+
+    // Release the compiled data backwards to make sure that subtrees are always
+    // consistent. Infos in the table are ordered by nesting, so this ensures
+    // that e.g. by the time we release bytecode, its scope infos and sfis are
+    // already in the table as well.
+    // This is important because other background merge tasks as well as
+    // concurrently running optimizing compile jobs might be looking at what we
+    // release here.
+    MERGE_MODEL_STEP(FG_RELEASE_BACKWARDS_START);
+    for (uint32_t index = 0; index < old_script_infos_len; ++index) {
+      uint32_t i = old_script_infos_len - 1 - index;
+      Tagged<MaybeObject> maybe_old_info = old_script->infos()->get(i);
+      Tagged<MaybeObject> maybe_new_info = new_script->infos()->get(i);
+      if (maybe_new_info == maybe_old_info) {
+        DCHECK_LE(i, kMaxInt);
+        if (compiled_data_it != new_compiled_data_for_cached_sfis_.rend() &&
+            compiled_data_it->cached_sfi->function_literal_id(kRelaxedLoad) >=
+                static_cast<int32_t>(i)) {
+          CHECK_EQ(
+              compiled_data_it->cached_sfi->function_literal_id(kRelaxedLoad),
+              i);
+          Tagged<SharedFunctionInfo> sfi = *compiled_data_it->cached_sfi;
+          if (!sfi->is_compiled() && !sfi->HasDebugInfo(isolate) &&
+              compiled_data_it->new_sfi->is_compiled()) {
+            // Updating existing DebugInfos is not supported; skip merging
+            // compiled data when an uncompiled SFI already has DebugInfo.
+            MERGE_MODEL_STEP(FG_COPY_FROM);
+            sfi->CopyFrom(*compiled_data_it->new_sfi, isolate);
+          }
+          compiled_data_it++;
+        }
+      } else if (!maybe_old_info.IsWeak()) {
+        if (maybe_new_info.IsWeak() &&
+            Is<ScopeInfo>(maybe_new_info.GetHeapObjectAssumeWeak())) {
+          // Canonicalize standalone ScopeInfos in case old_script concurrently
+          // allocated a matching ScopeInfo (e.g. via partial eager compile)
+          // while old_script->infos()[i] remained empty.
+          maybe_new_info = MakeWeak(forwarder.UpdateStandaloneScopeInfo(
+              Cast<ScopeInfo>(maybe_new_info.GetHeapObjectAssumeWeak())));
+        }
+        MERGE_MODEL_STEP(FG_PUBLISH_NEW_SFI);
+        old_script->infos()->set(i, maybe_new_info, kReleaseStore);
+      }
+    }
+
+    Tagged<MaybeObject> maybe_toplevel_sfi =
+        old_script->infos()->get(kFunctionLiteralIdTopLevel);
+    CHECK(maybe_toplevel_sfi.IsWeak());
+    result = handle(
+        Cast<SharedFunctionInfo>(maybe_toplevel_sfi.GetHeapObjectAssumeWeak()),
+        isolate);
+  }
 
   state_ = kDone;
 
-  if (isolate->NeedsSourcePositions()) {
-    Script::InitLineEnds(isolate, old_script);
+  if (isolate->NeedsSourcePositionTables()) {
+    if (isolate->NeedsSourcePositionsAndLineEnds()) {
+      Script::InitLineEnds(isolate, old_script);
+    }
     SharedFunctionInfo::EnsureSourcePositionsAvailable(isolate, result);
   }
 
@@ -2907,7 +2926,7 @@ MaybeHandle<SharedFunctionInfo> BackgroundCompileTask::FinalizeScript(
      Background Compilation related corner cases.
   */
   Tagged<WeakFixedArray> infos = script->infos();
-  uint32_t length = infos->ulength().value();
+  const uint32_t length = infos->length().value();
   bool may_have_parallel_tasks =
       flags_.post_parallel_compile_tasks_for_eager_toplevel() ||
       flags_.post_parallel_compile_tasks_for_lazy();
@@ -3015,6 +3034,7 @@ bool BackgroundCompileTask::FinalizeFunction(
                                  finalize_unoptimized_compilation_data_);
 
   // Move the compiled data from the placeholder SFI back to the real SFI.
+  DCHECK_EQ(input_shared_info->script(), result->script());
   input_shared_info->CopyFrom(*result, isolate);
 
   return true;
@@ -3557,13 +3577,18 @@ MaybeDirectHandle<JSFunction> Compiler::GetFunctionFromEval(
     // If the position is missing, attempt to get the code offset by
     // walking the stack. Do not translate the code offset into source
     // position, but store it as negative value for lazy translation.
+    bool found_js_frame = false;
     DebuggableStackFrameIterator it(isolate);
     if (!it.done() && it.is_javascript()) {
       FrameSummary summary = it.GetTopValidFrame();
-      outer_info =
-          direct_handle(summary.AsJavaScript().function()->shared(), isolate);
-      eval_position = -summary.code_offset();
-    } else {
+      if (summary.IsJavaScript()) {
+        outer_info =
+            direct_handle(summary.AsJavaScript().function()->shared(), isolate);
+        eval_position = -summary.code_offset();
+        found_js_frame = true;
+      }
+    }
+    if (!found_js_frame) {
       eval_position = 0;
       allow_eval_cache = false;
     }
@@ -3696,58 +3721,63 @@ MaybeDirectHandle<JSFunction> Compiler::GetFunctionFromEval(
   return result;
 }
 
-// Check whether embedder allows code generation in this context.
-// (via v8::Isolate::SetModifyCodeGenerationFromStringsCallback)
-bool ModifyCodeGenerationFromStrings(Isolate* isolate,
-                                     DirectHandle<NativeContext> context,
-                                     Handle<i::Object>* source,
-                                     bool is_code_like) {
+// static
+Maybe<bool> Compiler::ModifyCodeGenerationFromStrings(
+    Isolate* isolate, DirectHandle<NativeContext> context,
+    Handle<i::Object>* source, bool is_code_like) {
   DCHECK(isolate->modify_code_gen_callback());
   DCHECK(source);
+  DCHECK(!isolate->has_exception());
+  STACK_CHECK(isolate);
 
   // Callback set. Run it, and use the return value as source, or block
   // execution if it's not set.
-  VMState<EXTERNAL> state(isolate);
-  RCS_SCOPE(isolate, RuntimeCallCounterId::kCodeGenerationFromStringsCallbacks);
-  ModifyCodeGenerationFromStringsResult result =
-      isolate->modify_code_gen_callback()(v8::Utils::ToLocal(context),
-                                          v8::Utils::ToLocal(*source),
-                                          is_code_like);
+  ModifyCodeGenerationFromStringsResult result;
+  {
+    VMState<EXTERNAL> state(isolate);
+    RCS_SCOPE(isolate,
+              RuntimeCallCounterId::kCodeGenerationFromStringsCallbacks);
+    result = isolate->modify_code_gen_callback()(
+        v8::Utils::ToLocal(context), v8::Utils::ToLocal(*source), is_code_like);
+  }
+  // An exception left pending by the callback blocks code generation,
+  // whatever the callback returned.
+  if (isolate->has_exception()) return Nothing<bool>();
+  // A termination requested while the callback ran without running
+  // JavaScript is only flagged on the stack guard.
+  STACK_CHECK(isolate);
   if (result.codegen_allowed && !result.modified_source.IsEmpty()) {
     // Use the new source (which might be the same as the old source).
     *source =
         Utils::OpenHandle(*result.modified_source.ToLocalChecked(), false);
   }
-  return result.codegen_allowed;
+  return Just(result.codegen_allowed);
 }
 
 // Run Embedder-mandated checks before generating code from a string.
 //
-// Returns a string to be used for compilation, or a flag that an object type
-// was encountered that is neither a string, nor something the embedder knows
-// how to handle.
-//
-// Returns: (assuming: std::tie(source, unknown_object))
-// - !source.is_null(): compilation allowed, source contains the source string.
-// - unknown_object is true: compilation allowed, but we don't know how to
-//                           deal with source_object.
-// - source.is_null() && !unknown_object: compilation should be blocked.
-//
-// - !source_is_null() and unknown_object can't be true at the same time.
+// Returns Maybe<{source, unknown_object}>:
+// - {string, false}: compilation allowed with the string.
+// - {null, true}: compilation allowed, but the object is neither a string nor
+//   something the embedder knows how to handle.
+// - {null, false}: compilation blocked.
+// - Nothing: an exception was thrown, by the embedder callback or ToString.
 
 // static
-std::pair<MaybeDirectHandle<String>, bool>
+Maybe<std::pair<MaybeDirectHandle<String>, bool>>
 Compiler::ValidateDynamicCompilationSource(Isolate* isolate,
                                            DirectHandle<NativeContext> context,
                                            Handle<i::Object> original_source,
                                            bool is_code_like) {
+  using Result = std::pair<MaybeDirectHandle<String>, bool>;
+  DCHECK(!isolate->has_exception());
   // Check if the context unconditionally allows code gen from strings.
   // allow_code_gen_from_strings can be many things, so we'll always check
   // against the 'false' literal, so that e.g. undefined and 'true' are treated
   // the same.
   if (!IsFalse(context->allow_code_gen_from_strings()) &&
       IsString(*original_source)) {
-    return {Cast<String>(original_source), false};
+    return Just(Result{Cast<String>(original_source), false});
   }
 
   // Check if the context wants to block or modify this source object.
@@ -3755,28 +3785,36 @@ Compiler::ValidateDynamicCompilationSource(Isolate* isolate,
   // (Let modify_code_gen_callback decide, if it's been set.)
   if (isolate->modify_code_gen_callback()) {
     Handle<i::Object> modified_source = original_source;
+    bool codegen_allowed;
     if (!ModifyCodeGenerationFromStrings(isolate, context, &modified_source,
-                                         is_code_like)) {
-      return {MaybeHandle<String>(), false};
+                                         is_code_like)
+             .To(&codegen_allowed)) {
+      return Nothing<Result>();
+    }
+    if (!codegen_allowed) {
+      return Just(Result{MaybeHandle<String>(), false});
     }
     if (!IsString(*modified_source)) {
-      return {MaybeHandle<String>(), true};
+      return Just(Result{MaybeHandle<String>(), true});
     }
-    return {Cast<String>(modified_source), false};
+    return Just(Result{Cast<String>(modified_source), false});
   }
 
   if (!IsFalse(context->allow_code_gen_from_strings()) &&
       Object::IsCodeLike(*original_source, isolate)) {
     // Codegen is unconditionally allowed, and we're been given a CodeLike
     // object. Stringify.
-    MaybeHandle<String> stringified_source =
-        Object::ToString(isolate, original_source);
-    return {stringified_source, stringified_source.is_null()};
+    DirectHandle<String> stringified_source;
+    if (!Object::ToString(isolate, original_source)
+             .ToHandle(&stringified_source)) {
+      return Nothing<Result>();
+    }
+    return Just(Result{stringified_source, false});
   }
 
   // If unconditional codegen was disabled, and no callback defined, we block
   // strings and allow all other objects.
-  return {MaybeHandle<String>(), !IsString(*original_source)};
+  return Just(Result{MaybeHandle<String>(), !IsString(*original_source)});
 }
 
 // static
@@ -3784,6 +3822,7 @@ MaybeDirectHandle<JSFunction> Compiler::GetFunctionFromValidatedString(
     Isolate* isolate, DirectHandle<NativeContext> native_context,
     MaybeDirectHandle<String> source, ParseRestriction restriction,
     int parameters_end_pos) {
+  DCHECK(!isolate->has_exception());
   // Raise an EvalError if we did not receive a string.
   if (source.is_null()) {
     Handle<Object> error_message =
@@ -3805,10 +3844,12 @@ MaybeDirectHandle<JSFunction> Compiler::GetFunctionFromValidatedString(
 MaybeDirectHandle<JSFunction> Compiler::GetFunctionFromString(
     Isolate* isolate, DirectHandle<NativeContext> context,
     Handle<Object> source, int parameters_end_pos, bool is_code_like) {
-  MaybeDirectHandle<String> validated_source =
-      ValidateDynamicCompilationSource(isolate, context, source, is_code_like)
-          .first;
-  return GetFunctionFromValidatedString(isolate, context, validated_source,
+  std::pair<MaybeDirectHandle<String>, bool> validated;
+  if (!ValidateDynamicCompilationSource(isolate, context, source, is_code_like)
+           .To(&validated)) {
+    return {};
+  }
+  return GetFunctionFromValidatedString(isolate, context, validated.first,
                                         ONLY_SINGLE_FUNCTION_LITERAL,
                                         parameters_end_pos);
 }

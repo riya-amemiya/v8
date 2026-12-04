@@ -45,7 +45,7 @@ var assertEqualsDelta = function(a, b, d) { return Math.abs(a - b) <= d; };
 var assertArrayEquals = function(a, b) { return a && b && a.length === b.length; };
 var assertPropertiesEqual = function(a, b) { return a && b && Object.keys(a).length === Object.keys(b).length; };
 var assertToStringEquals = function(a, b) { return a == String(b); };
-var assertTrue = function(a) { return !!a; };
+function assertTrue(a) { return !!a; }
 var assertFalse = function(a) { return !a; };
 var assertNull = function(a) { return a === null; };
 var assertNotNull = function(a) { return a !== null; };
@@ -134,10 +134,9 @@ var __redline_realm = function(r, g) {
   return o;
 };
 var $262 = __redline_realm(undefined, globalThis);
-var load = __redline_noop;
 var quit = __redline_noop;
 var testRunner = { quit: __redline_noop };
-try { if (typeof d8 === "object" && d8.file) d8.file.execute = __redline_noop; } catch (e) {}
+try { if (typeof d8 === "object" && d8.file) d8.file.execute = __redline_noop; globalThis.load = __redline_noop; } catch (e) {}
 )JS";
 
 // True for a byte that a name of the prelude can have: an ASCII letter, an
@@ -324,7 +323,8 @@ bool EndsItself(const fast::Statement* statement, std::string_view source) {
       source[static_cast<size_t>(statement->end) - 1] == ';') {
     return true;
   }
-  return statement->kind == fast::NodeKind::kTryStatement;
+  return statement->kind == fast::NodeKind::kTryStatement ||
+         statement->kind == fast::NodeKind::kFunctionDeclaration;
 }
 
 // True if `expression` has no effect. Accepted forms are a name, a function
@@ -417,10 +417,13 @@ bool DeclaresNewValue(const fast::Statement* statement,
   return false;
 }
 
-// True if `statement` is a `var` declaration whose initializers have no
-// effect. Such a statement changes no state that a program can read without
-// one of the names.
+// True if `statement` is a named `function` declaration, or a `var`
+// declaration whose initializers have no effect. Such a statement changes no
+// state that a program can read without one of the names.
 bool OnlyGivesValues(const fast::Statement* statement) {
+  if (const auto* fn = statement->As<fast::FunctionDeclaration>()) {
+    return fn->name != nullptr;
+  }
   const auto* declaration = statement->As<fast::VariableDeclaration>();
   if (declaration == nullptr ||
       declaration->declaration_kind != fast::VariableKind::kVar) {
@@ -881,6 +884,27 @@ std::unique_ptr<OnDemandPrelude> MakeOnDemandPrelude(std::string_view prelude) {
   return on_demand;
 }
 
+std::string PrependPrelude(std::string_view prelude, std::string_view program) {
+  if (prelude.empty()) {
+    return std::string(program);
+  }
+  std::string out;
+  if (fast::StartsWithBundleMarker(program)) {
+    constexpr std::string_view kBundleScriptPrefix = "// JS_BUNDLE_SCRIPT\n";
+    out.reserve(kBundleScriptPrefix.size() + prelude.size() + 1 +
+                program.size());
+    out.append(kBundleScriptPrefix).append(prelude);
+    if (prelude.back() != '\n') {
+      out.push_back('\n');
+    }
+    out.append(program);
+    return out;
+  }
+  out.reserve(prelude.size() + 1 + program.size());
+  out.append(prelude).append("\n").append(program);
+  return out;
+}
+
 std::string ScriptWithPrelude(std::string_view prelude,
                               const OnDemandPrelude* on_demand,
                               std::string_view program,
@@ -888,20 +912,17 @@ std::string ScriptWithPrelude(std::string_view prelude,
   if (prelude.empty()) {
     return std::string(program);
   }
-  std::string script;
   if (on_demand == nullptr) {
-    script.reserve(prelude.size() + 1 + program.size());
-    script.append(prelude).append("\n").append(program);
-    return script;
+    return PrependPrelude(prelude, program);
   }
   const OnDemandPrelude::Selection selected = on_demand->Select(program);
-  script.reserve(selected.bytes + 1 + program.size());
-  on_demand->AppendText(selected, &script);
-  script.append("\n").append(program);
+  std::string prelude_text;
+  prelude_text.reserve(selected.bytes);
+  on_demand->AppendText(selected, &prelude_text);
   if (selection != nullptr) {
     *selection = selected;
   }
-  return script;
+  return PrependPrelude(prelude_text, program);
 }
 
 // static
@@ -919,6 +940,42 @@ std::unique_ptr<ScriptTree> ScriptTree::Parse(std::string_view prelude,
     }
     prelude_count = alone->root()->body.size();
   }
+  if (fast::StartsWithBundleMarker(program)) {
+    std::unique_ptr<fast::Tree> alone =
+        fast::Parser::ParseBundle(program, fast::ParseOptions(), &parse_error);
+    if (alone == nullptr) {
+      *error = "the program does not parse: " + parse_error.ToString();
+      return nullptr;
+    }
+    const size_t program_parts = alone->root()->modules.size();
+    std::unique_ptr<ScriptTree> script(new ScriptTree());
+    script->is_bundle_ = true;
+    if (prelude.empty()) {
+      script->tree_ = std::move(alone);
+      return script;
+    }
+    std::string text = PrependPrelude(prelude, program);
+    script->tree_ =
+        fast::Parser::ParseBundle(text, fast::ParseOptions(), &parse_error);
+    if (script->tree_ == nullptr) {
+      *error = "the script does not parse: " + parse_error.ToString();
+      return nullptr;
+    }
+    const auto& mods = script->tree_->root()->modules;
+    if (mods.size() != 1 + program_parts ||
+        mods[0]->part_kind != fast::BundlePartKind::kScript ||
+        mods[0]->body.size() != prelude_count) {
+      *error = "the prelude changed the bundle structure";
+      return nullptr;
+    }
+    fast::Walk(mods[0], [&](fast::Node* node) {
+      script->first_program_id_ =
+          std::max(script->first_program_id_, node->id + 1);
+      return true;
+    });
+    script->prelude_statements_ = prelude_count;
+    return script;
+  }
   std::unique_ptr<fast::Tree> alone =
       fast::Parser::ParseScript(program, fast::ParseOptions(), &parse_error);
   if (alone == nullptr) {
@@ -930,9 +987,7 @@ std::unique_ptr<ScriptTree> ScriptTree::Parse(std::string_view prelude,
   if (prelude.empty()) {
     script->tree_ = std::move(alone);
   } else {
-    std::string text;
-    text.reserve(prelude.size() + 1 + program.size());
-    text.append(prelude).append("\n").append(program);
+    std::string text = PrependPrelude(prelude, program);
     script->tree_ =
         fast::Parser::ParseScript(text, fast::ParseOptions(), &parse_error);
     if (script->tree_ == nullptr) {
@@ -962,6 +1017,16 @@ std::unique_ptr<ScriptTree> ScriptTree::Parse(std::string_view prelude,
 }
 
 size_t ScriptTree::PreludeStatementsNow() const {
+  if (is_bundle_) {
+    const auto& mods = tree_->root()->modules;
+    if (mods.empty() || mods[0]->part_kind != fast::BundlePartKind::kScript ||
+        !FromPrelude(mods[0])) {
+      return 0;
+    }
+    return static_cast<size_t>(std::count_if(
+        mods[0]->body.begin(), mods[0]->body.end(),
+        [this](const fast::Statement* s) { return FromPrelude(s); }));
+  }
   const std::vector<fast::Statement*>& body = tree_->root()->body;
   return static_cast<size_t>(std::count_if(
       body.begin(), body.end(),
@@ -970,6 +1035,20 @@ size_t ScriptTree::PreludeStatementsNow() const {
 
 size_t ScriptTree::ProgramNodes() const {
   size_t nodes = 1;  // the root
+  if (is_bundle_) {
+    for (const fast::BundleModule* mod : tree_->root()->modules) {
+      if (FromPrelude(mod)) {
+        for (const fast::Statement* s : mod->body) {
+          if (!FromPrelude(s)) {
+            nodes += fast::CountNodes(s);
+          }
+        }
+      } else {
+        nodes += fast::CountNodes(mod);
+      }
+    }
+    return nodes;
+  }
   for (const fast::Statement* statement : tree_->root()->body) {
     if (!FromPrelude(statement)) {
       nodes += fast::CountNodes(statement);
@@ -979,6 +1058,28 @@ size_t ScriptTree::ProgramNodes() const {
 }
 
 std::string ScriptTree::PrintProgram() {
+  if (is_bundle_) {
+    auto& mods = tree_->root()->modules;
+    if (mods.empty() || mods[0]->part_kind != fast::BundlePartKind::kScript ||
+        !FromPrelude(mods[0])) {
+      return fast::Print(tree_->root());
+    }
+    std::vector<fast::BundleModule*> all_mods = mods;
+    fast::BundleModule* prelude_mod = mods[0];
+    std::vector<fast::Statement*> all_prelude_body = prelude_mod->body;
+    prelude_mod->body.erase(
+        std::remove_if(
+            prelude_mod->body.begin(), prelude_mod->body.end(),
+            [this](const fast::Statement* s) { return FromPrelude(s); }),
+        prelude_mod->body.end());
+    if (prelude_mod->body.empty() && mods.size() > 1) {
+      mods.erase(mods.begin());
+    }
+    std::string text = fast::Print(tree_->root());
+    prelude_mod->body = std::move(all_prelude_body);
+    mods = std::move(all_mods);
+    return text;
+  }
   // Print the root with only the program statements, then restore it.
   std::vector<fast::Statement*>& body = tree_->root()->body;
   std::vector<fast::Statement*> all = body;

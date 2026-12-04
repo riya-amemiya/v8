@@ -271,7 +271,7 @@ void i::V8::FatalProcessOutOfMemory(i::Isolate* i_isolate, const char* location,
 
   if (i_isolate->heap()->HasBeenSetUp()) {
     i_isolate->heap()->RecordStats(&heap_stats);
-    i_isolate->heap()->ReportStatsAsCrashKeys(heap_stats);
+    Heap::ReportStatsAsCrashKeys(heap_stats);
 
     if (i_isolate->thread_id() == base::ThreadId::Current()) {
       i_isolate->ReportStackAsCrashKey();
@@ -2090,8 +2090,9 @@ std::vector<int> Script::GetProducedCompileHints() const {
   if (!IsUndefined(maybe_array_list)) {
     i::Tagged<i::ArrayList> array_list =
         i::Cast<i::ArrayList>(maybe_array_list);
-    result.reserve(array_list->length());
-    for (int i = 0; i < array_list->length(); ++i) {
+    const uint32_t array_list_len = array_list->length().value();
+    result.reserve(array_list_len);
+    for (uint32_t i = 0; i < array_list_len; ++i) {
       i::Tagged<i::Object> item = array_list->get(i);
       CHECK(IsSmi(item));
       result.push_back(i::Smi::ToInt(item));
@@ -2121,8 +2122,9 @@ std::vector<int> CompileHintsCollector::GetCompileHints(
   if (!IsUndefined(maybe_array_list)) {
     i::Tagged<i::ArrayList> array_list =
         i::Cast<i::ArrayList>(maybe_array_list);
-    result.reserve(array_list->length());
-    for (int i = 0; i < array_list->length(); ++i) {
+    const uint32_t array_list_len = array_list->length().value();
+    result.reserve(array_list_len);
+    for (uint32_t i = 0; i < array_list_len; ++i) {
       i::Tagged<i::Object> item = array_list->get(i);
       CHECK(IsSmi(item));
       result.push_back(i::Smi::ToInt(item));
@@ -4173,11 +4175,6 @@ MaybeLocal<Uint32> Value::ToUint32(Local<Context> context) const {
   i::Isolate* i_isolate = api_scope.i_isolate();
   return api_scope.EscapeMaybe(
       Utils::ToMaybeLocal(i::Object::ToUint32(i_isolate, obj)).As<Uint32>());
-}
-
-// Note: This method is deprecated.
-i::Isolate* i::IsolateFromNeverReadOnlySpaceObject(i::Address obj) {
-  return i::Isolate::Current();
 }
 
 bool i::ShouldThrowOnError(i::Isolate* i_isolate) {
@@ -6488,9 +6485,23 @@ bool v8::V8::Initialize(const int build_config) {
         kV8EnableChecks ? "ENABLED" : "DISABLED");
   }
 
+  const bool kEmbedderSupportLa57 = (build_config & kSupportLa57) != 0;
+#if defined(V8_SUPPORT_LA57) && V8_SUPPORT_LA57
+  const bool kV8SupportLa57 = true;
+#else
+  const bool kV8SupportLa57 = false;
+#endif
+  if (kEmbedderSupportLa57 != kV8SupportLa57) {
+    FATAL(
+        "Embedder-vs-V8 build configuration mismatch. On embedder side "
+        "V8_SUPPORT_LA57 is %s while on V8 side it's %s.",
+        kEmbedderSupportLa57 ? "ENABLED" : "DISABLED",
+        kV8SupportLa57 ? "ENABLED" : "DISABLED");
+  }
+
   // TODO(ishell, 455600234): check that
-  // V8_TARGET_ARCH_ARM64/PPC64/MIPS64/LOONG64 on embedder side matches the ones
-  // on V8 side.
+  // V8_TARGET_ARCH_X64/ARM64/PPC64/MIPS64/LOONG64 on embedder side matches the
+  // ones on V8 side.
 
   i::V8::Initialize();
   if (!cppgc::IsInitialized()) {
@@ -6782,6 +6793,7 @@ static i::DirectHandle<ObjectType> CreateEnvironment(
 
       proxy_template->SetInternalFieldCount(
           global_template->InternalFieldCount());
+      proxy_constructor->set_class_name(global_constructor->class_name());
 
       // Migrate security handlers from global_template to
       // proxy_template.  Temporarily removing access check
@@ -7279,9 +7291,8 @@ void Context::SetMicrotaskQueue(v8::MicrotaskQueue* queue) {
                   "Cannot set Microtask Queue with an entered context");
   auto* mq = static_cast<i::MicrotaskQueue*>(queue);
   context->set_microtask_queue(i_isolate, mq);
-  // Invalidate the EnqueueMicrotask cache if it references this context.
   if (i_isolate->current_microtask_native_context() == *context) {
-    i_isolate->set_current_microtask_native_context(i::Smi::zero());
+    i_isolate->ClearCurrentMicrotaskQueueCache();
   }
 }
 
@@ -10086,7 +10097,7 @@ void Isolate::SetEmbedderRootsHandler(EmbedderRootsHandler* handler) {
 
 CppHeap* Isolate::GetCppHeap() const {
   const i::Isolate* i_isolate = reinterpret_cast<const i::Isolate*>(this);
-  return i_isolate->heap()->cpp_heap();
+  return i_isolate->heap()->v8_cpp_heap();
 }
 
 void Isolate::SetReleaseCppHeapCallbackForTesting(
@@ -10248,14 +10259,8 @@ void Isolate::Initialize(Isolate* v8_isolate,
   i_isolate->set_api_external_references(params.external_references);
   i_isolate->set_allow_atomics_wait(params.allow_atomics_wait);
 
-  CppHeap* cpp_heap = params.cpp_heap;
-  if (!cpp_heap) {
-    cpp_heap =
-        CppHeap::Create(i::V8::GetCurrentPlatform(), CppHeapCreateParams{{}})
-            .release();
-  }
-
-  i_isolate->heap()->ConfigureHeap(params.constraints, *cpp_heap);
+  i_isolate->heap()->ConfigureHeap(params.constraints,
+                                   std::unique_ptr<CppHeap>(params.cpp_heap));
   if (params.constraints.stack_limit() != nullptr) {
     uintptr_t limit =
         reinterpret_cast<uintptr_t>(params.constraints.stack_limit());
@@ -10817,16 +10822,6 @@ void Isolate::SetMetricsRecorder(
                                                      metrics_recorder);
 }
 
-void Isolate::SetAddCrashKeyCallback(AddCrashKeyCallback) {
-  // Deprecated no-op.
-}
-
-void Isolate::SetCrashKeyStringCallbacks(AllocateCrashKeyStringCallback alloc,
-                                         SetCrashKeyStringCallback set) {
-  i::Isolate* i_isolate = reinterpret_cast<i::Isolate*>(this);
-  i_isolate->SetCrashKeyStringCallbacks(alloc, set);
-}
-
 void Isolate::LowMemoryNotification() {
   i::Isolate* i_isolate = reinterpret_cast<i::Isolate*>(this);
   {
@@ -11139,7 +11134,8 @@ void Isolate::RemoveMessageListeners(MessageCallback callback) {
   i::DisallowGarbageCollection no_gc;
   i::Tagged<i::ArrayList> listeners = i_isolate->heap()->message_listeners();
   i::ReadOnlyRoots roots(i_isolate);
-  for (int i = 0; i < listeners->length(); i++) {
+  const uint32_t listeners_len = listeners->length().value();
+  for (uint32_t i = 0; i < listeners_len; i++) {
     if (i::IsUndefined(listeners->get(i))) {
       continue;  // skip deleted ones
     }
@@ -11226,10 +11222,15 @@ Maybe<std::string> Isolate::ValidateAndCanonicalizeUnicodeLocaleId(
 #ifdef V8_INTL_SUPPORT
   return i::Intl::ValidateAndCanonicalizeUnicodeLocaleId(i_isolate, tag);
 #else
+  constexpr size_t kMaxPrintedLength = 1000;
+  static_assert(kMaxPrintedLength <= i::String::kMaxLength);
+  i::DirectHandle<i::String> tag_str =
+      tag.size() <= kMaxPrintedLength
+          ? i_isolate->factory()->NewStringFromUtf8(tag).ToHandleChecked()
+          : i_isolate->factory()->NewStringFromStaticChars("<string too long>");
   THROW_NEW_ERROR(
       i_isolate,
-      NewRangeError(i::MessageTemplate::kInvalidLanguageTag,
-                    i_isolate->factory()->NewStringFromAsciiChecked(tag)));
+      NewRangeError(i::MessageTemplate::kInvalidLanguageTag, tag_str));
 #endif
 }
 

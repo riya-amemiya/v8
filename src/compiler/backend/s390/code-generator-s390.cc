@@ -1435,7 +1435,7 @@ CodeGenerator::CodeGenResult CodeGenerator::AssembleArchInstruction(
                                      set_isolate_data_slots,
                                      has_function_descriptor, &return_location);
       }
-      RecordSafepoint(instr->reference_map(), pc_offset);
+      RecordSafepoint(instr, pc_offset);
 
       if (instr->HasCallDescriptorFlag(CallDescriptor::kHasExceptionHandler)) {
         handlers_.push_back({nullptr, pc_offset});
@@ -1535,15 +1535,21 @@ CodeGenerator::CodeGenResult CodeGenerator::AssembleArchInstruction(
 
       Register lhs_register = sp;
       uint32_t offset;
+      Label underflow;
+      const bool has_offset = ShouldApplyOffsetToStackCheck(instr, &offset);
 
-      if (ShouldApplyOffsetToStackCheck(instr, &offset)) {
+      if (has_offset) {
         lhs_register = i.TempRegister(0);
         __ SubS64(lhs_register, sp, Operand(offset));
+        __ blt(&underflow);
       }
 
       constexpr size_t kValueIndex = 0;
       DCHECK(instr->InputAt(kValueIndex)->IsRegister());
       __ CmpU64(lhs_register, i.InputRegister(kValueIndex));
+      if (has_offset) {
+        __ bind(&underflow);
+      }
       break;
     }
     case kArchStackCheckOffset:

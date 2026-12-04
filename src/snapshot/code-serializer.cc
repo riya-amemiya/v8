@@ -327,7 +327,7 @@ namespace {
 void CreateInterpreterDataForDeserializedCode(
     Isolate* isolate, DirectHandle<SharedFunctionInfo> result_sfi,
     bool log_code_creation) {
-  DCHECK_IMPLIES(log_code_creation, isolate->NeedsSourcePositions());
+  DCHECK_IMPLIES(log_code_creation, isolate->NeedsSourcePositionsAndLineEnds());
 
   DirectHandle<Script> script(Cast<Script>(result_sfi->script()), isolate);
   if (log_code_creation) Script::InitLineEnds(isolate, script);
@@ -438,10 +438,10 @@ void FinalizeDeserialization(Isolate* isolate,
                                              log_code_creation);
   }
 
-  bool needs_source_positions = isolate->NeedsSourcePositions();
+  const bool needs_source_positions = isolate->NeedsSourcePositionTables();
   if (!log_code_creation && !needs_source_positions) return;
 
-  if (needs_source_positions) {
+  if (isolate->NeedsSourcePositionsAndLineEnds()) {
     Script::InitLineEnds(isolate, script);
   }
 
@@ -465,6 +465,7 @@ void FinalizeDeserialization(Isolate* isolate,
     if (needs_source_positions) {
       SharedFunctionInfo::EnsureSourcePositionsAvailable(isolate, shared_info);
     }
+    if (!log_code_creation) continue;
     Script::PositionInfo pos_info;
     Script::GetPositionInfo(script, shared_info->StartPosition(), &pos_info);
     int line_num = pos_info.line + 1;

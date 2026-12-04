@@ -8492,8 +8492,7 @@ static void ResetWeakHandle(bool global_gc) {
     i::DisableConservativeStackScanningScopeForTesting no_stack_scanning(
         i::Isolate::Current()->heap());
 
-    if (global_gc || i::v8_flags.single_generation ||
-        i::v8_flags.sticky_mark_bits) {
+    if (global_gc || i::v8_flags.single_generation) {
       i::InvokeAtomicMajorGC(i::Isolate::Current());
     } else {
       i::InvokeMinorGC(i::Isolate::Current());
@@ -13525,12 +13524,17 @@ THREADED_TEST(ApiTest, SubclassGetConstructorName) {
       "class Parent {}"
       "class Child extends Parent {}"
       "var p = new Parent();"
-      "var c = new Child();")
+      "var c = new Child();"
+      "var parent_proto = Parent.prototype;"
+      "var child_proto = Child.prototype;")
       ->Run(context.local())
       .ToLocalChecked();
 
   CheckGetConstructorNameOfVar(context, "p", "Parent");
   CheckGetConstructorNameOfVar(context, "c", "Child");
+  // Class prototypes classify by prototype chain (for DevTools snapshots).
+  CheckGetConstructorNameOfVar(context, "parent_proto", "Object");
+  CheckGetConstructorNameOfVar(context, "child_proto", "Parent");
 }
 
 static v8::Isolate::CreateParams CreateTestParams() {
@@ -25811,6 +25815,7 @@ TEST_F(ApiTest, ModuleEvaluateTerminateExecution) {
   CHECK_EQ(module->GetStatus(), Module::kErrored);
   CHECK(try_catch.HasCaught());
   CHECK(try_catch.HasTerminated());
+  isolate->CancelTerminateExecution();
 }
 
 TEST_F(ApiTest, ModuleEvaluateImportTerminateExecution) {
@@ -25858,6 +25863,7 @@ TEST_F(ApiTest, ModuleEvaluateImportTerminateExecution) {
   CHECK_EQ(module->GetStatus(), Module::kErrored);
   CHECK(try_catch.HasCaught());
   CHECK(try_catch.HasTerminated());
+  isolate->CancelTerminateExecution();
 }
 
 // Tests that the code cache does not confuse the same source code compiled as a
@@ -26866,6 +26872,7 @@ TEST_F(ApiTest, FutexInterruption) {
       "Atomics.wait(i32a, 0, 0);");
   CHECK(try_catch.HasTerminated());
   timeout_thread.Join();
+  isolate->CancelTerminateExecution();
 }
 
 TEST_F(ApiTest, StackCheckTermination) {
@@ -26879,8 +26886,7 @@ TEST_F(ApiTest, StackCheckTermination) {
   v8::TryCatch try_catch(isolate);
   CHECK(timeout_thread.Start());
   auto should_continue = [i_isolate]() {
-    using StackLimitCheck = i::StackLimitCheck;
-    STACK_CHECK(i_isolate, false);
+    STACK_CHECK_VALUE(i_isolate, false);
     return true;
   };
   while (should_continue()) {
@@ -26888,6 +26894,7 @@ TEST_F(ApiTest, StackCheckTermination) {
   if (i_isolate->has_exception()) i_isolate->ReportPendingMessages();
   CHECK(try_catch.HasTerminated());
   timeout_thread.Join();
+  isolate->CancelTerminateExecution();
 }
 
 static int nb_uncaught_exception_callback_calls = 0;
@@ -27297,6 +27304,64 @@ TEST_F(ApiTest, ObjectTemplatePerContextIntrinsics) {
     auto values2 = Local<Function>::Cast(
         object2->Get(env2.local(), v8_str("values")).ToLocalChecked());
     auto fn2 = i::Cast<i::JSFunction>(v8::Utils::OpenHandle(*values2));
+    auto ctx2 = v8::Utils::OpenHandle(*env2.local());
+    CHECK_EQ(fn2->GetCreationContext().value(), *ctx2);
+  }
+}
+
+TEST_F(ApiTest, GlobalQueueMicrotaskIntrinsic) {
+  v8::Isolate* isolate = v8_isolate();
+  v8::HandleScope scope(isolate);
+
+  {
+    LocalContext default_env;
+    ExpectTrue("typeof queueMicrotask === 'undefined'");
+  }
+
+  Local<ObjectTemplate> global_template = v8::ObjectTemplate::New(isolate);
+  global_template->SetIntrinsicDataProperty(
+      v8_str("queueMicrotask"), v8::kGlobalQueueMicrotask, v8::None);
+
+  Local<FunctionTemplate> proto_holder_template =
+      v8::FunctionTemplate::New(isolate);
+  proto_holder_template->PrototypeTemplate()->SetIntrinsicDataProperty(
+      v8_str("queueMicrotask"), v8::kGlobalQueueMicrotask, v8::None);
+  global_template->Set(v8_str("ProtoHolder"), proto_holder_template);
+
+  LocalContext env1(nullptr, global_template);
+  ExpectTrue("typeof queueMicrotask === 'function'");
+  ExpectTrue("queueMicrotask.name === 'queueMicrotask'");
+  ExpectTrue("queueMicrotask.length === 1");
+  ExpectTrue(
+      "Object.getOwnPropertyDescriptor(globalThis, 'queueMicrotask')"
+      ".enumerable === true");
+  ExpectTrue(
+      "Object.getOwnPropertyDescriptor(globalThis, 'queueMicrotask')"
+      ".writable === true");
+  ExpectTrue(
+      "Object.getOwnPropertyDescriptor(globalThis, 'queueMicrotask')"
+      ".configurable === true");
+  ExpectTrue("queueMicrotask === ProtoHolder.prototype.queueMicrotask");
+  ExpectTrue(
+      "(() => { try { new queueMicrotask(() => {}); return false; } "
+      "catch (e) { return e instanceof TypeError; } })()");
+
+  isolate->SetMicrotasksPolicy(v8::MicrotasksPolicy::kExplicit);
+  CompileRun("globalThis.ran = false; queueMicrotask(() => { ran = true; });");
+  ExpectFalse("ran");
+  isolate->PerformMicrotaskCheckpoint();
+  ExpectTrue("ran");
+
+  Local<Value> qm1 = env1->Global()
+                         ->Get(env1.local(), v8_str("queueMicrotask"))
+                         .ToLocalChecked();
+  {
+    LocalContext env2(nullptr, global_template);
+    Local<Value> qm2 = env2->Global()
+                           ->Get(env2.local(), v8_str("queueMicrotask"))
+                           .ToLocalChecked();
+    CHECK_NE(*qm1, *qm2);
+    auto fn2 = i::Cast<i::JSFunction>(v8::Utils::OpenHandle(*qm2));
     auto ctx2 = v8::Utils::OpenHandle(*env2.local());
     CHECK_EQ(fn2->GetCreationContext().value(), *ctx2);
   }
@@ -31254,6 +31319,26 @@ TEST_F(ApiTest, CodeLikeEval) {
   ExpectInt32("eval(new CodeLike())", 12);
 }
 
+TEST_F(ApiTest, CodeLikeEvalToStringThrows) {
+  LocalContext env;
+  v8::Isolate* isolate = env.isolate();
+  v8::HandleScope scope(isolate);
+
+  auto throwing_to_string = v8::FunctionTemplate::New(
+      isolate, [](const v8::FunctionCallbackInfo<v8::Value>& info) {
+        CHECK(i::ValidateCallbackInfo(info));
+        info.GetIsolate()->ThrowException(v8_str("toString threw"));
+      });
+  SetupCodeLike(&env, "CodeLike", throwing_to_string, true);
+
+  // The exception from ToString propagates out of both direct and indirect
+  // eval.
+  ExpectString("try { eval(new CodeLike()) } catch (e) { e }",
+               "toString threw");
+  ExpectString("try { (0, eval)(new CodeLike()) } catch (e) { e }",
+               "toString threw");
+}
+
 TEST_F(ApiTest, CodeLikeFunction) {
   LocalContext env;
   v8::Isolate* isolate = env.isolate();
@@ -32615,14 +32700,48 @@ TEST_F(ApiTest, GettingHashSeed) {
 TEST_F(ApiTest, CanonicalizingUnicodeLocaleId) {
   LocalContext env;
   v8::Isolate* isolate = env.isolate();
+  v8::HandleScope scope(isolate);
   // Test the function exists, and that if Intl is unsupported, Nothing is
   // returned. The functionality itself is mostly not useful to test here as
   // it's locale-dependent.
 #ifdef V8_INTL_SUPPORT
   CHECK(isolate->ValidateAndCanonicalizeUnicodeLocaleId("en").IsJust());
 #else
-  CHECK(isolate->ValidateAndCanonicalizeUnicodeLocaleId("en").IsNothing());
+  {
+    v8::TryCatch try_catch(isolate);
+    CHECK(isolate->ValidateAndCanonicalizeUnicodeLocaleId("en").IsNothing());
+    CHECK(try_catch.HasCaught());
+  }
 #endif
+  {
+    v8::TryCatch try_catch(isolate);
+    CHECK(isolate->ValidateAndCanonicalizeUnicodeLocaleId("\xC3\xA9")
+              .IsNothing());
+    CHECK(try_catch.HasCaught());
+    v8::String::Utf8Value msg(isolate, try_catch.Message()->Get());
+    CHECK_EQ(std::string(*msg),
+             "Uncaught RangeError: Invalid language tag: \xC3\xA9");
+  }
+  {
+    v8::TryCatch try_catch(isolate);
+    std::string long_tag(1001, 'a');
+    CHECK(
+        isolate->ValidateAndCanonicalizeUnicodeLocaleId(long_tag).IsNothing());
+    CHECK(try_catch.HasCaught());
+    v8::String::Utf8Value msg(isolate, try_catch.Message()->Get());
+    CHECK_EQ(std::string(*msg),
+             "Uncaught RangeError: Invalid language tag: <string too long>");
+  }
+  if constexpr (V8_LOWER_LIMITS_MODE_BOOL) {
+    v8::TryCatch try_catch(isolate);
+    std::string too_long(i::String::kMaxLength + 1, 'a');
+    CHECK(
+        isolate->ValidateAndCanonicalizeUnicodeLocaleId(too_long).IsNothing());
+    CHECK(try_catch.HasCaught());
+    v8::String::Utf8Value msg(isolate, try_catch.Message()->Get());
+    CHECK_EQ(std::string(*msg),
+             "Uncaught RangeError: Invalid language tag: <string too long>");
+  }
 }
 
 TEST_F(ApiTest, LocalCasts) {

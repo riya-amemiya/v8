@@ -909,7 +909,7 @@ CodeGenerator::CodeGenResult CodeGenerator::AssembleArchInstruction(
         pc_offset = __ CallCFunction(func, num_parameters,
                                      set_isolate_data_slots, &return_location);
       }
-      RecordSafepoint(instr->reference_map(), pc_offset);
+      RecordSafepoint(instr, pc_offset);
 
       if (instr->HasCallDescriptorFlag(CallDescriptor::kHasExceptionHandler)) {
         handlers_.push_back({nullptr, pc_offset});
@@ -1014,10 +1014,17 @@ CodeGenerator::CodeGenResult CodeGenerator::AssembleArchInstruction(
       // the contained unoptimized frames.
       Register lhs_register = esp;
       uint32_t offset;
+      Label underflow;
+      const bool has_offset = ShouldApplyOffsetToStackCheck(instr, &offset);
 
-      if (ShouldApplyOffsetToStackCheck(instr, &offset)) {
+      if (has_offset) {
+        DCHECK(is_int32(offset));
         lhs_register = i.TempRegister(0);
-        __ lea(lhs_register, Operand(esp, -1 * static_cast<int32_t>(offset)));
+        __ mov(lhs_register, esp);
+        __ sub(lhs_register, Immediate(static_cast<int32_t>(offset)));
+        // If esp < offset (CF == 1, ZF == 0), skip cmp so CF remains 1; both
+        // `above` (false) and `below_equal` (true) evaluate accurately.
+        __ j(carry, &underflow, Label::kNear);
       }
 
       constexpr size_t kValueIndex = 0;
@@ -1025,6 +1032,9 @@ CodeGenerator::CodeGenResult CodeGenerator::AssembleArchInstruction(
         __ cmp(lhs_register, i.MemoryOperand(kValueIndex));
       } else {
         __ cmp(lhs_register, i.InputRegister(kValueIndex));
+      }
+      if (has_offset) {
+        __ bind(&underflow);
       }
       break;
     }
@@ -4241,19 +4251,11 @@ void CodeGenerator::AssembleConstructFrame() {
     Label done;
 
     // If the frame is bigger than the stack, we throw the stack overflow
-    // exception unconditionally. Thereby we can avoid the integer overflow
-    // check in the condition code.
+    // exception unconditionally. Otherwise check that at least {stack_space}
+    // bytes remain between {esp} and the real stack limit without 32-bit
+    // underflow.
     if (stack_space < static_cast<size_t>(v8_flags.stack_size) * KB) {
-      if (stack_space == 0) {
-        __ CompareStackLimit(esp, StackLimitKind::kRealStackLimit);
-      } else {
-        Register scratch = esi;
-        __ push(scratch);
-        __ mov(scratch, esp);
-        __ sub(scratch, Immediate(static_cast<int32_t>(stack_space)));
-        __ CompareStackLimit(scratch, StackLimitKind::kRealStackLimit);
-        __ pop(scratch);
-      }
+      __ CompareRealStackLimit(static_cast<uint32_t>(stack_space));
       __ j(above_equal, &done, Label::kNear);
     }
 

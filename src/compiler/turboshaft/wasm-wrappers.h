@@ -97,6 +97,7 @@ class WasmWrapperTSGraphBuilder : public wasm::WasmGraphBuilderBase<Assembler> {
   }
 
   V<Number> BuildChangeInt32ToNumber(V<Word32> value);
+  V<Number> BuildChangeFloat64ToNumber(V<Float64> value);
 
   V<Object> ToJS(OpIndex ret, CanonicalValueType type, V<Context> context);
   V<Object> BuildToJSFunctionRef(V<WasmFuncRef> ret, V<Context> context);
@@ -903,26 +904,6 @@ class WasmWrapperTSGraphBuilder : public wasm::WasmGraphBuilderBase<Assembler> {
             ? StoreOp::Kind::RawAligned()
             : StoreOp::Kind::RawUnaligned();
     __ Store(base, value, store_kind, rep, compiler::kNoWriteBarrier, offset);
-  }
-
-  V<WordPtr> BuildLoadCallTargetFromCapiFunctionData(
-      V<WasmCapiFunctionData> function_data) {
-    // TODO(sroettger): this code should do a signature check, but it's only
-    // used for CAPI.
-    V<WasmInternalFunction> internal =
-        V<WasmInternalFunction>::Cast(__ LoadProtectedPointerField(
-            function_data, LoadOp::Kind::TaggedBase().Immutable(),
-            offsetof(WasmFunctionData, protected_internal_)));
-    V<Word32> code_pointer =
-        __ Load(internal, LoadOp::Kind::TaggedBase().Immutable(),
-                MemoryRepresentation::Uint32(),
-                offsetof(WasmInternalFunction, call_target_));
-    constexpr size_t entry_size_log2 =
-        std::bit_width(sizeof(wasm::WasmCodePointerTableEntry)) - 1;
-    return __ Load(
-        __ ExternalConstant(ExternalReference::wasm_code_pointer_table()),
-        __ ChangeUint32ToUintPtr(code_pointer), LoadOp::Kind::RawAligned(),
-        MemoryRepresentation::UintPtr(), 0, entry_size_log2);
   }
 
   const OpIndex SafeLoad(OpIndex base, int offset, CanonicalValueType type) {

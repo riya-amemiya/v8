@@ -470,6 +470,18 @@ TEST(FlagInternalsTest, LookupFlagByName) {
   CHECK_EQ(0, strcmp("trace_opt", FindFlagByName("trace_opt")->name()));
   CHECK_EQ(0, strcmp("trace_opt", FindFlagByName("trace-opt")->name()));
   CHECK_EQ(nullptr, FindFlagByName("trace?opt"));
+#ifdef V8_ENABLE_TURBOFAN
+  CHECK_EQ(FindFlagByName("turbofan"), FindFlagByName("opt"));
+#endif
+  CHECK_EQ(
+      0, strcmp("float-flag", FindFlagByName("testing_float_flag")->comment()));
+#if defined(V8_ENABLE_WEBASSEMBLY) && !defined(V8_ENABLE_DRUMBRAKE)
+  CHECK_EQ(0, strcmp("", FindFlagByName("wasm_jitless_if_available_for_testing")
+                             ->comment()));
+#endif
+#ifndef V8_ENABLE_DEBUG_CODE
+  CHECK_EQ(0, strcmp("", FindFlagByName("debug_code")->comment()));
+#endif
 }
 
 TEST(FlagInternalsTest, LookupAllFlagsByName) {
@@ -654,5 +666,18 @@ TEST_F(FlagDefinitionsTest, CodeCommentsIsDeveloperOnly) {
   CHECK(v8_flags.developer_only_features);
 }
 #endif  // V8_CODE_COMMENTS
+
+TEST_F(FlagDefinitionsTest, HeapSizeFlagsIgnoredInHash) {
+  SaveFlags save_flags;
+  const uint32_t base_hash = FlagList::Hash();
+  v8_flags.min_semi_space_size.Set(v8_flags.min_semi_space_size + 1);
+  v8_flags.max_semi_space_size.Set(v8_flags.max_semi_space_size + 1);
+  v8_flags.min_old_space_size.Set(v8_flags.min_old_space_size + 1);
+  v8_flags.max_old_space_size.Set(v8_flags.max_old_space_size + 1);
+  v8_flags.max_heap_size.Set(v8_flags.max_heap_size + 1);
+  v8_flags.initial_old_space_size.Set(v8_flags.initial_old_space_size + 1);
+  v8_flags.initial_heap_size.Set(v8_flags.initial_heap_size + 1);
+  EXPECT_EQ(base_hash, FlagList::Hash());
+}
 
 }  // namespace v8::internal

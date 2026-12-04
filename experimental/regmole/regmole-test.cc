@@ -3,8 +3,10 @@
 // found in the LICENSE file.
 
 #include <array>
+#include <initializer_list>
 #include <optional>
 
+#include "src/base/iterator.h"
 #include "src/baseline/baseline-assembler-inl.h"
 #include "src/codegen/macro-assembler-inl.h"
 #include "src/wasm/baseline/liftoff-register.h"
@@ -169,6 +171,100 @@ void TestNoFallthroughAbortDoesNotPoisonBindGood(MacroAssembler* masm,
   __ incq(val);
 }
 
+void TestNoFallthroughAbortStillChecksAfterBindBad(MacroAssembler* masm,
+                                                   Register val,
+                                                   Register scratch) {
+  Label ok;
+  __ IsObjectType(scratch, JS_OBJECT_TYPE, val);
+  __ j(not_zero, &ok);
+  __ Abort(AbortReason::kNoReason);
+  __ bind(&ok);
+  // EXPECT-WARNING: Use of register 'val' after it was clobbered
+  __ incq(val);
+}
+
+void TestNoFallthroughAbortDoesNotClobberInParamGood(
+    MacroAssembler* masm, Register V8_REG_IN val,
+    Register V8_REG_SCRATCH scratch) {
+  Label ok;
+  __ IsObjectType(val, JS_OBJECT_TYPE, scratch);
+  __ j(equal, &ok);
+  __ Abort(AbortReason::kNoReason);
+  __ bind(&ok);
+  __ testq(val, val);
+}
+
+void TestDcheckEqDoesNotReadClobberedRegGood(MacroAssembler* masm,
+                                             Register val) {
+  Register other = val;
+  __ CallRuntime(Runtime::kAbort);
+  DCHECK_EQ(other, val);
+}
+
+void TestDcheckNotAliasedOutScratchGood(MacroAssembler* masm,
+                                        Register V8_REG_OUT dst,
+                                        Register V8_REG_SCRATCH scratch,
+                                        Register V8_REG_IN obj) {
+  DCHECK(!AreAliased(dst, scratch));
+  __ movq(scratch, obj);
+  __ movq(dst, scratch);
+}
+
+V8_REG_CLOBBERS_CALLER_SAVED void HelperMaterialiseToOut(
+    MacroAssembler* masm, Register V8_REG_OUT dst) {
+  __ CallRuntime(Runtime::kAbort);
+  __ movq(dst, Immediate(1));
+}
+
+void TestEqualSymReconciledAfterCallOutGood(MacroAssembler* masm,
+                                            Register target_reg,
+                                            Register scratch, Register out) {
+  HelperMaterialiseToOut(masm, target_reg);
+  if (target_reg == scratch) {
+    __ movq(out, scratch);
+  }
+}
+
+void TestEqualSymStaleAliveStillWarnsBad(MacroAssembler* masm, Register a,
+                                         Register b, Register out) {
+  __ movq(a, Immediate(1));
+  __ IsObjectType(out, JS_OBJECT_TYPE, b);
+  if (a == b) {
+    // `b` was clobbered after `a` was written, so `b` is still clobbered.
+    // EXPECT-WARNING: Use of register 'b' after it was clobbered
+    __ movq(out, b);
+  }
+}
+
+void TestLocalCallLabelReceivesPreCallStateGood(MacroAssembler* masm,
+                                                Register arg, Register out) {
+  Label local_sub, done;
+  __ movq(arg, Immediate(7));
+  __ call(&local_sub);
+  __ jmp(&done);
+  __ bind(&local_sub);
+  __ movq(out, arg);
+  __ ret(0);
+  __ bind(&done);
+}
+
+void HelperPushCallPopBeforeBind(MacroAssembler* masm, Register flag,
+                                 Register saved_param) {
+  Label skip;
+  __ testq(flag, flag);
+  __ j(not_zero, &skip);
+  __ Push(saved_param);
+  __ CallRuntime(Runtime::kAbort);
+  __ Pop(saved_param);
+  __ bind(&skip);
+  __ testq(saved_param, saved_param);
+}
+
+void TestPushCallPopBeforeBindNoFalseEarlyClobberGood(MacroAssembler* masm,
+                                                      Register flag) {
+  HelperPushCallPopBeforeBind(masm, flag, rbx);
+}
+
 // Regression test modeled on crbug.com/1439691 (loop-carried register clobber
 // across backward branch to bound Label):
 void TestBackwardBranchLoopClobberBad(MacroAssembler* masm, Register current,
@@ -239,9 +335,19 @@ void HelperTwoScratches(MacroAssembler* masm, Register V8_REG_SCRATCH s1,
                         Register V8_REG_SCRATCH s2) {
   __ movq(s1, Immediate(1));
   __ movq(s2, Immediate(2));
+  __ addq(s1, s2);
 }
 
-void TestEarlyClobberCallSites(MacroAssembler* masm, Register r) {
+// `s1` is dead by the time `s2` is written, so sharing a register is fine.
+void HelperTwoScratchesNoOverlap(MacroAssembler* masm,
+                                 Register V8_REG_SCRATCH s1,
+                                 Register V8_REG_SCRATCH s2, Register obj) {
+  __ movq(s1, obj);
+  __ movq(s2, Operand(s1, 8));
+  __ testq(s2, s2);
+}
+
+void TestEarlyClobberCallSites(MacroAssembler* masm, Register r, Register obj) {
   // EXPECT-WARNING: Register passed as 'dst' to 'HelperEarlyClobber' aliases
   HelperEarlyClobber(masm, r, r);
 
@@ -250,6 +356,189 @@ void TestEarlyClobberCallSites(MacroAssembler* masm, Register r) {
 
   // EXPECT-WARNING: Distinct output/scratch parameters 's1' and 's2'
   HelperTwoScratches(masm, r, r);
+  HelperTwoScratchesNoOverlap(masm, r, r, obj);
+}
+
+// -----------------------------------------------------------------------------
+// 4b. Registers Preserved Across Calls
+// -----------------------------------------------------------------------------
+
+void HelperPreservesRdi(MacroAssembler* masm) {
+  __ Push(rdi);
+  __ CallRuntime(Runtime::kAbort);
+  __ Pop(rdi);
+}
+
+void TestPreservedPhysAcrossHelperGood(MacroAssembler* masm, Register out) {
+  __ movq(rdi, Immediate(1));
+  HelperPreservesRdi(masm);
+  __ movq(out, rdi);
+}
+
+void TestUnpreservedPhysAcrossHelperBad(MacroAssembler* masm, Register out) {
+  __ movq(rcx, Immediate(1));
+  HelperPreservesRdi(masm);
+  // EXPECT-WARNING: Use of physical register 'rcx' after it was clobbered
+  __ movq(out, rcx);
+}
+
+void HelperKeepAcrossCall(MacroAssembler* masm, Register target,
+                          const std::initializer_list<Register> keep) {
+  for (auto reg : keep) {
+    __ Push(reg);
+  }
+  __ movq(kCArgRegs[1], target);
+  __ CallRuntime(Runtime::kAbort);
+  for (auto reg : keep) {
+    __ Pop(reg);
+  }
+}
+
+void TestKeepListPreservedGood(MacroAssembler* masm, Register target,
+                               Register kept, Register out) {
+  HelperKeepAcrossCall(masm, target, {kept, target});
+  __ movq(out, kept);
+  __ movq(out, target);
+}
+
+void TestNotInKeepListBad(MacroAssembler* masm, Register target, Register kept,
+                          Register other, Register out) {
+  HelperKeepAcrossCall(masm, target, {kept});
+  // EXPECT-WARNING: Use of register 'other' after it was clobbered
+  __ movq(out, other);
+}
+
+void HelperKeepThenClobber(MacroAssembler* masm,
+                           const std::initializer_list<Register> keep) {
+  for (auto reg : keep) {
+    __ Push(reg);
+  }
+  __ CallRuntime(Runtime::kAbort);
+  for (auto reg : keep) {
+    __ Pop(reg);
+  }
+  __ CallRuntime(Runtime::kAbort);
+}
+
+void TestKeepListClobberedAfterPopBad(MacroAssembler* masm, Register kept,
+                                      Register out) {
+  HelperKeepThenClobber(masm, {kept});
+  // EXPECT-WARNING: Use of register 'kept' after it was clobbered
+  __ movq(out, kept);
+}
+
+void TestReturnRegisterAfterCallGood(MacroAssembler* masm, Register out) {
+  __ movq(rax, Immediate(1));
+  __ CallRuntime(Runtime::kAbort);
+  __ movq(out, rax);
+}
+
+// Runtime functions that always throw never return to the call site, so code
+// after the call is only reachable through a bound label.
+void TestNonReturningRuntimeCallGood(MacroAssembler* masm, Register val) {
+  Label ok;
+  __ testq(val, val);
+  __ j(not_zero, &ok);
+  __ CallRuntime(Runtime::kThrowStackOverflow);
+  __ bind(&ok);
+  __ incq(val);
+}
+
+void TestReturningRuntimeCallBad(MacroAssembler* masm, Register val) {
+  Label ok;
+  __ testq(val, val);
+  __ j(not_zero, &ok);
+  __ CallRuntime(Runtime::kStackGuard);
+  __ bind(&ok);
+  // EXPECT-WARNING: Use of register 'val' after it was clobbered
+  __ incq(val);
+}
+
+// A helper that pushes a fixed list of registers pairs with a helper that
+// pops them again, restoring those registers across a call in between.
+constexpr Register kTestSavedRegisters[] = {rsi, rcx, rdx};
+
+void HelperSaveTestRegisters(MacroAssembler* masm) {
+  for (Register reg : kTestSavedRegisters) {
+    __ Push(reg);
+  }
+}
+
+void HelperRestoreTestRegisters(MacroAssembler* masm) {
+  for (Register reg : base::Reversed(kTestSavedRegisters)) {
+    __ Pop(reg);
+  }
+}
+
+void TestSaveRestoreHelpersAcrossCallGood(MacroAssembler* masm, Register out) {
+  HelperSaveTestRegisters(masm);
+  // Stack arguments consumed by the runtime call.
+  __ Push(rsi);
+  __ CallRuntime(Runtime::kAbort);
+  HelperRestoreTestRegisters(masm);
+  __ movq(out, rsi);
+  __ addq(out, rdx);
+}
+
+void TestSaveRestoreHelpersUnsavedRegisterBad(MacroAssembler* masm,
+                                              Register out) {
+  HelperSaveTestRegisters(masm);
+  __ CallRuntime(Runtime::kAbort);
+  HelperRestoreTestRegisters(masm);
+  // EXPECT-WARNING: Use of physical register 'rbx' after it was clobbered
+  __ movq(out, rbx);
+}
+
+void TestSaveWithoutRestoreBad(MacroAssembler* masm, Register out) {
+  HelperSaveTestRegisters(masm);
+  __ CallRuntime(Runtime::kAbort);
+  // EXPECT-WARNING: Use of physical register 'rdx' after it was clobbered
+  __ movq(out, rdx);
+}
+
+// Calls inside an exit frame target C++ code and preserve C callee-saved
+// registers; the same call elsewhere may clobber any register.
+void TestExitFrameCallPreservesCalleeSavedGood(MacroAssembler* masm,
+                                               Register out) {
+  __ EnterExitFrame(0, StackFrame::EXIT);
+  __ movq(r15, Immediate(1));
+  __ call(rbx);
+  __ movq(out, r15);
+  __ LeaveExitFrame();
+}
+
+void TestExitFrameCallClobbersCallerSavedBad(MacroAssembler* masm,
+                                             Register out) {
+  __ EnterExitFrame(0, StackFrame::EXIT);
+  __ movq(rcx, Immediate(1));
+  __ call(rbx);
+  // EXPECT-WARNING: Use of physical register 'rcx' after it was clobbered
+  __ movq(out, rcx);
+  __ LeaveExitFrame();
+}
+
+void TestCallAfterLeavingExitFrameBad(MacroAssembler* masm, Register out) {
+  __ EnterExitFrame(0, StackFrame::EXIT);
+  __ LeaveExitFrame();
+  __ movq(r15, Immediate(1));
+  __ call(rbx);
+  // EXPECT-WARNING: Use of physical register 'r15' after it was clobbered
+  __ movq(out, r15);
+}
+
+// Helpers that cannot reach an assembler only manipulate register identities.
+inline Register ReassignForTest(Register& reg) {
+  Register result = reg;
+  reg = no_reg;
+  return result;
+}
+
+void TestRegisterIdentityHelperGood(MacroAssembler* masm, Register obj,
+                                    Register scratch) {
+  __ IsObjectType(obj, JS_OBJECT_TYPE, scratch);
+  Register reused = ReassignForTest(scratch);
+  __ movq(reused, Immediate(0));
+  __ addq(obj, reused);
 }
 
 // -----------------------------------------------------------------------------
@@ -430,8 +719,48 @@ void TestSetccUpperBitsClobberBad(MacroAssembler* masm, Register dst,
   __ xorl(dst, dst);
   __ IsObjectType(obj, JS_OBJECT_TYPE, dst);
   // `setcc` only writes the low 8 bits of `dst`; upper bits were clobbered!
-  // EXPECT-WARNING: Use of register 'dst' after it was clobbered
   __ setcc(equal, dst);
+  // EXPECT-WARNING: Use of register 'dst' after it was clobbered
+  __ addq(obj, dst);
+}
+
+// Reading back only the bits that were written to a clobbered register is
+// fine, and extending them makes the whole register valid again.
+void TestLowBitsOfClobberedRegisterGood(MacroAssembler* masm, Register obj) {
+  __ IsObjectType(obj, JS_OBJECT_TYPE, kScratchRegister);
+  __ movb(kScratchRegister, FieldOperand(obj, 0));
+  __ andb(kScratchRegister, Immediate(1));
+  __ movb(FieldOperand(obj, 0), kScratchRegister);
+  __ setcc(equal, kScratchRegister);
+  __ movzxbl(kScratchRegister, kScratchRegister);
+  __ addq(obj, kScratchRegister);
+}
+
+void TestWiderReadThanWrittenBad(MacroAssembler* masm, Register obj) {
+  __ IsObjectType(obj, JS_OBJECT_TYPE, kScratchRegister);
+  __ movb(kScratchRegister, FieldOperand(obj, 0));
+  // EXPECT-WARNING: Use of physical register 'r10' after it was clobbered
+  __ movw(FieldOperand(obj, 0), kScratchRegister);
+}
+
+void HelperUpdateLowByte(MacroAssembler* masm, Register obj, Register scratch) {
+  __ movb(scratch, FieldOperand(obj, 0));
+  __ andb(scratch, Immediate(1));
+  __ movb(FieldOperand(obj, 0), scratch);
+}
+
+void TestHelperWritingLowBits(MacroAssembler* masm, Register obj,
+                              Register dst) {
+  // The helper only needs the low byte of its scratch register, so passing a
+  // clobbered register is fine, but the register stays clobbered.
+  __ IsObjectType(obj, JS_OBJECT_TYPE, kScratchRegister);
+  HelperUpdateLowByte(masm, obj, kScratchRegister);
+  // EXPECT-WARNING: Use of physical register 'r10' after it was clobbered
+  __ addq(obj, kScratchRegister);
+  // A valid register stays valid.
+  __ xorl(dst, dst);
+  HelperUpdateLowByte(masm, obj, dst);
+  __ addq(obj, dst);
 }
 
 void TestLoopCarriedScratchOperandClobberBad(MacroAssembler* masm,
@@ -1221,6 +1550,31 @@ void TestCompareRangeDirectCondClobber(MacroAssembler* masm, Register val) {
   __ addq(val, kScratchRegister);
 }
 
+// Storing or pushing a constant only needs kScratchRegister when the constant
+// doesn't fit in a 32-bit immediate.
+void TestSmallConstantKeepsScratchGood(MacroAssembler* masm, Register val) {
+  __ movq(kScratchRegister, Immediate(7));
+  __ Move(Operand(rbp, 0), 0);
+  __ Push(Smi::FromInt(0));
+  __ addq(val, kScratchRegister);
+}
+
+void TestLargeConstantClobbersScratchBad(MacroAssembler* masm, Register val) {
+  __ movq(kScratchRegister, Immediate(7));
+  __ Move(Operand(rbp, 0), intptr_t{0x100000000});
+  // EXPECT-WARNING: Use of physical register 'r10' after it was clobbered
+  __ addq(val, kScratchRegister);
+}
+
+// An operand built from a register the helper itself modified stays usable
+// until that register is written again.
+void TestOperandFromModifiedIndexGood(MacroAssembler* masm) {
+  __ popq(kScratchRegister);
+  __ movq(kScratchRegister,
+          __ EntryFromBuiltinIndexAsOperand(kScratchRegister));
+  __ jmp(kScratchRegister);
+}
+
 // Root-relative ExternalReferenceAsOperand:
 // Outside Maglev, IsolateFieldId is always root-relative, whereas raw
 // ExternalReference::address_of_pending_message(isolate) may use scratch when
@@ -1453,7 +1807,94 @@ struct MaglevDefineSameAsSecondClobberGood : NodeBase {
   }
 };
 
+// PushCallerSaved / PopCallerSaved satisfies caller-saved preservation in
+// non-Call Maglev nodes (e.g. CallVerifySkippedWriteBarrierStubSaveRegisters).
+void HelperCallWrappedInPushCallerSaved(FakeMaglevAssembler* masm) {
+  __ PushCallerSaved(SaveFPRegsMode::kIgnore);
+  __ CallRuntime(Runtime::kAbort);
+  __ PopCallerSaved(SaveFPRegsMode::kIgnore);
+}
+
+struct MaglevPushCallerSavedHelperGood : NodeBase {
+  Input ValInput() { return input(0); }
+
+  void SetValueLocationConstraints() { UseRegister(ValInput()); }
+
+  void GenerateCode(FakeMaglevAssembler* masm) {
+    HelperCallWrappedInPushCallerSaved(masm);
+  }
+};
+
+// A DefineAsRegister result cannot alias a UseAndClobberRegister input because
+// EnsureFreeRegisterAtEnd avoids free-and-blocked registers.
+struct MaglevDefineAsRegisterClobberedInputGood : NodeBase {
+  Input LengthInput() { return input(0); }
+
+  void SetValueLocationConstraints() {
+    UseAndClobberRegister(LengthInput());
+    DefineAsRegister(this);
+  }
+
+  void GenerateCode(FakeMaglevAssembler* masm) {
+    Register res = ToRegister(result());
+    Register len = ToRegister(LengthInput());
+    __ movq(res, Immediate(0));
+    __ addq(res, len);
+  }
+};
+
+// Under DefineSameAsFirst, checking LeftInput().node() == RightInput().node()
+// proves result() cannot alias RightInput() on the non-equal branch even in
+// release builds where DCHECK_NE is compiled out.
+struct MaglevSameAsFirstDistinctInputNodeGood : NodeBase {
+  Input LeftInput() { return input(0); }
+  Input RightInput() { return input(1); }
+
+  void SetValueLocationConstraints() {
+    UseRegister(LeftInput());
+    UseRegister(RightInput());
+    DefineSameAsFirst(this);
+  }
+
+  void GenerateCode(FakeMaglevAssembler* masm) {
+    Register res = ToRegister(result());
+    Register right = ToRegister(RightInput());
+    if (LeftInput().node() == RightInput().node()) {
+      __ addq(res, right);
+      return;
+    }
+    __ movq(res, Immediate(0));
+    __ addq(res, right);
+  }
+};
+
 }  // namespace maglev_test
+
+// V8_REG_VALUE_PRESERVING allows a helper to touch unused bits of a register
+// while letting callers (such as V8_REG_IN assertions) treat it as preserved.
+void HelperScrambleUnusedBitsGood(MacroAssembler* masm,
+                                  V8_REG_VALUE_PRESERVING Register smi) {
+  __ xorq(smi, Immediate(0));
+}
+
+void HelperAssertWithValuePreservingGood(MacroAssembler* masm,
+                                         V8_REG_IN Register obj) {
+  HelperScrambleUnusedBitsGood(masm, obj);
+}
+
+void TestValuePreservingReadClobberedBad(MacroAssembler* masm, Register obj) {
+  __ IsObjectType(obj, JS_OBJECT_TYPE, kScratchRegister);
+  // EXPECT-WARNING: Use of physical register 'r10' after it was clobbered
+  HelperScrambleUnusedBitsGood(masm, kScratchRegister);
+}
+
+void HelperValuePreservingClobberBad(
+    MacroAssembler* masm, Register obj,
+    // EXPECT-WARNING: is clobbered in body (inferred V8_REG_SCRATCH) but is
+    // annotated V8_REG_VALUE_PRESERVING
+    V8_REG_VALUE_PRESERVING Register smi) {
+  __ IsObjectType(obj, JS_OBJECT_TYPE, smi);
+}
 
 #undef __
 

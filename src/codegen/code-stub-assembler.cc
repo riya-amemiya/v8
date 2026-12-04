@@ -22,6 +22,7 @@
 #include "src/execution/frame-constants.h"
 #include "src/execution/frames-inl.h"
 #include "src/execution/frames.h"
+#include "src/execution/messages.h"
 #include "src/execution/protectors.h"
 #include "src/heap/heap-inl.h"  // For MutablePage. TODO(jkummerow): Drop.
 #include "src/heap/mutable-page.h"
@@ -1734,9 +1735,6 @@ TNode<HeapObject> CodeStubAssembler::AllocateRaw(TNode<IntPtrT> size_in_bytes,
   }
 
   BIND(&out);
-  if (v8_flags.sticky_mark_bits && (flags & AllocationFlag::kOld)) {
-    CSA_DCHECK(this, IsMarked(result.value()));
-  }
   if (v8_flags.verify_write_barriers) {
     TNode<ExternalReference> last_young_allocation_address =
         IsolateField(IsolateFieldId::kLastYoungAllocation);
@@ -1796,13 +1794,8 @@ TNode<HeapObject> CodeStubAssembler::Allocate(TNode<IntPtrT> size_in_bytes,
   if (v8_flags.single_generation) flags |= AllocationFlag::kOld;
   bool const new_space = !(flags & AllocationFlag::kOld);
   if (!(flags & AllocationFlag::kDoubleAlignment)) {
-    TNode<HeapObject> heap_object =
-        OptimizedAllocate(size_in_bytes, new_space ? AllocationType::kYoung
-                                                   : AllocationType::kOld);
-    if (v8_flags.sticky_mark_bits && !new_space) {
-      CSA_DCHECK(this, IsMarked(heap_object));
-    }
-    return heap_object;
+    return OptimizedAllocate(size_in_bytes, new_space ? AllocationType::kYoung
+                                                      : AllocationType::kOld);
   }
   TNode<ExternalReference> top_address =
       IsolateField(new_space ? IsolateFieldId::kNewAllocationInfoTop
@@ -2137,8 +2130,29 @@ TNode<RawPtrT> CodeStubAssembler::LoadCppHeapPointerFromObject(
 
   // 6. Extract the pointer.
   // pointer = entry >> kCppHeapPointerPayloadShift
-  return ReinterpretCast<RawPtrT>(
-      WordShr(entry, IntPtrConstant(kCppHeapPointerPayloadShift)));
+  TNode<IntPtrT> payload =
+      Signed(WordShr(entry, IntPtrConstant(kCppHeapPointerPayloadShift)));
+#ifdef V8_COMPRESS_CPPHEAP_POINTERS
+  constexpr bool kDecompressCppHeapPointer = true;
+#else
+  constexpr bool kDecompressCppHeapPointer = false;
+#endif  // V8_COMPRESS_CPPHEAP_POINTERS
+  TVARIABLE(IntPtrT, payload_var, payload);
+  Label done(this);
+  // Use UniqueInt32Constant instead of BoolConstant here in order to ensure
+  // that the graph structure does not depend on the value of the predicate
+  // (BoolConstant uses cached nodes).
+  GotoIfNot(UniqueInt32Constant(kDecompressCppHeapPointer), &done);
+  GotoIf(WordEqual(payload, IntPtrConstant(0)), &done, GotoHint::kFallthrough);
+  {
+    TNode<IntPtrT> cage_base =
+        Load<IntPtrT>(IsolateField(IsolateFieldId::kCppHeapCageBase));
+    payload_var = IntPtrAdd(cage_base, payload);
+    Goto(&done);
+  }
+  BIND(&done);
+  payload = payload_var.value();
+  return ReinterpretCast<RawPtrT>(payload);
 #else
   return LoadObjectField<RawPtrT>(object, offset);
 #endif  // V8_COMPRESS_POINTERS
@@ -2868,7 +2882,7 @@ TNode<Uint32T> CodeStubAssembler::UnseedArrayIndexValue(TNode<Uint32T> value) {
 TNode<Uint32T> CodeStubAssembler::LoadNameHashAssumeComputed(TNode<Name> name) {
   TNode<Uint32T> hash_field = LoadNameRawHashField(name);
   CSA_DCHECK(this, IsClearWord32(hash_field, Name::kHashNotComputedMask));
-  return DecodeWord32<Name::HashBits>(hash_field);
+  return DecodeWord32<Name::Hash::HashBits>(hash_field);
 }
 
 TNode<Uint32T> CodeStubAssembler::LoadNameHash(TNode<Name> name,
@@ -2877,7 +2891,7 @@ TNode<Uint32T> CodeStubAssembler::LoadNameHash(TNode<Name> name,
   TNode<Uint32T> raw_hash_field = LoadNameRawHashField(name);
   GotoIf(IsSetWord32(raw_hash_field, Name::kHashNotComputedMask),
          if_hash_not_computed);
-  return DecodeWord32<Name::HashBits>(raw_hash_field);
+  return DecodeWord32<Name::Hash::HashBits>(raw_hash_field);
 }
 
 TNode<Smi> CodeStubAssembler::LoadStringLengthAsSmi(TNode<String> string) {
@@ -6202,7 +6216,7 @@ TNode<FixedArray> CodeStubAssembler::ExtractToFixedArray(
         to_kind, capacity, allocation_flags, var_target_map.value());
     var_result = to_elements;
 
-#if !defined(V8_ENABLE_SINGLE_GENERATION) && !V8_ENABLE_STICKY_MARK_BITS_BOOL
+#ifndef V8_ENABLE_SINGLE_GENERATION
 #ifdef DEBUG
     TNode<IntPtrT> object_word = BitcastTaggedToWord(to_elements);
     TNode<IntPtrT> object_page_header = MemoryChunkFromAddress(object_word);
@@ -6668,8 +6682,6 @@ void CodeStubAssembler::TrySkipWriteBarrier(TNode<Object> object,
   TNode<BoolT> may_need_write_barrier =
       IsPageFlagSet(BitcastTaggedToWord(object),
                     MemoryChunk::kPointersFromHereAreInterestingMask);
-  // TODO(olivf): Also skip the WB with V8_ENABLE_STICKY_MARK_BITS if the mark
-  // bit is set.
   GotoIf(may_need_write_barrier, if_needs_write_barrier);
 }
 
@@ -8400,6 +8412,22 @@ TNode<BoolT> CodeStubAssembler::IsExecutionTerminating() {
                      LoadRoot(RootIndex::kTerminationException));
 }
 
+#ifdef DEBUG
+void CodeStubAssembler::AssertIsStackOverflowError(TNode<Context> context,
+                                                   TNode<Object> exception) {
+  CSA_DCHECK(this, TaggedIsNotSmi(exception));
+  CSA_DCHECK(this, HasInstanceType(CAST(exception), JS_ERROR_TYPE));
+  TNode<Object> message = GetProperty(context, CAST(exception),
+                                      isolate()->factory()->message_string());
+  TNode<String> expected = StringConstant(
+      MessageFormatter::TemplateString(MessageTemplate::kStackOverflow));
+  CSA_DCHECK(this,
+             TaggedEqual(CallRuntime(Runtime::kStringEqual, NoContextConstant(),
+                                     message, expected),
+                         TrueConstant()));
+}
+#endif
+
 TNode<Object> CodeStubAssembler::GetContinuationPreservedEmbedderData() {
   TNode<ExternalReference> continuation_data =
       IsolateField(IsolateFieldId::kContinuationPreservedEmbedderData);
@@ -9586,7 +9614,7 @@ TNode<Uint16T> CodeStubAssembler::StringCharCodeAt(TNode<String> string,
   const TNode<UintPtrT> offset =
       UintPtrAdd(index, Unsigned(to_direct.offset()));
   const TNode<BoolT> is_one_byte = to_direct.IsOneByte();
-  const TNode<RawPtrT> string_data = to_direct.PointerToData(&if_runtime);
+  const TNode<RawPtrT> string_data = to_direct.PointerToData();
 
   // Check if the {string} is a TwoByteSeqString or a OneByteSeqString.
   Branch(is_one_byte, &if_stringisonebyte, &if_stringistwobyte);
@@ -9700,6 +9728,7 @@ TNode<String> ToDirectStringAssembler::TryToDirect(Label* if_bailout) {
   Label if_isthin(this);
   Label out(this);
 
+  Comment("ToDirectStringAssembler::TryToDirect");
 #if V8_STATIC_ROOTS_BOOL
   // The seq string check is in the dispatch.
   Goto(&dispatch);
@@ -9885,12 +9914,15 @@ TNode<BoolT> ToDirectStringAssembler::IsOneByte() {
 #endif
 }
 
-TNode<RawPtrT> ToDirectStringAssembler::TryToSequential(
-    StringPointerKind ptr_kind, Label* if_bailout) {
+TNode<RawPtrT> ToDirectStringAssembler::ToSequential(
+    StringPointerKind ptr_kind) {
+  Comment("ToDirectStringAssembler::ToSequential");
   CHECK(ptr_kind == PTR_TO_DATA || ptr_kind == PTR_TO_STRING);
 
   TVARIABLE(RawPtrT, var_result);
-  Label out(this), if_issequential(this), if_isexternal(this, Label::kDeferred);
+  Label out(this), if_issequential(this), if_isexternal(this, Label::kDeferred),
+      if_isuncached(this, Label::kDeferred), have_data(this);
+  TVARIABLE(RawPtrT, var_data);
   Branch(is_external(), &if_isexternal, &if_issequential);
 
   BIND(&if_issequential);
@@ -9911,14 +9943,33 @@ TNode<RawPtrT> ToDirectStringAssembler::TryToSequential(
   BIND(&if_isexternal);
   {
 #if V8_STATIC_ROOTS_BOOL
-    GotoIf(IsUncachedExternalStringMap(var_map_.value()), if_bailout);
+    GotoIf(IsUncachedExternalStringMap(var_map_.value()), &if_isuncached);
 #else
     GotoIf(IsUncachedExternalStringInstanceType(var_instance_type_.value()),
-           if_bailout);
+           &if_isuncached);
 #endif
+    var_data = LoadExternalStringResourceDataPtr(CAST(var_string_.value()));
+    Goto(&have_data);
 
-    TNode<String> string = var_string_.value();
-    TNode<RawPtrT> result = LoadExternalStringResourceDataPtr(CAST(string));
+    // An uncached external string has no data pointer to load, so ask the
+    // resource. The result is only stable until the end of the current
+    // top-level task, see ExternalStringResourceBase::IsCacheable.
+    BIND(&if_isuncached);
+    {
+      Label if_isonebyte(this), if_istwobyte(this);
+      Branch(IsOneByte(), &if_isonebyte, &if_istwobyte);
+      BIND(&if_isonebyte);
+      var_data = ReinterpretCast<RawPtrT>(
+          ExternalOneByteStringGetChars(CAST(var_string_.value())));
+      Goto(&have_data);
+      BIND(&if_istwobyte);
+      var_data = ReinterpretCast<RawPtrT>(
+          ExternalTwoByteStringGetChars(CAST(var_string_.value())));
+      Goto(&have_data);
+    }
+
+    BIND(&have_data);
+    TNode<RawPtrT> result = var_data.value();
     if (ptr_kind == PTR_TO_STRING) {
       result = RawPtrSub(result,
                          IntPtrConstant(OFFSET_OF_DATA_START(SeqOneByteString) -
@@ -20905,14 +20956,6 @@ TNode<Smi> CodeStubAssembler::InitializeAndMaybeRefillMathRandom(
                             std::make_pair(type_tagged, native_context)));
 }
 
-TNode<String> CodeStubAssembler::TaggedToDirectString(TNode<Object> value,
-                                                      Label* fail) {
-  ToDirectStringAssembler to_direct(state(), CAST(value));
-  to_direct.TryToDirect(fail);
-  to_direct.PointerToData(fail);
-  return CAST(value);
-}
-
 PrototypeCheckAssembler::PrototypeCheckAssembler(
     compiler::CodeAssemblerState* state, Flags flags,
     TNode<NativeContext> native_context, TNode<Map> initial_prototype_map,
@@ -21918,45 +21961,6 @@ void CodeStubAssembler::StoreMathRandomState(
       state, offset + offsetof(MathRandom::State, s0), value.s0);
   StoreObjectFieldNoWriteBarrier<Uint64T>(
       state, offset + offsetof(MathRandom::State, s1), value.s1);
-}
-
-TNode<BoolT> CodeStubAssembler::IsMarked(TNode<Object> object) {
-  TNode<IntPtrT> cell;
-  TNode<IntPtrT> mask;
-  GetMarkBit(BitcastTaggedToWordForTagAndSmiBits(object), &cell, &mask);
-  // Marked only requires checking a single bit here.
-  return WordNotEqual(WordAnd(Load<IntPtrT>(cell), mask), IntPtrConstant(0));
-}
-
-void CodeStubAssembler::GetMarkBit(TNode<IntPtrT> object, TNode<IntPtrT>* cell,
-                                   TNode<IntPtrT>* mask) {
-  TNode<IntPtrT> page = BasePageFromAddress(object);
-  TNode<IntPtrT> bitmap =
-      IntPtrAdd(page, IntPtrConstant(MutablePage::MarkingBitmapOffset()));
-
-  {
-    // Temp variable to calculate cell offset in bitmap.
-    TNode<WordT> r0;
-    int shift = MarkingBitmap::kBitsPerCellLog2 + kTaggedSizeLog2 -
-                MarkingBitmap::kBytesPerCellLog2;
-    r0 = WordShr(object, IntPtrConstant(shift));
-    r0 = WordAnd(
-        r0,
-        IntPtrConstant((MemoryChunk::GetAlignmentMaskForAssembler() >> shift) &
-                       ~(MarkingBitmap::kBytesPerCell - 1)));
-    *cell = IntPtrAdd(bitmap, Signed(r0));
-  }
-  {
-    // Temp variable to calculate bit offset in cell.
-    TNode<WordT> r1;
-    r1 = WordShr(object, IntPtrConstant(kTaggedSizeLog2));
-    r1 =
-        WordAnd(r1, IntPtrConstant((1 << MarkingBitmap::kBitsPerCellLog2) - 1));
-    // It seems that LSB(e.g. cl) is automatically used, so no manual masking
-    // is needed. Uncomment the following line otherwise.
-    // WordAnd(r1, IntPtrConstant((1 << kBitsPerByte) - 1)));
-    *mask = WordShl(IntPtrConstant(1), r1);
-  }
 }
 
 // Word-to-Word32:

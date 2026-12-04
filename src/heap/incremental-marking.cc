@@ -33,7 +33,6 @@
 #include "src/heap/marking-visitor-inl.h"
 #include "src/heap/marking-visitor.h"
 #include "src/heap/memory-chunk-layout.h"
-#include "src/heap/minor-mark-sweep.h"
 #include "src/heap/mutable-page.h"
 #include "src/heap/pending-allocations.h"
 #include "src/heap/safepoint.h"
@@ -99,7 +98,6 @@ void IncrementalMarking::Observer::Step(int, Address, size_t) {
 IncrementalMarking::IncrementalMarking(Heap* heap, WeakObjects* weak_objects)
     : heap_(heap),
       major_collector_(heap->mark_compact_collector()),
-      minor_collector_(heap->minor_mark_sweep_collector()),
       weak_objects_(weak_objects),
       marking_state_(heap->marking_state()),
       incremental_marking_job_(
@@ -227,18 +225,7 @@ void IncrementalMarking::MarkRoots() {
                                 SkipRoot::kTracedHandles, SkipRoot::kWeak,
                                 SkipRoot::kReadOnlyBuiltins});
   } else {
-    DCHECK(IsMinorMarking());
-    YoungGenerationRootMarkingVisitor root_visitor(
-        heap_->minor_mark_sweep_collector());
-    heap_->IterateRoots(
-        &root_visitor,
-        base::EnumSet<SkipRoot>{
-            SkipRoot::kStack, SkipRoot::kMainThreadHandles, SkipRoot::kWeak,
-            SkipRoot::kExternalStringTable, SkipRoot::kGlobalHandles,
-            SkipRoot::kTracedHandles, SkipRoot::kOldGeneration,
-            SkipRoot::kReadOnlyBuiltins});
-    isolate()->global_handles()->IterateYoungStrongAndDependentRoots(
-        &root_visitor);
+    UNREACHABLE();
   }
 }
 
@@ -311,7 +298,7 @@ void IncrementalMarking::StartMarkingMajor() {
     // `StartMarking()` may call back into V8 in corner cases, requiring that
     // marking (including write barriers) is fully set up.
     TRACE_GC(heap()->tracer(), GCTracer::Scope::MC_MARK_EMBEDDER_PROLOGUE);
-    CppHeap::From(heap()->cpp_heap())->StartMarking();
+    heap()->cpp_heap()->StartMarking();
   }
 
   heap_->InvokeIncrementalMarkingEpilogueCallbacks();
@@ -323,51 +310,7 @@ void IncrementalMarking::StartMarkingMajor() {
   }
 }
 
-void IncrementalMarking::StartMarkingMinor() {
-  // Removed serializer_enabled() check because we don't do black allocation.
-
-  if (v8_flags.trace_incremental_marking) {
-    isolate()->PrintWithTimestamp(
-        "[IncrementalMarking] (MinorMS) Start marking\n");
-  }
-
-  heap_->FreeLinearAllocationAreas();
-  heap_->young_pending_allocations()->ResetVersion();
-
-  // We only reach this code if Heap::ShouldUseBackgroundThreads() returned
-  // true. So we can force the use of background threads here.
-  minor_collector_->StartMarking(true);
-  current_local_marking_worklists_ =
-      minor_collector_->local_marking_worklists();
-
-  marking_mode_ = MarkingMode::kMinorMarking;
-  heap_->SetIsMinorMarkingFlag(true);
-
-  {
-    Sweeper::PauseMajorSweepingScope pause_sweeping_scope(heap_->sweeper());
-    MarkingBarrier::ActivateYoung(heap());
-  }
-
-  {
-    TRACE_GC(heap()->tracer(), GCTracer::Scope::MINOR_MS_MARK_INCREMENTAL_SEED);
-    MarkRoots();
-  }
-
-  if (v8_flags.concurrent_minor_ms_marking && !heap_->IsTearingDown()) {
-    local_marking_worklists()->PublishWork();
-    heap_->concurrent_marking()->TryScheduleJob(
-        GarbageCollector::MINOR_MARK_SWEEPER);
-  }
-
-  if (v8_flags.trace_incremental_marking) {
-    isolate()->PrintWithTimestamp("[IncrementalMarking] (MinorMS) Running\n");
-  }
-
-  DCHECK(!is_compacting_);
-
-  // Allocation observers are not currently used by MinorMS because we don't
-  // do incremental marking.
-}
+void IncrementalMarking::StartMarkingMinor() { UNREACHABLE(); }
 
 void IncrementalMarking::StartBlackAllocation() {
   DCHECK(!black_allocation_);
@@ -469,7 +412,7 @@ std::pair<v8::base::TimeDelta, size_t> IncrementalMarking::CppHeapStep(
     v8::base::TimeDelta max_duration, std::optional<size_t> marked_bytes_limit,
     StepOrigin step_origin) {
   DCHECK(IsMarking());
-  auto* cpp_heap = CppHeap::From(heap_->cpp_heap());
+  auto* cpp_heap = heap_->cpp_heap();
   if (!cpp_heap->incremental_marking_supported()) {
     return {};
   }
@@ -652,7 +595,7 @@ size_t IncrementalMarking::GetScheduledBytes(StepOrigin step_origin) {
   // as the full marker marks both the young and old generations.
   size_t estimated_live_bytes = heap_->OldGenerationSizeOfObjects();
   if (v8_flags.incremental_marking_unified_schedule) {
-    estimated_live_bytes += CppHeap::From(heap_->cpp_heap())->used_size();
+    estimated_live_bytes += heap_->cpp_heap()->used_size();
   }
   const size_t marked_bytes_limit =
       schedule_->GetNextIncrementalStepDuration(estimated_live_bytes);
@@ -722,7 +665,7 @@ void IncrementalMarking::AdvanceOnAllocation() {
 bool IncrementalMarking::ShouldFinalize() const {
   DCHECK(IsMarking());
 
-  const auto* cpp_heap = CppHeap::From(heap_->cpp_heap());
+  const auto* cpp_heap = heap_->cpp_heap();
   return heap()
              ->mark_compact_collector()
              ->local_marking_worklists()

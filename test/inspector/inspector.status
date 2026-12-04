@@ -74,6 +74,7 @@
   'regress/regress-570558888': [PASS, ['not memory_corruption_api', SKIP]],
   'regress/regress-576575667': [PASS, ['not memory_corruption_api', SKIP]],
   'regress/regress-590064409': [PASS, ['not memory_corruption_api', SKIP]],
+  'regress/regress-592783266': [PASS, ['not memory_corruption_api', SKIP]],
   'regress/regress-api-function-with-user-script': [PASS, ['not memory_corruption_api', SKIP]],
   'regress/regress-crbug-568986689': [PASS, ['not memory_corruption_api', SKIP]],
 }],  # ALWAYS
@@ -143,6 +144,7 @@
   'regress/regress-572834323': [SKIP],
   'regress/regress-576981470': [SKIP],
   'regress/regress-577352626': [SKIP],
+  'regress/regress-578381963': [SKIP],
   'regress/regress-580839926': [SKIP],
   'regress/regress-581361633': [SKIP],
   'regress/regress-crbug-1032042': [SKIP],
@@ -295,9 +297,9 @@
 }], # stress_js_bg_compile_wasm_code_gc
 
 ##############################################################################
-['variant == always_sparkplug or variant == always_sparkplug_and_stress_regexp_jit', {
+['variant == always_sparkplug or variant == always_sparkplug_and_stress_regexp_jit or variant == sparkplug_reg_cache', {
   'debugger/regress-532099983': [SKIP],
-}],  # variant == always_sparkplug or variant == always_sparkplug_and_stress_regexp_jit
+}],  # variant == always_sparkplug or variant == always_sparkplug_and_stress_regexp_jit or variant == sparkplug_reg_cache
 
 ##############################################################################
 ['variant == stress_concurrent_allocation', {
@@ -343,6 +345,7 @@
   'debugger/restart-frame/restart-inlined-frame': [SKIP],
   'debugger/value-unavailable-scopes': [SKIP],
   'debugger/wasm-inlined-breakpoints': [SKIP],
+  'regress/regress-578381963': [SKIP],
   'regress/regress-586444654': [SKIP],
 }], # lite_mode or variant in (nooptimization, jitless, assert_types)
 
@@ -408,6 +411,7 @@
   # Wasm-into-JS body inlining is not supported on 32-bit platforms.
   'debugger/wasm-inlined-breakpoints': [SKIP],
   'debugger/wasm-inlined-frame-summary': [SKIP],
+  'regress/regress-578381963': [SKIP],
 }],  # 'arch in (ia32, arm, riscv32)'
 
 ##############################################################################

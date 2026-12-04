@@ -155,7 +155,7 @@
 #include "src/debug/debug-wasm-objects.h"
 #include "src/trap-handler/trap-handler.h"
 #include "src/wasm/baseline/liftoff-compiler.h"
-#include "src/wasm/stacks.h"
+#include "src/wasm/stacks-inl.h"
 #include "src/wasm/wasm-code-manager.h"
 #include "src/wasm/wasm-code-pointer-table-inl.h"
 #include "src/wasm/wasm-engine.h"
@@ -973,14 +973,6 @@ MaybeDirectHandle<WasmSuspenderObject> TryGetWasmSuspender(
 }
 #endif  // V8_ENABLE_WEBASSEMBLY
 
-int GetGeneratorBytecodeOffset(
-    DirectHandle<JSGeneratorObject> generator_object) {
-  // The stored bytecode offset is relative to a different base than what
-  // is used in the source position table, hence the subtraction.
-  return Smi::ToInt(generator_object->input_or_debug_pos()) -
-         (BytecodeArray::kHeaderSize - kHeapObjectTag);
-}
-
 class CallSiteBuilder {
  public:
   CallSiteBuilder(Isolate* isolate, FrameSkipMode mode, uint32_t limit,
@@ -1056,7 +1048,7 @@ class CallSiteBuilder {
     DirectHandle<JSAny> receiver(generator_object->receiver(), isolate_);
     DirectHandle<BytecodeArray> code(
         function->shared()->GetBytecodeArray(isolate_), isolate_);
-    int offset = GetGeneratorBytecodeOffset(generator_object);
+    int offset = generator_object->code_offset(*code);
 
     AppendFrame(receiver, function, code, offset, flags);
   }
@@ -2420,13 +2412,13 @@ void Isolate::PrintMinimalStack(FILE* out) {
 }
 
 void Isolate::ReportStackAsCrashKey() {
-  if (!HasCrashKeyStringCallbacks()) {
+  if (!V8::HasCrashKeyCallbacks()) {
     return;
   }
 
   constexpr size_t kMaximumStackLengthBytes = 1024;
   std::string stack = BuildMinimalStack(kMaximumStackLengthBytes);
-  AddCrashKeyString("v8-oom-stack", CrashKeySize::Size1024, stack);
+  V8::AddCrashKey("v8-oom-stack", CrashKeySize::Size1024, stack);
 }
 
 void Isolate::SetFailedAccessCheckCallback(
@@ -2521,22 +2513,28 @@ Tagged<Object> Isolate::StackOverflow() {
   // frames until we reach this method.
   // If this DCHECK fails, one of the frames on the stack should be augmented by
   // an additional stack check.
+#ifdef DEBUG
 #if defined(V8_USE_ADDRESS_SANITIZER) || defined(MEMORY_SANITIZER)
   // Allow for a bit more overflow in sanitizer builds, because C++ frames take
   // significantly more space there.
-  DCHECK_GE(GetCurrentStackPosition(), stack_guard()->real_climit() - 64 * KB);
+  constexpr uintptr_t kStackOverflowSlack = 64 * KB;
 #elif (defined(V8_TARGET_ARCH_RISCV64) || defined(V8_TARGET_ARCH_RISCV32)) && \
     defined(USE_SIMULATOR)
   // Allow for more overflow on riscv simulator, because C++ frames take more
   // there.
-  DCHECK_GE(GetCurrentStackPosition(), stack_guard()->real_climit() - 12 * KB);
+  constexpr uintptr_t kStackOverflowSlack = 12 * KB;
 #elif defined(ENABLE_SLOW_DCHECKS) && V8_HAS_ATTRIBUTE_TRIVIAL_ABI
   // In this configuration, direct handles are not trivially copyable. This
   // prevents some C++ compiler optimizations and uses more stack space.
-  DCHECK_GE(GetCurrentStackPosition(), stack_guard()->real_climit() - 10 * KB);
+  constexpr uintptr_t kStackOverflowSlack = 10 * KB;
 #else
-  DCHECK_GE(GetCurrentStackPosition(), stack_guard()->real_climit() - 8 * KB);
+  constexpr uintptr_t kStackOverflowSlack = 8 * KB;
 #endif
+  const uintptr_t real_climit = stack_guard()->real_climit();
+  DCHECK_GE(GetCurrentStackPosition(), real_climit > kStackOverflowSlack
+                                           ? real_climit - kStackOverflowSlack
+                                           : 0);
+#endif  // DEBUG
 
   if (v8_flags.correctness_fuzzer_suppressions) {
     base::FatalNoSecurityImpact("Aborting on stack overflow");
@@ -2954,8 +2952,10 @@ Tagged<Object> Isolate::UnwindAndFindHandler() {
           PrintF("Switch from stack %d to %d (throw)\n", active_stack->id(),
                  parent->id());
         }
-        SwitchStacks<wasm::JumpBuffer::Retired, wasm::JumpBuffer::Inactive>(
-            active_stack, parent, kNullAddress, kNullAddress, kNullAddress);
+        wasm::SwitchStacks<wasm::JumpBuffer::Retired,
+                           wasm::JumpBuffer::Inactive>(
+            this, active_stack, parent, kNullAddress, kNullAddress,
+            kNullAddress);
         if (suspender->has_parent() && parent == suspender->parent()->stack()) {
           // Exception escapes the current suspender, unwind to the parent.
           DCHECK_NULL(suspender->stack());
@@ -3499,9 +3499,10 @@ HandlerTable::CatchPrediction PredictException(const FrameSummary& summary,
 
 HandlerTable::CatchPrediction PredictExceptionFromGenerator(
     DirectHandle<JSGeneratorObject> generator, Isolate* isolate) {
-  return PredictExceptionFromBytecode(
-      generator->function()->shared()->GetBytecodeArray(isolate),
-      GetGeneratorBytecodeOffset(generator));
+  Tagged<BytecodeArray> bytecode =
+      generator->function()->shared()->GetBytecodeArray(isolate);
+  return PredictExceptionFromBytecode(bytecode,
+                                      generator->code_offset(bytecode));
 }
 
 Isolate::CatchType ToCatchType(HandlerTable::CatchPrediction prediction) {
@@ -4640,107 +4641,6 @@ void Isolate::AddSharedWasmMemory(
   heap()->set_shared_wasm_memories(*shared_wasm_memories);
 }
 
-template <wasm::JumpBuffer::StackState new_state_of_old_stack,
-          wasm::JumpBuffer::StackState expected_target_state>
-void Isolate::SwitchStacks(wasm::StackMemory* from, wasm::StackMemory* to,
-                           Address sp, Address fp, Address pc) {
-  SBXCHECK_EQ(from->jmpbuf()->state, wasm::JumpBuffer::Active);
-  DCHECK_EQ(from, isolate_data()->active_stack());
-  constexpr bool is_resume =
-      expected_target_state == wasm::JumpBuffer::Suspended;
-#if DEBUG
-  constexpr bool is_return =
-      new_state_of_old_stack == wasm::JumpBuffer::Retired;
-  constexpr bool is_suspend =
-      new_state_of_old_stack == wasm::JumpBuffer::Suspended;
-#endif
-
-  from->jmpbuf()->state = new_state_of_old_stack;
-  if constexpr (new_state_of_old_stack != wasm::JumpBuffer::Retired) {
-    from->jmpbuf()->sp = sp;
-    from->jmpbuf()->fp = fp;
-    from->jmpbuf()->pc = pc;
-    from->jmpbuf()->stack_limit =
-        reinterpret_cast<void*>(stack_guard()->real_jslimit());
-
-    from->jmpbuf()->is_on_central_stack =
-        thread_local_top()->is_on_central_stack_flag_;
-    from->set_contains_only_old_pointers(false);
-  }
-  SBXCHECK_EQ(to->jmpbuf()->state, expected_target_state);
-  to->jmpbuf()->state = wasm::JumpBuffer::Active;
-  isolate_data()->set_active_stack(to);
-  DisallowGarbageCollection no_gc;
-  if constexpr (is_resume) {
-    // To resume multiple stacks at once, we have to update the parent of the
-    // tail of the list:
-    wasm::StackMemory* tail = to;
-    while (tail->jmpbuf()->parent != nullptr) {
-      tail = tail->jmpbuf()->parent;
-    }
-    tail->jmpbuf()->parent = from;
-  } else {
-    // Return or suspend.
-    static_assert(expected_target_state == wasm::JumpBuffer::Inactive);
-    wasm::StackMemory* prev = from;
-    wasm::StackMemory* skipped = from->jmpbuf()->parent;
-    while (skipped != to) {
-      // Should have been checked already.
-      DCHECK(!skipped->jmpbuf()->is_on_central_stack);
-      prev = skipped;
-      skipped = skipped->jmpbuf()->parent;
-    }
-    // Clear the parent to mark the end of the suspended stack chain.
-    prev->jmpbuf()->parent = nullptr;
-  }
-  uintptr_t limit = reinterpret_cast<uintptr_t>(to->jmpbuf()->stack_limit);
-  // Synchronize the stack limit with the active continuation for
-  // stack-switching. This can be done before or after changing the stack
-  // pointer itself, as long as we update both before the next stack check.
-  // {StackGuard::SetStackLimitForStackSwitching} doesn't update the value of
-  // the jslimit if it contains a sentinel value, and it is also thread-safe. So
-  // if an interrupt is requested before, during or after this call, it will be
-  // preserved and handled at the next stack check.
-  stack_guard()->SetStackLimitForStackSwitching(limit);
-
-  // Update the central stack info.
-  if (to->jmpbuf()->is_on_central_stack) {
-    DCHECK(is_suspend || is_return);
-    DCHECK_EQ(expected_target_state, wasm::JumpBuffer::Inactive);
-    thread_local_top()->is_on_central_stack_flag_ = true;
-    thread_local_top()->central_stack_sp_ = to->central_stack_sp();
-#if DEBUG
-    from->set_central_stack_sp(kNullAddress);
-#endif
-    thread_local_top()->central_stack_limit_ =
-        reinterpret_cast<Address>(to->jmpbuf()->stack_limit);
-  } else if (thread_local_top()->is_on_central_stack_flag_) {
-    thread_local_top()->is_on_central_stack_flag_ = false;
-    if (is_resume) {
-      // Record the current central stack SP, we will switch back to it for
-      // non-wasm calls. Save the previous value to restore it when we return to
-      // this stack.
-      from->set_central_stack_sp(thread_local_top()->central_stack_sp_);
-      thread_local_top()->central_stack_sp_ = from->jmpbuf()->sp;
-      thread_local_top()->central_stack_limit_ =
-          reinterpret_cast<Address>(from->jmpbuf()->stack_limit);
-    }
-  }
-}
-
-template void
-Isolate::SwitchStacks<wasm::JumpBuffer::Suspended, wasm::JumpBuffer::Inactive>(
-    wasm::StackMemory* from, wasm::StackMemory* to, Address sp, Address fp,
-    Address pc);
-template void
-Isolate::SwitchStacks<wasm::JumpBuffer::Inactive, wasm::JumpBuffer::Suspended>(
-    wasm::StackMemory* from, wasm::StackMemory* to, Address sp, Address fp,
-    Address pc);
-template void
-Isolate::SwitchStacks<wasm::JumpBuffer::Retired, wasm::JumpBuffer::Inactive>(
-    wasm::StackMemory* from, wasm::StackMemory* to, Address sp, Address fp,
-    Address pc);
-
 void Isolate::RetireWasmStack(wasm::StackMemory* stack) {
   // Clear the owning {WasmStackObject}'s external pointer to prevent a UAF.
 #ifdef V8_COMPRESS_POINTERS
@@ -5033,6 +4933,14 @@ void Isolate::CheckIsolateLayout() {
   static_assert(static_cast<int>(OFFSET_OF(
                     Isolate, isolate_data_.external_pointer_table_)) ==
                 Internals::kIsolateExternalPointerTableOffset);
+
+  static_assert(
+      static_cast<int>(OFFSET_OF(Isolate, isolate_data_.cpp_heap_cage_base_)) ==
+      Internals::kIsolateCppHeapCageBaseOffset);
+
+  static_assert(static_cast<int>(OFFSET_OF(
+                    Isolate, isolate_data_.cpp_heap_pointer_table_)) ==
+                Internals::kIsolateCppHeapPointerTableOffset);
 
   static_assert(static_cast<int>(OFFSET_OF(
                     Isolate, isolate_data_.shared_external_pointer_table_)) ==
@@ -5477,6 +5385,8 @@ Isolate::~Isolate() {
   store_stub_cache_ = nullptr;
   delete define_own_stub_cache_;
   define_own_stub_cache_ = nullptr;
+  delete prototype_has_cache_;
+  prototype_has_cache_ = nullptr;
 
   delete materialized_object_store_;
   materialized_object_store_ = nullptr;
@@ -6289,6 +6199,7 @@ bool Isolate::Init(SnapshotData* startup_snapshot_data,
   load_stub_cache_ = new StubCache(this);
   store_stub_cache_ = new StubCache(this);
   define_own_stub_cache_ = new StubCache(this);
+  prototype_has_cache_ = new PrototypeHasCache();
   materialized_object_store_ = new MaterializedObjectStore(this);
   regexp_stack_ = regexp::Stack::New();
   isolate_data_.set_regexp_static_result_offsets_vector(
@@ -6963,8 +6874,9 @@ bool Isolate::use_optimizer() {
          CpuFeatures::SupportsOptimizer() && !is_precise_count_code_coverage();
 }
 
-bool Isolate::NeedsDetailedOptimizedCodeLineInfo() const {
-  return NeedsSourcePositions() || detailed_source_positions_for_profiling();
+bool Isolate::NeedsSourcePositionTables() const {
+  return NeedsSourcePositionsAndLineEnds() ||
+         detailed_source_positions_for_profiling();
 }
 
 bool Isolate::IsLoggingCodeCreation() const {
@@ -6977,7 +6889,7 @@ bool Isolate::AllowsCodeCompaction() const {
   return v8_flags.compact_code_space && logger()->allows_code_compaction();
 }
 
-bool Isolate::NeedsSourcePositions() const {
+bool Isolate::NeedsSourcePositionsAndLineEnds() const {
   return
       // Static conditions.
       v8_flags.trace_deopt || v8_flags.trace_turbo ||
@@ -7693,68 +7605,26 @@ FilterETWSessionByURLResult Isolate::RunFilterETWSessionByURLCallback(
 
 #endif  // V8_ENABLE_ETW_STACK_WALKING
 
-void Isolate::SetCrashKeyStringCallbacks(
-    AllocateCrashKeyStringCallback allocate_callback,
-    SetCrashKeyStringCallback set_callback) {
-  allocate_crash_key_string_callback_ = allocate_callback;
-  set_crash_key_string_callback_ = set_callback;
-}
-
-bool Isolate::HasCrashKeyStringCallbacks() {
-  if (V8::HasCrashKeyCallbacks()) return true;
-  DCHECK_EQ(static_cast<bool>(allocate_crash_key_string_callback_),
-            static_cast<bool>(set_crash_key_string_callback_));
-  return static_cast<bool>(allocate_crash_key_string_callback_);
-}
-
-CrashKey Isolate::AllocateCrashKeyString(const char key[], CrashKeySize size) {
-  if (V8::HasCrashKeyCallbacks()) {
-    return V8::AllocateCrashKey(key, size);
-  }
-  CHECK(HasCrashKeyStringCallbacks());
-#if DEBUG
-  // Keys are limited in their length, see
-  // crash_reporter::internal::kCrashKeyStorageKeySize in
-  // components/crash/core/common/crash_key.h.
-  static constexpr size_t kCrashKeyStorageKeySize = 40;
-  DCHECK_LT(strlen(key), kCrashKeyStorageKeySize);
-#endif  // DEBUG
-  return allocate_crash_key_string_callback_(key, size);
-}
-
-CrashKey Isolate::AddCrashKeyString(const char key[], CrashKeySize size,
-                                    std::string_view value) {
-  CrashKey crash_key = AllocateCrashKeyString(key, size);
-  SetCrashKeyString(crash_key, value);
-  return crash_key;
-}
-
-void Isolate::SetCrashKeyString(CrashKey key, std::string_view value) {
-  if (!key) return;
-  if (V8::HasCrashKeyCallbacks()) {
-    V8::SetCrashKey(key, value);
-    return;
-  }
-  if (!set_crash_key_string_callback_) return;
-  set_crash_key_string_callback_(key, value);
-}
-
 void Isolate::SetReleaseCppHeapCallback(
     v8::Isolate::ReleaseCppHeapCallback callback) {
   release_cpp_heap_callback_ = callback;
 }
 
-void Isolate::RunReleaseCppHeapCallback(std::unique_ptr<v8::CppHeap> cpp_heap) {
+void Isolate::RunReleaseCppHeapCallback(std::unique_ptr<CppHeap> cpp_heap) {
   if (release_cpp_heap_callback_) {
+    // Collect the objects that only this isolate kept alive, so that their
+    // finalizers never run with a different isolate attached. This must happen
+    // before the token is invalidated, as finalizers check it.
+    cpp_heap->CollectGarbageOnReleaseForTesting();
     // Invalidate the isolate alive token, as the CppHeap will continue to exist
     // after the isolate is destroyed.
-    CppHeap::From(cpp_heap.get())->invalidate_isolate_alive_token();
+    cpp_heap->invalidate_isolate_alive_token();
     release_cpp_heap_callback_(std::move(cpp_heap));
   }
 }
 
 std::shared_ptr<bool> Isolate::cpp_heap_isolate_alive_token() const {
-  return CppHeap::From(heap_.cpp_heap())->isolate_alive_token();
+  return heap_.cpp_heap()->isolate_alive_token();
 }
 
 #ifdef V8_ENABLE_PROMISE_HOOKS
@@ -8066,9 +7936,8 @@ void Isolate::DetachGlobal(DirectHandle<NativeContext> env) {
   if (v8_flags.track_detached_contexts) AddDetachedContext(env);
   DCHECK(global_proxy->IsDetached());
   env->set_microtask_queue(this, nullptr);
-  // Invalidate the EnqueueMicrotask cache if it references this context.
   if (current_microtask_native_context() == *env) {
-    set_current_microtask_native_context(Smi::zero());
+    ClearCurrentMicrotaskQueueCache();
   }
   // Set security token back to default (unique) state making sure that only
   // accesses from the same native context are allowed.
@@ -8077,6 +7946,23 @@ void Isolate::DetachGlobal(DirectHandle<NativeContext> env) {
   // for the rewired global proxy from the detached context.
   JSObject::InvalidatePrototypeValidityCell(env->global_object());
 }
+
+#ifdef VERIFY_HEAP
+void Isolate::VerifyCurrentMicrotaskQueueCache() {
+  Tagged<Object> context = isolate_data_.current_microtask_native_context_;
+  MicrotaskQueue* queue = isolate_data_.current_microtask_queue_;
+  if (queue == nullptr) {
+    CHECK_EQ(context, Smi::zero());
+    return;
+  }
+#ifdef V8_ENABLE_SANDBOX
+  // The cached context is an in-sandbox value that may have been corrupted.
+  if (v8_flags.sandbox_testing || v8_flags.sandbox_fuzzing) return;
+#endif  // V8_ENABLE_SANDBOX
+  CHECK(IsNativeContext(context));
+  CHECK_EQ(Cast<NativeContext>(context)->microtask_queue(this), queue);
+}
+#endif  // VERIFY_HEAP
 
 void Isolate::SetIsLoading(bool is_loading) {
   if (is_loading) {
@@ -8263,52 +8149,52 @@ bool StackLimitCheck::HandleStackOverflowAndTerminationRequest() {
   return false;
 }
 
+namespace {
+// Guard {sp - gap} against unsigned underflow when a 32-bit stack sits below
+// {gap} (e.g. a low-placed secondary Wasm stack).
+bool StackBelowLimitWithGap(uintptr_t sp, uintptr_t gap, uintptr_t limit) {
+  return sp < gap || sp - gap < limit;
+}
+}  // namespace
+
 bool StackLimitCheck::JsHasOverflowed(uintptr_t gap) const {
   StackGuard* stack_guard = isolate_->stack_guard();
 #ifdef USE_SIMULATOR
   // The simulator uses a separate JS stack.
   Address jssp_address = Simulator::current(isolate_)->get_sp();
   uintptr_t jssp = static_cast<uintptr_t>(jssp_address);
-  if (jssp - gap < stack_guard->real_jslimit()) return true;
+  if (StackBelowLimitWithGap(jssp, gap, stack_guard->real_jslimit())) {
+    return true;
+  }
 #endif  // USE_SIMULATOR
-  return GetCurrentStackPosition() - gap < stack_guard->real_climit();
+  return StackBelowLimitWithGap(GetCurrentStackPosition(), gap,
+                                stack_guard->real_climit());
 }
 
 #if V8_ENABLE_WEBASSEMBLY
 bool StackLimitCheck::WasmHasOverflowed(uintptr_t gap) const {
-  StackGuard* stack_guard = isolate_->stack_guard();
   wasm::StackMemory* active_stack = isolate_->isolate_data()->active_stack();
-  uintptr_t sp = 0;
-  uintptr_t limit = 0;
-  auto fp = isolate_->thread_local_top()->c_entry_fp_;
+  Address fp = isolate_->thread_local_top()->c_entry_fp_;
   // This must be called from a runtime function, so we must be on the central
   // stack and the CEntry FP must be set.
   DCHECK(isolate_->IsOnCentralStack());
   DCHECK_NE(fp, 0);
-  if (active_stack->Contains(fp)) {
+  if (!active_stack->IsCentral() && active_stack->Contains(fp)) {
     // If wasm was running on a secondary stack, we had to switch to the central
     // stack to perform this check, and the current SP is not relevant in this
     // case. Check whether the wasm SP overflowed the wasm stack limit instead.
-    sp = fp + ExitFrameConstants::kCallerSPDisplacement;
-    limit = reinterpret_cast<uintptr_t>(active_stack->jslimit());
-  } else {
-#ifdef USE_SIMULATOR
-    // The simulator uses a separate JS stack.
-    // Use it if code is executed on the central stack.
-    Address jssp_address = Simulator::current(isolate_)->get_sp();
-    uintptr_t jssp = static_cast<uintptr_t>(jssp_address);
-    if (jssp - gap < stack_guard->real_jslimit()) return true;
-#endif  // USE_SIMULATOR
-    sp = GetCurrentStackPosition();
-    limit = stack_guard->real_climit();
+    uintptr_t sp = fp + ExitFrameConstants::kCallerSPDisplacement;
+    uintptr_t limit = reinterpret_cast<uintptr_t>(active_stack->jslimit());
+    return StackBelowLimitWithGap(sp, gap, limit);
   }
-  return sp - gap < limit;
+  return JsHasOverflowed(gap);
 }
 
 bool StackLimitCheck::WasmGrowableStackHasOverflowed(uintptr_t gap) const {
   // Initial stack overflow check for growable stacks.
   // Called from a fast C call, check the current SP directly.
   wasm::StackMemory* active_stack = isolate_->isolate_data()->active_stack();
+  DCHECK(!active_stack->IsCentral());
 #ifdef USE_SIMULATOR
   uintptr_t sp = Simulator::current(isolate_)->get_sp();
 #else
@@ -8316,7 +8202,7 @@ bool StackLimitCheck::WasmGrowableStackHasOverflowed(uintptr_t gap) const {
 #endif
   DCHECK(active_stack->Contains(sp));
   uintptr_t limit = reinterpret_cast<uintptr_t>(active_stack->jslimit());
-  return sp - gap < limit;
+  return StackBelowLimitWithGap(sp, gap, limit);
 }
 #endif
 

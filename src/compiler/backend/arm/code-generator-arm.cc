@@ -943,7 +943,7 @@ CodeGenerator::CodeGenResult CodeGenerator::AssembleArchInstruction(
         pc_offset = __ CallCFunction(func, num_parameters,
                                      set_isolate_data_slots, &return_location);
       }
-      RecordSafepoint(instr->reference_map(), pc_offset);
+      RecordSafepoint(instr, pc_offset);
 
       if (instr->HasCallDescriptorFlag(CallDescriptor::kHasExceptionHandler)) {
         handlers_.push_back({nullptr, pc_offset});
@@ -1055,15 +1055,17 @@ CodeGenerator::CodeGenResult CodeGenerator::AssembleArchInstruction(
 
       Register lhs_register = sp;
       uint32_t offset;
+      Condition cmp_cond = al;
 
       if (ShouldApplyOffsetToStackCheck(instr, &offset)) {
         lhs_register = i.TempRegister(0);
-        __ sub(lhs_register, sp, Operand(offset));
+        __ sub(lhs_register, sp, Operand(offset), SetCC);
+        cmp_cond = hs;
       }
 
       constexpr size_t kValueIndex = 0;
       DCHECK(instr->InputAt(kValueIndex)->IsRegister());
-      __ cmp(lhs_register, i.InputRegister(kValueIndex));
+      __ cmp(lhs_register, i.InputRegister(kValueIndex), cmp_cond);
       break;
     }
     case kArchStackCheckOffset:
@@ -4018,17 +4020,11 @@ void CodeGenerator::AssembleConstructFrame() {
     Label done;
 
     // If the frame is bigger than the stack, we throw the stack overflow
-    // exception unconditionally. Thereby we can avoid the integer overflow
-    // check in the condition code.
+    // exception unconditionally. Otherwise check that at least {stack_space}
+    // bytes remain between {sp} and the real stack limit without 32-bit
+    // wraparound at either end of the address space.
     if (stack_space < static_cast<size_t>(v8_flags.stack_size) * KB) {
-      UseScratchRegisterScope temps(masm());
-      Register stack_limit = temps.Acquire();
-      __ LoadStackLimit(stack_limit, StackLimitKind::kRealStackLimit);
-      if (stack_space > 0) {
-        __ add(stack_limit, stack_limit,
-               Operand(static_cast<int32_t>(stack_space)));
-      }
-      __ cmp(sp, stack_limit);
+      __ CompareRealStackLimit(static_cast<uint32_t>(stack_space));
       __ b(cs, &done);
     }
 

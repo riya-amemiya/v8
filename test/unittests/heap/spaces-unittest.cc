@@ -809,44 +809,11 @@ TEST_F(SpacesTest, SemiSpaceNewSpace) {
       heap, heap->InitialSemiSpaceSize(), heap->InitialSemiSpaceSize(),
       heap->InitialSemiSpaceSize());
   MainAllocator allocator(heap->main_thread_local_heap(), new_space.get(),
-                          MainAllocator::kNewGeneration, &allocation_info);
+                          &allocation_info);
   CHECK(new_space->MaximumCapacity());
 
   size_t successful_allocations = 0;
   while (new_space->Available() >= kMaxRegularHeapObjectSize) {
-    AllocationResult allocation = allocator.AllocateRaw(
-        SafeHeapObjectSize(kMaxRegularHeapObjectSize), kTaggedAligned,
-        AllocationOrigin::kRuntime, AllocationHint());
-    if (allocation.IsFailure()) break;
-    successful_allocations++;
-    Tagged<Object> obj = allocation.ToObjectChecked();
-    Tagged<HeapObject> ho = Cast<HeapObject>(obj);
-    CHECK(new_space->Contains(ho));
-  }
-  CHECK_LT(0, successful_allocations);
-
-  new_space.reset();
-  memory_allocator->ReleasePooledChunksImmediately();
-}
-
-TEST_F(SpacesTest, PagedNewSpace) {
-  if (v8_flags.single_generation) return;
-  ManualGCScope manual_gc_scope(i_isolate());
-  Isolate* isolate = i_isolate();
-  Heap* heap = isolate->heap();
-  TestMemoryAllocatorScope test_allocator_scope(isolate, heap->MaxReserved());
-  MemoryAllocator* memory_allocator = test_allocator_scope.allocator();
-  LinearAllocationArea allocation_info;
-
-  auto new_space = std::make_unique<PagedNewSpace>(
-      heap, heap->InitialSemiSpaceSize(), heap->InitialSemiSpaceSize(),
-      heap->InitialSemiSpaceSize());
-  MainAllocator allocator(heap->main_thread_local_heap(), new_space.get(),
-                          MainAllocator::kNewGeneration, &allocation_info);
-  GrowNewSpaceToMaximumCapacity();
-
-  size_t successful_allocations = 0;
-  while (true) {
     AllocationResult allocation = allocator.AllocateRaw(
         SafeHeapObjectSize(kMaxRegularHeapObjectSize), kTaggedAligned,
         AllocationOrigin::kRuntime, AllocationHint());
@@ -870,7 +837,7 @@ TEST_F(SpacesTestWithSmallHeap, OldSpace) {
 
   auto old_space = std::make_unique<OldSpace>(heap);
   MainAllocator allocator(heap->main_thread_local_heap(), old_space.get(),
-                          MainAllocator::kOldGeneration, &allocation_info);
+                          &allocation_info);
   const int obj_size = kMaxRegularHeapObjectSize;
 
   size_t successful_allocations = 0;

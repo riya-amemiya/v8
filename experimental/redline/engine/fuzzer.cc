@@ -38,13 +38,42 @@ namespace redline {
 REDLINE_TUNABLE(kExploreTimeoutFactor, "explore.timeout_factor", 4, 1, 16,
                 "timeout of the instrumented run of a runtime-assisted "
                 "mutator, as a multiple of the target timeout");
+REDLINE_TUNABLE(kRespawnAfterIsolateMutation,
+                "target.respawn_after_isolate_mutation", 0, 0, 1,
+                "respawn the d8 child after a program calls an "
+                "isolate-mutating native (0: off, 1: on)");
 
 namespace {
 
 constexpr char kLog[] = "fuzz";
+
+bool HasBundleArg(const std::vector<std::string>& args) {
+  return std::any_of(args.begin(), args.end(),
+                     [](const std::string& arg) { return arg == "--bundle"; });
+}
 constexpr size_t kMaxSavedOutput = static_cast<size_t>(64) * 1024;
 // Retries of a round of a mutation chain whose mutator could not apply.
 constexpr int kMaxNoopRetries = 3;
+
+// V8 runtime natives that change isolate-wide settings or codegen state for
+// later scripts in the same `d8` process.
+constexpr std::string_view kIsolateMutatingNatives[] = {
+    "DisallowWasmCodegen",        "SetWasmCompileControls",
+    "SetWasmInstantiateControls", "WasmEnterDebugging",
+    "FreezeWasmLazyCompilation",  "DisallowCodegenFromStrings",
+    "SetAllowAtomicsWait",        "EnableCodeLoggingForTesting",
+    "SetBatterySaverMode",        "SetPriorityBestEffort",
+    "SetPriorityUserVisible",     "SetPriorityUserBlocking",
+};
+
+constexpr std::string_view kImportOomMarkers[] = {
+    "WebAssembly.Memory(): could not allocate memory",
+    "Cannot allocate Wasm memory",
+    "Cannot allocate Wasm interpreter stack",
+    "Array buffer allocation failed",
+    "Out of memory: wasm",
+    "Wasm code commit",
+};
 
 // Keeps the random d8 flags of a target while it lives: a new target
 // process gets the flags of the last one. The reruns, the minimization and
@@ -154,19 +183,66 @@ bool FiltersCrashProbes(const std::vector<std::string>& args) {
   });
 }
 
+bool CallsIsolateMutatingNative(std::string_view source) {
+  auto is_ident = [](unsigned char c) {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+           (c >= '0' && c <= '9') || c == '_';
+  };
+  auto is_ws = [](char c) {
+    return c == ' ' || c == '\t' || c == '\n' || c == '\r';
+  };
+  size_t pos = 0;
+  while ((pos = source.find('%', pos)) != std::string_view::npos) {
+    pos++;
+    const size_t start = pos;
+    while (pos < source.size() &&
+           is_ident(static_cast<unsigned char>(source[pos]))) {
+      pos++;
+    }
+    if (pos == start) {
+      continue;
+    }
+    const std::string_view name = source.substr(start, pos - start);
+    size_t after = pos;
+    while (after < source.size() && is_ws(source[after])) {
+      after++;
+    }
+    if (after >= source.size() || source[after] != '(') {
+      continue;
+    }
+    for (std::string_view native : kIsolateMutatingNatives) {
+      if (name == native) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+bool IsImportOomError(std::string_view output) {
+  for (std::string_view marker : kImportOomMarkers) {
+    if (output.find(marker) != std::string_view::npos) {
+      return true;
+    }
+  }
+  return false;
+}
+
 bool ExceedsMutantNodeLimit(const fast::Tree& tree, size_t max_nodes) {
   return tree.root() != nullptr &&
          fast::CountNodesUpTo(tree.root(), max_nodes) > max_nodes;
 }
 
-uint64_t MinimizerProbeTimeout(const FuzzConfig& config,
-                               uint64_t exec_time_us) {
+uint64_t MinimizerProbeTimeout(const FuzzConfig& config, uint64_t exec_time_us,
+                               uint64_t max_timeout_us) {
   auto probe = static_cast<uint64_t>(config.probe_timeout_factor *
                                          static_cast<double>(exec_time_us) +
                                      config.probe_timeout_extra_ms * 1000.0);
   probe = std::max(probe,
                    static_cast<uint64_t>(config.probe_timeout_min_ms * 1000.0));
-  return std::min(probe, config.target.timeout_us);
+  const uint64_t ceiling =
+      max_timeout_us > 0 ? max_timeout_us : config.target.timeout_us;
+  return std::min(probe, ceiling);
 }
 
 uint64_t TightenedProbeTimeout(const FuzzConfig& config,
@@ -241,7 +317,6 @@ CheckResult RunDeterminismCheck(
                              CheckRun* run)>& rerun) {
   CheckResult result;
   result.pending_held = pending_held;
-  const bool claimed_was_empty = claimed.empty();
   std::vector<uint32_t>& edges = result.edges;
   edges = std::move(claimed);
   // Only edges of the candidate go here, never edges of a pending commit.
@@ -264,7 +339,7 @@ CheckResult RunDeterminismCheck(
   // candidate that still loses edges after max_reruns reruns did not
   // converge and is dropped. A program of --import-all can have no new
   // edges. It also runs again, so that only reliable programs are published.
-  while (result.deterministic && (!edges.empty() || claimed_was_empty)) {
+  while (result.deterministic && (!edges.empty() || rules.keep_without_edges)) {
     const int required = full ? rules.min_reruns : clean_reruns;
     if (stable >= rules.min_stable_reruns && result.reruns >= required) {
       result.converged = true;
@@ -300,8 +375,7 @@ CheckResult RunDeterminismCheck(
   }
   // Only --import-all publishes a program without new edges. It must still
   // run reliably.
-  const bool keep_without_edges =
-      edges.empty() && claimed_was_empty && rules.keep_without_edges;
+  const bool keep_without_edges = edges.empty() && rules.keep_without_edges;
   result.survived = result.deterministic && result.converged &&
                     (!edges.empty() || keep_without_edges);
   if (!result.survived) {
@@ -404,7 +478,9 @@ class Worker {
         flags_rng_((fuzzer->config().seed * 0x9E3779B97F4A7C15ull +
                     static_cast<uint64_t>(id) + 1) ^
                    kFlagsSeedSalt),
-        prelude_lines_(PreludeLineCount(fuzzer->config().prelude)) {}
+        prelude_lines_(PreludeLineCount(fuzzer->config().prelude)),
+        prelude_mutates_isolate_(
+            CallsIsolateMutatingNative(fuzzer->config().prelude)) {}
 
   int id() const { return id_; }
 
@@ -458,10 +534,13 @@ class Worker {
 
   // Runs CrashProbeScript(kind) in the target (Fuzzer::CheckTargetCrashes).
   bool ProbeCrash(int kind, bool* crashed, std::string* error) {
+    static constexpr uint64_t kCrashProbeTimeoutUs = 10'000'000;
+    const uint64_t probe_timeout_us =
+        std::max(config().target.timeout_us, kCrashProbeTimeoutUs);
     Execution execution;
     if (!runner_->RunWithoutEvaluation(
             CrashProbeScript(runner_->coverage().is_fuzzilli(), kind),
-            config().target.timeout_us, &execution, error)) {
+            probe_timeout_us, &execution, error)) {
       return false;
     }
     *crashed = execution.crashed();
@@ -576,11 +655,15 @@ class Worker {
   // bookkeeping. Returns false on an infrastructure failure.
   bool Execute(const std::string& source, Execution* execution,
                uint64_t timeout_us = 0) {
+    const bool may_mutate_isolate =
+        kRespawnAfterIsolateMutation() != 0 &&
+        (prelude_mutates_isolate_ || CallsIsolateMutatingNative(source));
     OnDemandPrelude::Selection selection;
     const bool ok =
         config().prelude.empty()
-            ? RunScript(source, execution, timeout_us)
-            : RunScript(ScriptFor(source, &selection), execution, timeout_us);
+            ? RunScript(source, execution, timeout_us, may_mutate_isolate)
+            : RunScript(ScriptFor(source, &selection), execution, timeout_us,
+                        may_mutate_isolate);
     if (ok) {
       RememberExecution(source);
       if (fuzzer_->on_demand_prelude_ != nullptr) {
@@ -597,7 +680,10 @@ class Worker {
   // programs for Execute(), so it starts again after the script.
   bool ExecuteScript(const std::string& script, Execution* execution,
                      uint64_t timeout_us = 0) {
-    const bool ok = RunScript(script, execution, timeout_us);
+    const bool may_mutate_isolate = kRespawnAfterIsolateMutation() != 0 &&
+                                    CallsIsolateMutatingNative(script);
+    const bool ok =
+        RunScript(script, execution, timeout_us, may_mutate_isolate);
     if (ok) {
       ForgetHistory();
     }
@@ -607,7 +693,7 @@ class Worker {
   // Runs `script` in the target and counts the execution. Returns false on
   // an infrastructure failure.
   bool RunScript(const std::string& script, Execution* execution,
-                 uint64_t timeout_us) {
+                 uint64_t timeout_us, bool may_mutate_isolate) {
     if (timeout_us == 0) {
       timeout_us = config().target.timeout_us;
     }
@@ -631,6 +717,10 @@ class Worker {
     stats().exec_time_us += execution->exec_time_us;
     if (execution->succeeded()) {
       ObserveTargetCoverage();
+    }
+    if (may_mutate_isolate && !execution->crashed() &&
+        !execution->timed_out()) {
+      runner_->child().Kill();
     }
     return true;
   }
@@ -734,8 +824,9 @@ class Worker {
   // program being reduced (stages.minimize.probe_timeout_*): generous
   // enough for JIT-tier variance, short enough that a probe which runs
   // forever is cheap.
-  uint64_t ProbeTimeout(uint64_t exec_time_us) const {
-    return MinimizerProbeTimeout(config(), exec_time_us);
+  uint64_t ProbeTimeout(uint64_t exec_time_us,
+                        uint64_t max_timeout_us = 0) const {
+    return MinimizerProbeTimeout(config(), exec_time_us, max_timeout_us);
   }
 
   // Bookkeeping for a mutant that is not valid JavaScript: per-mutator and
@@ -837,6 +928,7 @@ class Worker {
     fuzzer_->workers_importing_++;
     ImportOptions options;
     options.root = config().import_root;
+    options.allow_modules = HasBundleArg(config().target.args);
     while (!stopping()) {
       size_t index = fuzzer_->next_import_.fetch_add(1);
       if (index >= fuzzer_->import_files_.size()) {
@@ -907,8 +999,9 @@ class Worker {
         program->flags.push_back(std::move(flag));
       }
     }
+    const uint64_t import_timeout_us = config().ImportTimeoutUs();
     Execution execution;
-    if (!Execute(program->source(), &execution)) {
+    if (!Execute(program->source(), &execution, import_timeout_us)) {
       stats().imports_failed++;
       fuzzer_->LogEvent(event.Add("result", "infrastructure_failure"));
       return;
@@ -922,6 +1015,11 @@ class Worker {
       return;
     }
     if (!execution.succeeded()) {
+      if (!execution.timed_out() &&
+          (IsImportOomError(execution.stderr_output) ||
+           IsImportOomError(execution.stdout_output))) {
+        runner_->child().Kill();
+      }
       stats().imports_failed++;
       event.Add("result", execution.timed_out() ? "timed_out" : "failed");
       event.Add("stderr", FirstLines(execution.stderr_output.empty()
@@ -943,7 +1041,7 @@ class Worker {
     ProgramPtr added = CommitNow(
         program, std::move(claimed), execution, config().minimize_imports,
         config().import_all ? config().import_reruns : config().min_reruns,
-        /*credit_stats=*/nullptr);
+        /*credit_stats=*/nullptr, import_timeout_us, config().import_all);
     if (added == nullptr) {
       stats().imports_failed++;
       fuzzer_->LogEvent(event.Add("result", "flaky"));
@@ -1741,7 +1839,7 @@ class Worker {
     }
     auto& mutator = static_cast<RuntimeAssistedMutator&>(base);
     std::string instrumented =
-        std::string(mutator.runtime()) + fast::Print(tree->root());
+        PrependPrelude(mutator.runtime(), fast::Print(tree->root()));
     if (ScriptSize(instrumented) > ReprlChild::kMaxDataSize) {
       REDLINE_WARN(kLog,
                    "worker %d: dropped oversized runtime-assisted script "
@@ -1805,14 +1903,15 @@ class Worker {
 
   // The rules of the determinism check of a program that runs `min_reruns`
   // times again.
-  CheckRules MakeCheckRules(int min_reruns) const {
+  CheckRules MakeCheckRules(int min_reruns,
+                            bool keep_without_edges = false) const {
     CheckRules rules;
     rules.min_reruns = min_reruns;
     rules.clean_min_reruns = config().clean_min_reruns;
     rules.min_stable_reruns = config().min_stable_reruns;
     rules.max_reruns = config().max_reruns;
     rules.flaky_threshold = config().flaky_threshold;
-    rules.keep_without_edges = config().import_all;
+    rules.keep_without_edges = keep_without_edges;
     return rules;
   }
 
@@ -1827,7 +1926,8 @@ class Worker {
       std::shared_ptr<Program> program, std::vector<uint32_t> claimed,
       const Execution& first_execution, int min_reruns,
       const std::vector<uint32_t>* pending_edges = nullptr,
-      bool* pending_held = nullptr) {
+      bool* pending_held = nullptr, uint64_t timeout_us = 0,
+      bool keep_without_edges = false) {
     FlagPin pin(runner_->child());
     const CoverageMap& coverage = runner_->coverage();
     auto holds_pending = [&] {
@@ -1848,7 +1948,7 @@ class Worker {
     check_stage.invocations++;
     auto rerun = [&](const std::vector<uint32_t>& edges, CheckRun* run) {
       Execution execution;
-      if (!Execute(program->source(), &execution)) {
+      if (!Execute(program->source(), &execution, timeout_us)) {
         return false;
       }
       stats().rerun_executions++;
@@ -1875,9 +1975,9 @@ class Worker {
       run->pending_held = holds_pending();
       return true;
     };
-    CheckResult result =
-        RunDeterminismCheck(fuzzer_->coverage_, MakeCheckRules(min_reruns),
-                            std::move(claimed), first_held, rerun);
+    CheckResult result = RunDeterminismCheck(
+        fuzzer_->coverage_, MakeCheckRules(min_reruns, keep_without_edges),
+        std::move(claimed), first_held, rerun);
     if (pending_held != nullptr) {
       *pending_held = result.pending_held;
     }
@@ -1939,10 +2039,13 @@ class Worker {
   ProgramPtr CommitNow(std::shared_ptr<Program> program,
                        std::vector<uint32_t> claimed,
                        const Execution& first_execution, bool minimize,
-                       int min_reruns, ComponentStats* credit_stats) {
+                       int min_reruns, ComponentStats* credit_stats,
+                       uint64_t timeout_us = 0,
+                       bool keep_without_edges = false) {
     FlagPin pin(runner_->child());
-    std::optional<CheckedCandidate> checked = Check(
-        std::move(program), std::move(claimed), first_execution, min_reruns);
+    std::optional<CheckedCandidate> checked =
+        Check(std::move(program), std::move(claimed), first_execution,
+              min_reruns, nullptr, nullptr, timeout_us, keep_without_edges);
     if (!checked.has_value()) {
       return nullptr;
     }
@@ -1952,6 +2055,7 @@ class Worker {
     PendingCommit commit;
     commit.credits.push_back(std::move(checked->credit));
     commit.candidate = std::move(*checked);
+    commit.timeout_us = timeout_us;
     return Finalize(std::move(commit));
   }
 
@@ -1984,7 +2088,8 @@ class Worker {
       // A reduction can turn a terminating loop into an infinite one; such
       // probes must not pay the full target timeout (plus a child respawn).
       // Each kept reduction sets the timeout from the run time of its probe.
-      const uint64_t first_probe_timeout_us = ProbeTimeout(exec_time_us);
+      const uint64_t first_probe_timeout_us =
+          ProbeTimeout(exec_time_us, commit.timeout_us);
       uint64_t probe_timeout_us = first_probe_timeout_us;
       // The property that the minimizer keeps (see MinimizationProperty).
       bool fragile_only = false;
@@ -2042,7 +2147,7 @@ class Worker {
         for (int attempt = 0; attempt < config().verify_attempts && !stopping();
              attempt++) {
           Execution execution;
-          if (!Execute(candidate->source(), &execution)) {
+          if (!Execute(candidate->source(), &execution, commit.timeout_us)) {
             break;
           }
           stats().rerun_executions++;
@@ -2106,7 +2211,8 @@ class Worker {
       // run the program again.
       while (hit_edges.runs() < kHitEdgeRuns && !stopping()) {
         Execution execution;
-        if (!Execute(program->source(), &execution) || !execution.succeeded()) {
+        if (!Execute(program->source(), &execution, commit.timeout_us) ||
+            !execution.succeeded()) {
           hit_edges.Clear();
           break;
         }
@@ -2525,8 +2631,8 @@ class Worker {
       }
       info->bundle_runs++;
       if (!run.timed_out &&
-          CrashSignature::FromOutput(run.signal, run.exit_code,
-                                     run.stderr_text) == info->signature) {
+          CrashSignature::FromOutput(run.signal, run.exit_code, run.stderr_text)
+              .Matches(info->signature)) {
         info->bundle_hits++;
       }
     }
@@ -2608,7 +2714,7 @@ class Worker {
     const CrashSignature& wanted = info->signature;
     auto same_crash = [&](const Execution& execution) {
       return execution.crashed() &&
-             CrashSignature::FromExecution(execution) == wanted;
+             CrashSignature::FromExecution(execution).Matches(wanted);
     };
     // A text of the one tree runs as it is. A program runs behind the
     // prelude.
@@ -2822,17 +2928,18 @@ class Worker {
                     "crashed with the signature, %d needed",
                     runner.last_hits(), runner.last_runs(), test.needed);
     } else {
-      // KeepReproFlag keeps --allow-natives-syntax for a % call, the flags
-      // that make the run more deterministic, and --stress-runs. Other
-      // flags that the script needs to parse stay too, because the script
-      // cannot crash without them.
+      // KeepReproFlag keeps `--allow-natives-syntax` for a `%` call, the flags
+      // that make the run more deterministic, `--stress-runs`, and
+      // `--fuzzing`. Other flags that the script needs to parse stay too,
+      // because the script cannot crash without them.
       const bool natives = HasNativeCall(info->repro);
+      const bool bundle = fast::StartsWithBundleMarker(info->repro);
       const uint64_t budget_us =
           static_cast<uint64_t>(config().crash_flag_budget_sec * 1e6);
       const FlagMinimization result = MinimizeFlags(
           test.flags,
-          [natives](const std::string& flag) {
-            return KeepReproFlag(flag, natives);
+          [natives, bundle](const std::string& flag) {
+            return KeepReproFlag(flag, natives, bundle);
           },
           crashes,
           [&] {
@@ -3348,7 +3455,7 @@ class Worker {
         continue;
       }
       info.reproduced++;
-      if (CrashSignature::FromExecution(again) == info.signature) {
+      if (CrashSignature::FromExecution(again).Matches(info.signature)) {
         info.same_signature++;
       }
       if (info.reproduced >= config().crash_reruns_stop_after) {
@@ -3734,6 +3841,7 @@ class Worker {
   Random rng_;
   Random flags_rng_;  // random d8 flags (randomize_d8_flags)
   int prelude_lines_ = 0;
+  bool prelude_mutates_isolate_ = false;
   std::unique_ptr<ScriptRunner> runner_;
   std::unique_ptr<SyntaxChecker> checker_;
   std::thread thread_;
@@ -4082,7 +4190,7 @@ void Fuzzer::RecordTargetChild(bool hit) {
 
 void Fuzzer::RecordImportedFlags(const std::vector<std::string>& flags,
                                  double score) {
-  imported_flags_.Record(flags, score);
+  imported_flags_.Record(FilterImportedFlags(flags), score);
 }
 
 void Fuzzer::RecordMaterialFlags(const MaterialBank& bank) {
@@ -4095,7 +4203,7 @@ void Fuzzer::RecordMaterialFlags(const MaterialBank& bank) {
       break;
     }
     if (!prog->flags.empty()) {
-      imported_flags_.Record(prog->flags, 0.5);
+      RecordImportedFlags(prog->flags, 0.5);
     }
   }
 }
@@ -4295,12 +4403,25 @@ void Fuzzer::AddCoverageStats(JsonObject* event) const {
 }
 
 void Fuzzer::CollectImports() {
+  const bool allow_modules = HasBundleArg(config_.target.args);
   for (const std::string& path : config_.imports) {
     std::vector<std::string> files = ListFiles(path, ".js");
-    if (files.empty()) {
-      REDLINE_WARN(kLog, "--import=%s: no .js files found", path.c_str());
+    if (allow_modules) {
+      const bool dir_scan = IsDirectory(path);
+      for (std::string& file : ListFiles(path, ".mjs")) {
+        if (dir_scan && BaseName(file).starts_with("modules-skip-")) {
+          continue;
+        }
+        files.push_back(std::move(file));
+      }
     }
-    import_files_.insert(import_files_.end(), files.begin(), files.end());
+    if (files.empty()) {
+      REDLINE_WARN(kLog, "--import=%s: no %s files found", path.c_str(),
+                   allow_modules ? ".js/.mjs" : ".js");
+    }
+    import_files_.insert(import_files_.end(),
+                         std::make_move_iterator(files.begin()),
+                         std::make_move_iterator(files.end()));
   }
   // Spread big directories over the workers in a reproducible order that
   // does not put all the slow tests of one directory on one worker.

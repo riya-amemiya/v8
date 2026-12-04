@@ -57,11 +57,6 @@ class Recorder;
  * If you are using threads then you should hold the V8::Locker lock while
  * setting the stack limit and you must set a non-default stack limit separately
  * for each thread.
- *
- * The arguments for set_max_semi_space_size, set_max_old_space_size,
- * set_max_executable_size, set_code_range_size specify limits in MB.
- *
- * The argument for set_max_semi_space_size_in_kb is in KB.
  */
 class V8_EXPORT ResourceConstraints {
  public:
@@ -161,7 +156,6 @@ class V8_EXPORT ResourceConstraints {
   }
 
  private:
-  static constexpr size_t kMB = 1048576u;
   size_t code_range_size_ = 0;
   size_t max_old_generation_size_ = 0;
   size_t max_young_generation_size_ = 0;
@@ -1278,6 +1272,9 @@ class V8_EXPORT Isolate {
    * Sets a callback on the isolate that gets called when the CppHeap gets
    * detached. The callback can then either take ownership of the CppHeap, or
    * the CppHeap gets deallocated.
+   *
+   * Before the callback is invoked, the CppHeap is garbage collected without
+   * scanning the stack, so that only Persistent handles keep objects alive.
    */
   void SetReleaseCppHeapCallbackForTesting(ReleaseCppHeapCallback callback);
 
@@ -1518,22 +1515,6 @@ class V8_EXPORT Isolate {
       const std::shared_ptr<metrics::Recorder>& metrics_recorder);
 
   /**
-   * Enables the host application to provide a mechanism for recording a
-   * predefined set of data as crash keys to be used in postmortem debugging in
-   * case of a crash.
-   */
-  V8_DEPRECATED("Use V8::SetCrashKeyCallbacks instead")
-  void SetAddCrashKeyCallback(AddCrashKeyCallback);
-
-  /**
-   * Enables the host application to provide a mechanism for allocating a new
-   * crash key and setting/updating values for them.
-   */
-  V8_DEPRECATED("Use V8::SetCrashKeyCallbacks instead")
-  void SetCrashKeyStringCallbacks(AllocateCrashKeyStringCallback,
-                                  SetCrashKeyStringCallback);
-
-  /**
    * Optional notification that the system is running low on memory.
    * V8 uses these notifications to attempt to free memory.
    */
@@ -1749,6 +1730,8 @@ class V8_EXPORT Isolate {
    * given threshold percentage of the initial heap limit.
    * The threshold percentage is a number in (0.0, 1.0) range.
    */
+  V8_DEPRECATE_SOON(
+      "Use RemoveNearHeapLimitCallback with an explicit heap_limit instead.")
   void AutomaticallyRestoreInitialHeapLimit(double threshold_percent = 0.5);
 
   /**

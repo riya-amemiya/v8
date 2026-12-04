@@ -81,21 +81,22 @@ class V8_EXPORT_PRIVATE StackMemory
   Address limit() const;
   void* jslimit() const;
   void UpdateCentralStackLimit(Isolate* isolate);
+#ifdef USE_SIMULATOR
+  // To perform runtime calls with different signatures, some simulators
+  // prepare a fixed number of arguments which is an upper bound of the actual
+  // parameter count. The extra stack slots contain arbitrary data and are
+  // never used, but with stack-switching this can happen close to the stack
+  // start, so we need to reserve a safety gap to ensure that the addresses
+  // are at least mapped to prevent a crash.
+  static constexpr int kStackBaseSafetyOffset = 20 * kSystemPointerSize;
+#else
+  static constexpr int kStackBaseSafetyOffset = 0;
+#endif
+
   Address base() const {
     Address memory_limit = active_segment_
                                ? active_segment_->base()
                                : reinterpret_cast<Address>(limit_ + size_);
-#ifdef USE_SIMULATOR
-    // To perform runtime calls with different signatures, some simulators
-    // prepare a fixed number of arguments which is an upper bound of the actual
-    // parameter count. The extra stack slots contain arbitrary data and are
-    // never used, but with stack-switching this can happen close to the stack
-    // start, so we need to reserve a safety gap to ensure that the addresses
-    // are at least mapped to prevent a crash.
-    constexpr int kStackBaseSafetyOffset = 20 * kSystemPointerSize;
-#else
-    constexpr int kStackBaseSafetyOffset = 0;
-#endif
     return memory_limit - kStackBaseSafetyOffset;
   }
   void set_current_continuation(Tagged<WasmContinuationObject> cont) {
@@ -124,6 +125,7 @@ class V8_EXPORT_PRIVATE StackMemory
   }
   int id() { return id_; }
   bool IsActive() { return jmpbuf_.state == JumpBuffer::Active; }
+  bool IsCentral() const { return !owned_; }
   void set_index(size_t index) { index_ = index; }
   size_t index() { return index_; }
   size_t allocated_size() {
@@ -176,6 +178,7 @@ class V8_EXPORT_PRIVATE StackMemory
   class StackSegment {
    public:
     Address base() const { return reinterpret_cast<Address>(limit_ + size_); }
+    size_t size() const { return size_; }
 
    private:
     explicit StackSegment(size_t size);
@@ -252,6 +255,9 @@ class V8_EXPORT_PRIVATE StackMemory
   constexpr static uint32_t signature_id_offset() {
     return OFFSET_OF(StackMemory, signature_id_);
   }
+  constexpr static uint32_t stack_obj_offset() {
+    return OFFSET_OF(StackMemory, stack_obj_);
+  }
   CanonicalTypeIndex signature_id() { return signature_id_; }
   void set_signature_id(CanonicalTypeIndex id) { signature_id_ = id; }
   constexpr static uint32_t wasm_code_offset() {
@@ -290,6 +296,7 @@ class V8_EXPORT_PRIVATE StackMemory
  private:
   // This constructor allocates a new stack segment.
   StackMemory();
+  explicit StackMemory(size_t initial_size);
 
   // Overload to represent a view of the libc stack.
   StackMemory(uint8_t* limit, size_t size);
@@ -369,7 +376,10 @@ class V8_EXPORT_PRIVATE StackPool {
   StackPool& operator=(const StackPool&) = delete;
 
   // Gets a stack from the free list if one exists, else allocates it.
-  std::unique_ptr<StackMemory> GetOrAllocate();
+  // When {min_usable_size} > 0, ensures the initial segment has at least
+  // {min_usable_size} bytes above {jslimit()}, or returns nullptr if that
+  // exceeds the configured stack size limit.
+  std::unique_ptr<StackMemory> GetOrAllocate(size_t min_usable_size = 0);
   // Adds a finished stack to the free list.
   void Add(std::unique_ptr<StackMemory> stack);
   // Free the stack memories and empty the freelist.
@@ -378,6 +388,10 @@ class V8_EXPORT_PRIVATE StackPool {
 
  private:
   std::vector<std::unique_ptr<StackMemory>> freelist_;
+  // Oversized stacks are not pooled for reuse, but their destruction is
+  // deferred until the next GetOrAllocate() or ReleaseFinishedStacks() call
+  // because Add() may be called while still running on the retired stack.
+  std::vector<std::unique_ptr<StackMemory>> deferred_free_;
   size_t size_ = 0;
 };
 

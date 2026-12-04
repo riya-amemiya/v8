@@ -4141,8 +4141,7 @@ class GraphBuildingNodeProcessor {
   }
   maglev::ProcessResult Process(maglev::CheckpointedJump* node,
                                 const maglev::ProcessingState& state) {
-    BuildJump(node->target());
-    return maglev::ProcessResult::kContinue;
+    UNREACHABLE();
   }
 
   maglev::ProcessResult Process(maglev::JumpLoop* node,
@@ -4160,6 +4159,14 @@ class GraphBuildingNodeProcessor {
     V<Word32> bool_res =
         ConvertCompare<Word32>(node->LeftInput(), node->RightInput(),
                                node->operation(), Sign::kSigned);
+    SetMap(node, ConvertWord32ToJSBool(bool_res));
+    return maglev::ProcessResult::kContinue;
+  }
+  maglev::ProcessResult Process(maglev::Uint32Compare* node,
+                                const maglev::ProcessingState& state) {
+    V<Word32> bool_res =
+        ConvertCompare<Word32>(node->LeftInput(), node->RightInput(),
+                               node->operation(), Sign::kUnsigned);
     SetMap(node, ConvertWord32ToJSBool(bool_res));
     return maglev::ProcessResult::kContinue;
   }
@@ -4458,6 +4465,13 @@ class GraphBuildingNodeProcessor {
     __ Branch(condition, Map(node->if_true()), Map(node->if_false()));
     return maglev::ProcessResult::kContinue;
   }
+  maglev::ProcessResult Process(maglev::BranchIfFloat64IsNan* node,
+                                const maglev::ProcessingState& state) {
+    V<Float64> value = Map(node->ConditionInput());
+    V<Word32> is_not_nan = __ Float64Equal(value, value);
+    __ Branch(is_not_nan, Map(node->if_false()), Map(node->if_true()));
+    return maglev::ProcessResult::kContinue;
+  }
 #ifdef V8_ENABLE_UNDEFINED_DOUBLE
   maglev::ProcessResult Process(maglev::BranchIfFloat64IsUndefinedOrHole* node,
                                 const maglev::ProcessingState& state) {
@@ -4752,6 +4766,20 @@ class GraphBuildingNodeProcessor {
                                 const maglev::ProcessingState& state) {
     SetMap(node, __ Int32MulOverflownBits(Map(node->LeftInput()),
                                           Map(node->RightInput())));
+    return maglev::ProcessResult::kContinue;
+  }
+  maglev::ProcessResult Process(maglev::Int32Min* node,
+                                const maglev::ProcessingState& state) {
+    V<Word32> lhs = Map(node->LeftInput());
+    V<Word32> rhs = Map(node->RightInput());
+    SetMap(node, __ Word32Select(__ Int32LessThan(rhs, lhs), rhs, lhs));
+    return maglev::ProcessResult::kContinue;
+  }
+  maglev::ProcessResult Process(maglev::Int32Max* node,
+                                const maglev::ProcessingState& state) {
+    V<Word32> lhs = Map(node->LeftInput());
+    V<Word32> rhs = Map(node->RightInput());
+    SetMap(node, __ Word32Select(__ Int32LessThan(lhs, rhs), rhs, lhs));
     return maglev::ProcessResult::kContinue;
   }
   maglev::ProcessResult Process(maglev::Float64SpeculateSafeAdd* node,
@@ -5188,6 +5216,14 @@ class GraphBuildingNodeProcessor {
     return maglev::ProcessResult::kContinue;
   }
 
+  maglev::ProcessResult Process(maglev::Float64IsNan* node,
+                                const maglev::ProcessingState& state) {
+    V<Float64> value = Map(node->ValueInput());
+    V<Word32> is_not_nan = __ Float64Equal(value, value);
+    SetMap(node, ConvertWord32ToJSBool(is_not_nan, /*flip=*/!node->flip()));
+    return maglev::ProcessResult::kContinue;
+  }
+
   maglev::ProcessResult Process(maglev::Float64ToBoolean* node,
                                 const maglev::ProcessingState& state) {
     V<Word32> condition = Float64ToBit(Map(node->ValueInput()));
@@ -5361,6 +5397,12 @@ class GraphBuildingNodeProcessor {
     SetMap(node, Map(node->ValueInput()));
     return maglev::ProcessResult::kContinue;
   }
+  maglev::ProcessResult Process(maglev::BitcastInt32ToUint32* node,
+                                const maglev::ProcessingState& state) {
+    // This doesn't matter in Turboshaft: both Int32 and Uint32 are Word32.
+    SetMap(node, Map(node->ValueInput()));
+    return maglev::ProcessResult::kContinue;
+  }
   maglev::ProcessResult Process(maglev::CheckedInt32ToUint32* node,
                                 const maglev::ProcessingState& state) {
     GET_FRAME_STATE_MAYBE_ABORT(frame_state, node->eager_deopt_info());
@@ -5411,7 +5453,13 @@ class GraphBuildingNodeProcessor {
 
   maglev::ProcessResult Process(maglev::UnsafeInt32ToUint32* node,
                                 const maglev::ProcessingState& state) {
-    SetMap(node, Map(node->ValueInput()));
+    V<Word32> value = Map<Word32>(node->ValueInput());
+#ifdef DEBUG
+    if (v8_flags.debug_code) {
+      __ Assert(__ Int32LessThanOrEqual(0, value));
+    }
+#endif
+    SetMap(node, value);
     return maglev::ProcessResult::kContinue;
   }
   maglev::ProcessResult Process(maglev::CheckedObjectToIndex* node,
@@ -5833,8 +5881,7 @@ class GraphBuildingNodeProcessor {
           Map(node->parameters_and_registers(i)));
     }
     __ GeneratorStore(Map(node->ContextInput()), Map(node->GeneratorInput()),
-                      parameters_and_registers, node->suspend_id(),
-                      node->bytecode_offset());
+                      parameters_and_registers, node->suspend_id());
     return maglev::ProcessResult::kContinue;
   }
   maglev::ProcessResult Process(maglev::GeneratorRestoreRegister* node,

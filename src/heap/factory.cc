@@ -96,7 +96,6 @@
 #include "src/strings/unicode-inl.h"
 #if V8_ENABLE_WEBASSEMBLY
 #include "src/wasm/module-instantiate.h"
-#include "src/wasm/wasm-code-pointer-table-inl.h"
 #include "src/wasm/wasm-import-wrapper-cache.h"
 #include "src/wasm/wasm-opcodes-inl.h"
 #include "src/wasm/wasm-result.h"
@@ -334,7 +333,7 @@ DirectHandle<HeapObject> Factory::NewFillerObject(int size,
       allocator()->AllocateRawWith<HeapAllocator::kRetryOrFail>(
           size, allocation, origin, alignment);
   heap->CreateFillerObjectAt(result.address(), size,
-                             ClearFreedMemoryMode{false}, allocation);
+                             GetExecutability(allocation));
   SharedObjectConditionalSafePublishGuard publish_guard(result, allocation);
   return DirectHandle<HeapObject>(result, isolate());
 }
@@ -967,7 +966,7 @@ MaybeHandle<String> Factory::NewStringFromUtf8(
     DirectHandle<ByteArray> array, uint32_t start, uint32_t end,
     unibrow::Utf8Variant utf8_variant, AllocationType allocation) {
   DCHECK_LE(start, end);
-  DCHECK_LE(end, array->ulength().value());
+  DCHECK_LE(end, array->length().value());
   // {end - start} can never be more than what the Utf8Decoder can handle.
   static_assert(ByteArray::kMaxLength <= static_cast<uint32_t>(kMaxInt));
   auto peek_bytes = [&]() -> base::Vector<const uint8_t> {
@@ -1299,18 +1298,6 @@ StringTransitionStrategy Factory::ComputeSharingStrategyForString(
     case SEQ_ONE_BYTE_STRING_TYPE:
       *shared_map = shared_seq_one_byte_string_map();
       return StringTransitionStrategy::kInPlace;
-    case EXTERNAL_TWO_BYTE_STRING_TYPE:
-      *shared_map = shared_external_two_byte_string_map();
-      return StringTransitionStrategy::kInPlace;
-    case EXTERNAL_ONE_BYTE_STRING_TYPE:
-      *shared_map = shared_external_one_byte_string_map();
-      return StringTransitionStrategy::kInPlace;
-    case UNCACHED_EXTERNAL_TWO_BYTE_STRING_TYPE:
-      *shared_map = shared_uncached_external_two_byte_string_map();
-      return StringTransitionStrategy::kInPlace;
-    case UNCACHED_EXTERNAL_ONE_BYTE_STRING_TYPE:
-      *shared_map = shared_uncached_external_one_byte_string_map();
-      return StringTransitionStrategy::kInPlace;
     default:
       return StringTransitionStrategy::kCopy;
   }
@@ -1533,7 +1520,7 @@ Tagged<Symbol> Factory::NewSymbolInternal(PrivateSymbolKind kind,
       sizeof(Symbol), allocation, read_only_roots().symbol_map()));
   DisallowGarbageCollection no_gc;
   // Generate a random hash value.
-  int hash = isolate()->GenerateIdentityHash(Name::HashBits::kMax);
+  int hash = isolate()->GenerateIdentityHash(Name::Hash::HashBits::kMax);
   symbol->set_raw_hash_field(
       Name::CreateHashFieldValue(hash, Name::HashFieldType::kHash));
   if (isolate()->read_only_heap()->roots_init_complete()) {
@@ -1720,17 +1707,6 @@ DirectHandle<Context> Factory::NewFunctionContext(
   return direct_handle(context, isolate());
 }
 
-#if V8_SINGLE_GENERATION_BOOL
-#define DCHECK_NEWLY_ALLOCATED_OBJECT_IS_YOUNG(isolate, object)
-#elif V8_ENABLE_STICKY_MARK_BITS_BOOL
-#define DCHECK_NEWLY_ALLOCATED_OBJECT_IS_YOUNG(isolate, object)             \
-  DCHECK_IMPLIES(!isolate->heap()->incremental_marking()->IsMajorMarking(), \
-                 HeapLayout::InYoungGeneration(object))
-#else
-#define DCHECK_NEWLY_ALLOCATED_OBJECT_IS_YOUNG(isolate, object) \
-  DCHECK(HeapLayout::InYoungGeneration(object))
-#endif
-
 DirectHandle<Context> Factory::NewCatchContext(
     DirectHandle<Context> previous, DirectHandle<ScopeInfo> scope_info,
     DirectHandle<Object> thrown_object) {
@@ -1742,7 +1718,8 @@ DirectHandle<Context> Factory::NewCatchContext(
       isolate()->catch_context_map(), Context::SizeFor(variadic_part_length),
       variadic_part_length, AllocationType::kYoung);
   DisallowGarbageCollection no_gc;
-  DCHECK_NEWLY_ALLOCATED_OBJECT_IS_YOUNG(isolate(), context);
+  DCHECK_IMPLIES(!v8_flags.single_generation,
+                 HeapLayout::InYoungGeneration(context));
   context->set_scope_info(*scope_info, SKIP_WRITE_BARRIER);
   context->set_previous(*previous, SKIP_WRITE_BARRIER);
   context->SetNoCell(Context::THROWN_OBJECT_INDEX, *thrown_object,
@@ -1764,7 +1741,8 @@ Handle<Context> Factory::NewDebugEvaluateContext(
                     Context::SizeFor(variadic_part_length),
                     variadic_part_length, AllocationType::kYoung);
   DisallowGarbageCollection no_gc;
-  DCHECK_NEWLY_ALLOCATED_OBJECT_IS_YOUNG(isolate(), context);
+  DCHECK_IMPLIES(!v8_flags.single_generation,
+                 HeapLayout::InYoungGeneration(context));
   context->set_scope_info(*scope_info, SKIP_WRITE_BARRIER);
   context->set_previous(*previous, SKIP_WRITE_BARRIER);
   context->set_extension(*ext, SKIP_WRITE_BARRIER);
@@ -1785,7 +1763,8 @@ Handle<Context> Factory::NewWithContext(DirectHandle<Context> previous,
       isolate()->with_context_map(), Context::SizeFor(variadic_part_length),
       variadic_part_length, AllocationType::kYoung);
   DisallowGarbageCollection no_gc;
-  DCHECK_NEWLY_ALLOCATED_OBJECT_IS_YOUNG(isolate(), context);
+  DCHECK_IMPLIES(!v8_flags.single_generation,
+                 HeapLayout::InYoungGeneration(context));
   context->set_scope_info(*scope_info, SKIP_WRITE_BARRIER);
   context->set_previous(*previous, SKIP_WRITE_BARRIER);
   context->set_extension(*extension, SKIP_WRITE_BARRIER);
@@ -1801,7 +1780,8 @@ DirectHandle<Context> Factory::NewBlockContext(
       isolate()->block_context_map(), Context::SizeFor(variadic_part_length),
       variadic_part_length, AllocationType::kYoung);
   DisallowGarbageCollection no_gc;
-  DCHECK_NEWLY_ALLOCATED_OBJECT_IS_YOUNG(isolate(), context);
+  DCHECK_IMPLIES(!v8_flags.single_generation,
+                 HeapLayout::InYoungGeneration(context));
   context->set_scope_info(*scope_info, SKIP_WRITE_BARRIER);
   context->set_previous(*previous, SKIP_WRITE_BARRIER);
   return direct_handle(context, isolate());
@@ -1814,7 +1794,8 @@ DirectHandle<Context> Factory::NewBuiltinContext(
       isolate()->function_context_map(), Context::SizeFor(variadic_part_length),
       variadic_part_length, AllocationType::kYoung);
   DisallowGarbageCollection no_gc;
-  DCHECK_NEWLY_ALLOCATED_OBJECT_IS_YOUNG(isolate(), context);
+  DCHECK_IMPLIES(!v8_flags.single_generation,
+                 HeapLayout::InYoungGeneration(context));
   context->set_scope_info(read_only_roots().empty_scope_info(),
                           SKIP_WRITE_BARRIER);
   context->set_previous(*native_context, SKIP_WRITE_BARRIER);
@@ -1906,7 +1887,8 @@ void Factory::ProcessNewScript(DirectHandle<Script> script,
                                     AllocationType::kOld);
     isolate()->heap()->set_script_list(*scripts);
   }
-  if (IsString(script->source()) && isolate()->NeedsSourcePositions()) {
+  if (IsString(script->source()) &&
+      isolate()->NeedsSourcePositionsAndLineEnds()) {
     Script::InitLineEnds(isolate(), script);
   }
   LOG(isolate(), ScriptEvent(script_event_type, script_id));
@@ -2248,16 +2230,22 @@ DirectHandle<WasmExportedFunctionData> Factory::NewWasmExportedFunctionData(
 }
 
 DirectHandle<WasmCapiFunctionData> Factory::NewWasmCapiFunctionData(
-    Address call_target, DirectHandle<CppGCManagedBase> embedder_data,
-    DirectHandle<Map> rtt, const wasm::CanonicalSig* sig) {
+    Address callback,
+    MaybeDirectHandle<TrustedManaged<wasm::WasmWrapperHandle>> wrapper_handle,
+    DirectHandle<CppGCManagedBase> embedder_data, DirectHandle<Map> rtt,
+    const wasm::CanonicalSig* sig) {
   DirectHandle<WasmImportData> import_data =
       NewWasmImportData(undefined_value(), wasm::kNoSuspend,
                         DirectHandle<WasmTrustedInstanceData>(), sig);
-  DirectHandle<WasmInternalFunction> internal = NewWasmInternalFunction(
-      import_data, -1,
-      wasm::GetProcessWideWasmCodePointerTable()
-          ->GetOrCreateHandleForNativeFunction(call_target),
-      sig);
+  WasmCodePointer call_target = wasm::kInvalidWasmCodePointer;
+  if (DirectHandle<TrustedManaged<wasm::WasmWrapperHandle>> handle;
+      wrapper_handle.ToHandle(&handle)) {
+    import_data->set_wrapper_handle(*handle);
+    DisallowGarbageCollection no_gc;
+    call_target = handle->raw(no_gc)->code_pointer();
+  }
+  DirectHandle<WasmInternalFunction> internal =
+      NewWasmInternalFunction(import_data, -1, call_target, sig);
   DirectHandle<WasmFuncRef> func_ref = NewWasmFuncRef(internal, rtt);
   // We have no generic wrappers for C-API functions, so we don't need to
   // set any call origin on {import_data}.
@@ -2269,6 +2257,7 @@ DirectHandle<WasmCapiFunctionData> Factory::NewWasmCapiFunctionData(
   result->set_func_ref(*func_ref);
   result->set_internal(*internal);
   result->set_embedder_data(*embedder_data);
+  result->set_callback(callback);
   result->set_js_promise_flags(
       WasmFunctionData::SuspendField::encode(wasm::kNoSuspend) |
       WasmFunctionData::PromiseField::encode(wasm::kNoPromise));
@@ -2867,7 +2856,8 @@ Handle<JSObject> Factory::CopyJSObjectWithAllocationSite(
       allocator()->AllocateRawWith<HeapAllocator::kRetryOrFail>(
           object_size, AllocationType::kYoung);
 
-  DCHECK_NEWLY_ALLOCATED_OBJECT_IS_YOUNG(isolate(), raw_clone);
+  DCHECK_IMPLIES(!v8_flags.single_generation,
+                 HeapLayout::InYoungGeneration(raw_clone));
 
   Heap::CopyBlock(raw_clone.address(), source->address(),
                   SafeHeapObjectSize(static_cast<uint32_t>(object_size)));
@@ -2884,7 +2874,7 @@ Handle<JSObject> Factory::CopyJSObjectWithAllocationSite(
   SLOW_DCHECK(clone->GetElementsKind() == source->GetElementsKind());
   Tagged<FixedArrayBase> elements = source->elements();
   // Update elements if necessary.
-  if (elements->ulength().value() > 0) {
+  if (elements->length().value() > 0) {
     Tagged<FixedArrayBase> elem;
     if (elements->map() == *fixed_cow_array_map()) {
       elem = elements;
@@ -3082,7 +3072,8 @@ DirectHandle<WeakArrayList> Factory::CompactWeakArrayList(
   Tagged<WeakArrayList> raw_src = *src;
   Tagged<WeakArrayList> raw_result = *result;
   WriteBarrierModeScope mode = raw_result->GetWriteBarrierMode(no_gc);
-  uint32_t copy_to = 0, length = raw_src->length().value();
+  uint32_t copy_to = 0;
+  const uint32_t length = raw_src->length().value();
   for (uint32_t i = 0; i < length; i++) {
     Tagged<MaybeObject> element = raw_src->Get(i);
     if (element.IsCleared()) continue;
@@ -3103,7 +3094,7 @@ DirectHandle<PropertyArray> Factory::CopyPropertyArrayAndGrow(
 Handle<FixedArray> Factory::CopyFixedArrayUpTo(DirectHandle<FixedArray> array,
                                                uint32_t new_len,
                                                AllocationType allocation) {
-  DCHECK_LE(new_len, array->ulength().value());
+  DCHECK_LE(new_len, array->length().value());
   if (new_len == 0) return empty_fixed_array();
   Tagged<HeapObject> heap_object = AllocateRawFixedArray(new_len, allocation);
   DisallowGarbageCollection no_gc;
@@ -3121,14 +3112,14 @@ Handle<FixedArray> Factory::CopyFixedArrayUpTo(DirectHandle<FixedArray> array,
 }
 
 Handle<FixedArray> Factory::CopyFixedArray(Handle<FixedArray> array) {
-  if (array->ulength().value() == 0) return array;
+  if (array->length().value() == 0) return array;
   return CopyArrayWithMap(DirectHandle<FixedArray>(array),
                           direct_handle(array->map(), isolate()));
 }
 
 Handle<FixedDoubleArray> Factory::CopyFixedDoubleArray(
     Handle<FixedDoubleArray> array) {
-  const uint32_t len = array->ulength().value();
+  const uint32_t len = array->length().value();
   if (len == 0) return array;
   Handle<FixedDoubleArray> result =
       Cast<FixedDoubleArray>(NewFixedDoubleArray(len));
@@ -3584,6 +3575,9 @@ Handle<JSObject> Factory::NewSlowJSObjectFromMap(DirectHandle<Map> map) {
 
 Handle<JSObject> Factory::NewJSObjectForDeopt(DirectHandle<Map> map,
                                               AllocationType allocation) {
+  DCHECK(isolate()
+             ->main_thread_local_heap()
+             ->has_pending_object_initializations());
   DCHECK(IsJSObjectMap(*map));
   int instance_size = map->instance_size();
   DCHECK_GE(instance_size, JSObject::kHeaderSize);
@@ -3660,7 +3654,7 @@ Handle<JSArray> Factory::NewJSArrayWithElements(
 Handle<JSArray> Factory::NewJSArrayWithUnverifiedElements(
     DirectHandle<FixedArrayBase> elements, ElementsKind elements_kind,
     uint32_t length, AllocationType allocation) {
-  DCHECK_LE(length, elements->ulength().value());
+  DCHECK_LE(length, elements->length().value());
   Tagged<NativeContext> native_context = isolate()->raw_native_context();
   Tagged<Map> map = native_context->GetInitialJSArrayMap(elements_kind);
   if (map.is_null()) {
@@ -3686,14 +3680,14 @@ DirectHandle<JSArray> Factory::NewJSArrayForTemplateLiteralArray(
     DirectHandle<FixedArray> cooked_strings,
     DirectHandle<FixedArray> raw_strings, int function_literal_id,
     int slot_id) {
-  const uint32_t raw_strings_len = raw_strings->ulength().value();
+  const uint32_t raw_strings_len = raw_strings->length().value();
   DirectHandle<JSArray> raw_object = NewJSArrayWithElements(
       raw_strings, PACKED_ELEMENTS, raw_strings_len, AllocationType::kOld);
   JSReceiver::SetIntegrityLevel(isolate(), raw_object, FROZEN, kThrowOnError)
       .ToChecked();
 
   DirectHandle<NativeContext> native_context = isolate()->native_context();
-  const uint32_t cooked_strings_len = cooked_strings->ulength().value();
+  const uint32_t cooked_strings_len = cooked_strings->length().value();
   auto template_object =
       Cast<TemplateLiteralObject>(NewJSArrayWithUnverifiedElements(
           direct_handle(native_context->js_array_template_literal_object_map(),
@@ -3868,10 +3862,10 @@ DirectHandle<SourceTextModule> Factory::NewSourceTextModule(
   DirectHandle<FixedArray> regular_exports =
       NewFixedArray(module_info->RegularExportCount());
   const uint32_t regular_imports_len =
-      module_info->regular_imports()->ulength().value();
+      module_info->regular_imports()->length().value();
   DirectHandle<FixedArray> regular_imports = NewFixedArray(regular_imports_len);
   const uint32_t requested_modules_length =
-      module_info->module_requests()->ulength().value();
+      module_info->module_requests()->length().value();
   DirectHandle<FixedArray> requested_modules =
       requested_modules_length > 0 ? NewFixedArray(requested_modules_length)
                                    : empty_fixed_array();
@@ -3912,7 +3906,7 @@ Handle<SyntheticModule> Factory::NewSyntheticModule(
     DirectHandle<Object> host_defined_options) {
   ReadOnlyRoots roots(isolate());
 
-  const uint32_t exports_len = export_names->ulength().value();
+  const uint32_t exports_len = export_names->length().value();
   DirectHandle<ObjectHashTable> exports =
       ObjectHashTable::New(isolate(), exports_len);
 

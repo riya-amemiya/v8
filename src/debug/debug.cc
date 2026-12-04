@@ -658,6 +658,8 @@ char* Debug::RestoreDebug(char* storage) {
     PrepareStep(thread_local_.last_step_action_);
   }
 
+  UpdateHookOnFunctionCall();
+
   return storage + ArchiveSpacePerThread();
 }
 
@@ -758,6 +760,7 @@ void Debug::Unload() {
   RCS_SCOPE(isolate_, RuntimeCallCounterId::kDebugger);
   ClearAllBreakPoints();
   ClearStepping();
+  clear_suspended_generator();
   RemoveAllCoverageInfos();
   ClearAllDebuggerHints();
   ClearScriptScopeInfos();
@@ -782,6 +785,7 @@ Debug::OnInstrumentationBreak() {
 void Debug::Break(JavaScriptFrame* frame,
                   DirectHandle<JSFunction> break_target) {
   RCS_SCOPE(isolate_, RuntimeCallCounterId::kDebugger);
+  DCHECK(IsResumeGeneratorCheckFlagConsistent());
   // Just continue if breaks are disabled or debugger cannot be loaded.
   if (break_disabled() || IsRestartFrameScheduled()) return;
 
@@ -795,6 +799,9 @@ void Debug::Break(JavaScriptFrame* frame,
 
   if (!debug_info->CanBreakAtEntry()) {
     SBXCHECK(frame->is_unoptimized_js());
+    // Ensure DebugScope's DebuggableStackFrameIterator selected the breaking
+    // frame so breakpoint conditions cannot evaluate against a caller frame.
+    SBXCHECK_EQ(break_frame_id(), frame->id());
     Tagged<BytecodeArray> active_bytecode =
         debug_info->HasInstrumentedBytecodeArray()
             ? debug_info->DebugBytecodeArray(isolate_)
@@ -932,8 +939,8 @@ void Debug::Break(JavaScriptFrame* frame,
         ClearStepping();
         if (!IsGeneratorFunction(shared->kind()) ||
             location.generator_suspend_id() > 0) {
-          thread_local_.suspended_generator_ =
-              location.GetGeneratorObjectForSuspendedFrame(frame);
+          set_suspended_generator(
+              location.GetGeneratorObjectForSuspendedFrame(frame));
         } else {
           PrepareStep(StepOut);
         }
@@ -1531,6 +1538,7 @@ void Debug::PrepareStepIn(DirectHandle<JSFunction> function) {
 
 void Debug::PrepareStepInSuspendedGenerator() {
   RCS_SCOPE(isolate_, RuntimeCallCounterId::kDebugger);
+  DCHECK(IsResumeGeneratorCheckFlagConsistent());
   CHECK(has_suspended_generator());
   if (ignore_events()) return;
   if (in_debug_scope()) return;
@@ -1797,7 +1805,7 @@ void Debug::PrepareStep(StepAction step_action) {
                     isolate_);
                 if (IsJSGeneratorObject(*awaited_by)) {
                   DCHECK(!has_suspended_generator());
-                  thread_local_.suspended_generator_ = *awaited_by;
+                  set_suspended_generator(Cast<JSGeneratorObject>(*awaited_by));
                   ClearStepping();
                   return;
                 }
@@ -2601,6 +2609,9 @@ MaybeHandle<DebugInfo> Debug::EnsureBreakInfo(
       (shared->native() || shared->IsApiFunction())) {
     return {};
   }
+  if (!shared->IsSubjectToDebugging() && !CanBreakAtEntry(shared)) {
+    return {};
+  }
   // Return if we already have the break info for shared.
   Handle<DebugInfo> debug_info_handle;
   if (std::optional<Tagged<DebugInfo>> maybe_debug_info =
@@ -2610,9 +2621,6 @@ MaybeHandle<DebugInfo> Debug::EnsureBreakInfo(
       DCHECK(shared->is_compiled());
       return debug_info_handle;
     }
-  }
-  if (!shared->IsSubjectToDebugging() && !CanBreakAtEntry(shared)) {
-    return {};
   }
   IsCompiledScope is_compiled_scope = shared->is_compiled_scope(isolate_);
   if (!is_compiled_scope.is_compiled() &&
@@ -2957,7 +2965,6 @@ void Debug::OnException(DirectHandle<Object> exception,
         if (found_unsilenced_frame) break;
 #if V8_ENABLE_WEBASSEMBLY
       } else if (it.frame()->is_wasm()) {
-        const WasmFrame* frame = WasmFrame::cast(it.frame());
         bool is_interpreter_entry = false;
 #if V8_ENABLE_DRUMBRAKE
         is_interpreter_entry = it.frame()->is_wasm_interpreter_entry();
@@ -2967,11 +2974,14 @@ void Debug::OnException(DirectHandle<Object> exception,
           // on top of a non-Liftoff Wasm frame so that JavaScript executed
           // during the pause cannot invalidate state in the active frame.
           wasm::WasmCodeRefScope code_ref_scope;
-          if (!frame->wasm_code()->is_liftoff()) return;
+          if (!WasmFrame::cast(it.frame())->wasm_code()->is_liftoff()) return;
         }
-        int top_wasm_position =
-            FrameSummary::GetInnermost(frame).AsWasm().SourcePosition();
-        if (IsMutedAtWasmLocation(frame->script(), top_wasm_position)) return;
+        FrameSummary summary =
+            FrameSummary::GetInnermost(CommonFrame::cast(it.frame()));
+        if (IsMutedAtWasmLocation(Cast<Script>(*summary.script()),
+                                  summary.SourcePosition())) {
+          return;
+        }
         // Wasm is always subject to debugging
         break;
 #endif  // V8_ENABLE_WEBASSEMBLY
@@ -3264,6 +3274,27 @@ void Debug::UpdateHookOnFunctionCall() {
       step_over_enters_functions() ||
       isolate_->debug_execution_mode() == DebugInfo::kSideEffects ||
       thread_local_.break_on_next_function_call_;
+  UpdateResumeGeneratorCheckFlag();
+}
+
+void Debug::UpdateResumeGeneratorCheckFlag() {
+  isolate_->isolate_data()->set_has_debug_resume_generator_check(
+      hook_on_function_call_ || has_suspended_generator());
+}
+
+bool Debug::IsResumeGeneratorCheckFlagConsistent() const {
+  return isolate_->isolate_data()->has_debug_resume_generator_check() ==
+         (hook_on_function_call_ || has_suspended_generator());
+}
+
+void Debug::set_suspended_generator(Tagged<JSGeneratorObject> generator) {
+  thread_local_.suspended_generator_ = generator;
+  UpdateResumeGeneratorCheckFlag();
+}
+
+void Debug::clear_suspended_generator() {
+  thread_local_.suspended_generator_ = Smi::zero();
+  UpdateResumeGeneratorCheckFlag();
 }
 
 bool Debug::HandleDebugBreak(IgnoreBreakMode ignore_break_mode,
