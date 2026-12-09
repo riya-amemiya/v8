@@ -2037,6 +2037,22 @@ Factory::NewWasmDispatchTableForImports(int length) {
 DirectHandle<WasmTypeInfo> Factory::NewWasmTypeInfo(
     wasm::CanonicalValueType type, wasm::CanonicalValueType element_type,
     DirectHandle<Map> opt_parent, int num_supertypes, SharedFlag shared) {
+  DCHECK_NE(type.ref_type_kind(), wasm::RefTypeKind::kStruct);
+  return NewWasmTypeInfoImpl(type, element_type.raw_bit_field(), opt_parent,
+                             num_supertypes, shared);
+}
+
+DirectHandle<WasmTypeInfo> Factory::NewWasmStructTypeInfo(
+    wasm::CanonicalValueType type, uint32_t tagged_field_mask,
+    DirectHandle<Map> opt_parent, int num_supertypes, SharedFlag shared) {
+  DCHECK_EQ(type.ref_type_kind(), wasm::RefTypeKind::kStruct);
+  return NewWasmTypeInfoImpl(type, tagged_field_mask, opt_parent,
+                             num_supertypes, shared);
+}
+
+DirectHandle<WasmTypeInfo> Factory::NewWasmTypeInfoImpl(
+    wasm::CanonicalValueType type, uint32_t element_type_or_mask,
+    DirectHandle<Map> opt_parent, int num_supertypes, SharedFlag shared) {
   // We allocate WasmTypeInfo objects in old space for two reasons:
   // (1) They are referenced by Maps, which are assumed to be long-lived,
   //     so allocating the WTI in old space is a bit more efficient.
@@ -2071,7 +2087,7 @@ DirectHandle<WasmTypeInfo> Factory::NewWasmTypeInfo(
     result->set_supertypes(i, *undefined_value());
   }
   result->set_canonical_type(type.raw_bit_field());
-  result->set_canonical_element_type(element_type.raw_bit_field());
+  result->set_element_type_or_tagged_field_mask(element_type_or_mask);
   return direct_handle(result, isolate());
 }
 
@@ -2407,12 +2423,18 @@ Handle<WasmCustomMap> Factory::NewWasmCustomMapUninitialized(
     int num_supertypes, DirectHandle<Map> map) {
   const SharedFlag shared = descriptor->is_shared();
 
-  const wasm::CanonicalValueType no_array_element = wasm::kWasmBottom;
+  // For a WasmCustomMap, the rtt_parent is not the supertype but the canonical
+  // RTT for the same type.
+  DCHECK_EQ(rtt_parent->instance_type(), described_instance_type);
+  DCHECK_EQ(rtt_parent->wasm_type_info()->type_index(), described_index);
+  DCHECK_EQ(WasmStruct::DecodeInstanceSizeFromMap(*rtt_parent), described_size);
+  const uint32_t tagged_field_mask =
+      rtt_parent->wasm_type_info()->struct_tagged_field_mask();
   // If we had a CanonicalHeapType, we could use that here.
   wasm::CanonicalValueType heaptype = wasm::CanonicalValueType::Ref(
       described_index, shared, wasm::RefTypeKind::kStruct);
-  DirectHandle<WasmTypeInfo> type_info = NewWasmTypeInfo(
-      heaptype, no_array_element, rtt_parent, num_supertypes, shared);
+  DirectHandle<WasmTypeInfo> type_info = NewWasmStructTypeInfo(
+      heaptype, tagged_field_mask, rtt_parent, num_supertypes, shared);
 
   // Allocate in old space because we expect descriptors to be long-lived.
   AllocationType allocation =
@@ -2427,7 +2449,7 @@ Handle<WasmCustomMap> Factory::NewWasmCustomMapUninitialized(
   // If NO_ELEMENTS were supported, we could use that here.
   const ElementsKind elements_kind = TERMINAL_FAST_ELEMENTS_KIND;
   ReadOnlyRoots roots(isolate());
-  InitializeMap(result, described_instance_type, kVariableSizeSentinel,
+  InitializeMap(result, described_instance_type, rtt_parent->instance_size(),
                 elements_kind, inobject_properties, roots);
   result->set_native_context_for_wrapper(isolate()->raw_native_context());
   result->set_wasm_type_info(*type_info);
@@ -2970,12 +2992,7 @@ Handle<T> Factory::CopyArrayAndGrow(DirectHandle<T> src, uint32_t grow_by,
   DisallowGarbageCollection no_gc;
   new_object->set_map_after_allocation(isolate(), src->map(),
                                        SKIP_WRITE_BARRIER);
-  Tagged<T> result;
-  if constexpr (is_subtype_v<T, TrustedObject>) {
-    result = TrustedCast<T>(new_object);
-  } else {
-    result = Cast<T>(new_object);
-  }
+  Tagged<T> result = Cast<T>(new_object);
   initialize_length(result, new_len);
   // Copy the content.
   WriteBarrierModeScope mode = result->GetWriteBarrierMode(no_gc);
@@ -3019,12 +3036,6 @@ DirectHandle<WeakArrayList> Factory::NewWeakArrayList(
 
 Handle<FixedArray> Factory::CopyFixedArrayAndGrow(
     DirectHandle<FixedArray> array, uint32_t grow_by,
-    AllocationType allocation) {
-  return CopyArrayAndGrow(array, grow_by, allocation);
-}
-
-Handle<TrustedFixedArray> Factory::CopyTrustedFixedArrayAndGrow(
-    DirectHandle<TrustedFixedArray> array, uint32_t grow_by,
     AllocationType allocation) {
   return CopyArrayAndGrow(array, grow_by, allocation);
 }

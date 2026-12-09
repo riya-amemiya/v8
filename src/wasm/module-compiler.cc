@@ -646,7 +646,7 @@ class CompilationStateImpl {
 
   void OnDetectedFeatures(WasmDetectedFeatures detected);
   void SchedulePublishCompilationResults(
-      std::vector<UnpublishedWasmCode> unpublished_code,
+      base::Vector<UnpublishedWasmCode> unpublished_code,
       CompilationPhase phase);
 
   WasmDetectedFeatures detected_features() const {
@@ -721,7 +721,8 @@ class CompilationStateImpl {
   // been compiled to the top tier in the meantime.
   void TriggerCachingAfterTimeout();
 
-  std::vector<WasmCode*> PublishCode(base::Vector<UnpublishedWasmCode> codes);
+  base::SmallVector<WasmCode*, 1> PublishCode(
+      base::Vector<UnpublishedWasmCode> codes);
 
  private:
   // Trigger callbacks according to the internal counters below
@@ -733,7 +734,7 @@ class CompilationStateImpl {
   void TriggerCallbacks(base::EnumSet<CompilationEvent>);
 
   void PublishCompilationResults(
-      std::vector<UnpublishedWasmCode> unpublished_code);
+      base::Vector<UnpublishedWasmCode> unpublished_code);
 
   NativeModule* const native_module_;
   std::weak_ptr<NativeModule> const native_module_weak_;
@@ -943,7 +944,7 @@ size_t CompilationState::EstimateCurrentMemoryConsumption() const {
   return Impl(this)->EstimateCurrentMemoryConsumption();
 }
 
-std::vector<WasmCode*> CompilationState::PublishCode(
+base::SmallVector<WasmCode*, 1> CompilationState::PublishCode(
     base::Vector<UnpublishedWasmCode> unpublished_code) {
   return Impl(this)->PublishCode(unpublished_code);
 }
@@ -1279,7 +1280,8 @@ class FeedbackMaker {
     WasmCodePointer handle = WasmCodePointer{untrusted_code_pointer};
     Address entry = GetProcessWideWasmCodePointerTable()
                         ->GetEntrypointWithoutSignatureCheck(handle);
-    WasmCodeRefScope code_ref_scope;
+    // The surrounding {TransitiveTypeFeedbackProcessor::Process*} opens a
+    // {WasmCodeRefScope} outside {type_feedback.mutex}.
     wasm::WasmCode* code = instance_data_->native_module()->Lookup(entry);
     if (!code || code->IsAnonymous()) {
       // Was not in the main table (e.g., because it's an imported function).
@@ -1397,8 +1399,22 @@ TransitiveTypeFeedbackProcessor::TransitiveTypeFeedbackProcessor(
       mutex_guard(&module_->type_feedback.mutex),
       feedback_for_function_(module_->type_feedback.feedback_for_function) {}
 
+void TransitiveTypeFeedbackProcessor::Process(
+    Isolate* isolate, Tagged<WasmTrustedInstanceData> trusted_instance_data,
+    int func_index) {
+  // The {WasmCodeRefScope} must outlive {type_feedback.mutex} to avoid
+  // lock-order inversion with {WasmEngine::mutex_} in {~WasmCodeRefScope}.
+  WasmCodeRefScope code_ref_scope;
+  TransitiveTypeFeedbackProcessor ttfp{isolate, trusted_instance_data};
+  ttfp.queue_.insert(func_index);
+  ttfp.ProcessQueue();
+}
+
 void TransitiveTypeFeedbackProcessor::ProcessAll(
     Isolate* isolate, Tagged<WasmTrustedInstanceData> trusted_instance_data) {
+  // The {WasmCodeRefScope} must outlive {type_feedback.mutex} to avoid
+  // lock-order inversion with {WasmEngine::mutex_} in {~WasmCodeRefScope}.
+  WasmCodeRefScope code_ref_scope;
   TransitiveTypeFeedbackProcessor ttfp{isolate, trusted_instance_data};
   const WasmModule* module = trusted_instance_data->native_module()->module();
   for (int func_index = module->num_imported_functions;
@@ -2047,13 +2063,13 @@ CompilationExecutionResult ExecuteCompilationUnits(
         compile_scope.compilation_state()->OnDetectedFeatures(
             global_detected_features);
         if (!results_to_publish.empty()) {
-          std::vector<UnpublishedWasmCode> unpublished_code =
+          base::SmallVector<UnpublishedWasmCode, 1> unpublished_code =
               compile_scope.native_module()->AddCompiledCode(
                   base::VectorOf(results_to_publish));
           results_to_publish.clear();
           liftoff_context.ReleaseCode();
           compile_scope.compilation_state()->SchedulePublishCompilationResults(
-              std::move(unpublished_code), phase);
+              base::VectorOf(unpublished_code), phase);
         }
         return yield ? kYield : kNoMoreUnits;
       }
@@ -2068,7 +2084,7 @@ CompilationExecutionResult ExecuteCompilationUnits(
       bool liftoff_finished = unit->tier() != current_tier &&
                               unit->tier() == ExecutionTier::kTurbofan;
       if ((batch_full || liftoff_finished) && !results_to_publish.empty()) {
-        std::vector<UnpublishedWasmCode> unpublished_code =
+        base::SmallVector<UnpublishedWasmCode, 1> unpublished_code =
             compile_scope.native_module()->AddCompiledCode(
                 base::VectorOf(results_to_publish));
         results_to_publish.clear();
@@ -2079,7 +2095,7 @@ CompilationExecutionResult ExecuteCompilationUnits(
             global_detected_features);
         global_detected_features = {};
         compile_scope.compilation_state()->SchedulePublishCompilationResults(
-            std::move(unpublished_code), phase);
+            base::VectorOf(unpublished_code), phase);
       }
     }
   }
@@ -3541,13 +3557,13 @@ void AsyncStreamingProcessor::OnFinishedStream(
     // serializing it.
     USE(Impl(final_native_module->compilation_state())
             ->UpdateDetectedFeatures(job_->detected_features_));
-  }
-
-  if (v8_flags.wasm_num_compilation_tasks == 0 || v8_flags.wasm_jitless) {
-    // In single-threaded mode there are no worker tasks that will do the
-    // compilation. We call {WaitForBlockingCompileJob} here so that the current
-    // thread participates and finishes the compilation.
-    Impl(final_native_module->compilation_state())->WaitForBlockingCompileJob();
+    if (v8_flags.wasm_num_compilation_tasks == 0 || v8_flags.wasm_jitless) {
+      // In single-threaded mode there are no worker tasks that will do the
+      // compilation. We call {WaitForBlockingCompileJob} here so that the
+      // current thread participates and finishes the compilation.
+      Impl(final_native_module->compilation_state())
+          ->WaitForBlockingCompileJob();
+    }
   }
 
   // Only decrement the finisher count *after* setting the wire bytes. The
@@ -4419,7 +4435,7 @@ WasmDetectedFeatures CompilationStateImpl::UpdateDetectedFeatures(
 }
 
 void CompilationStateImpl::PublishCompilationResults(
-    std::vector<UnpublishedWasmCode> unpublished_code) {
+    base::Vector<UnpublishedWasmCode> unpublished_code) {
   if (unpublished_code.empty()) return;
 
 #if DEBUG
@@ -4430,13 +4446,13 @@ void CompilationStateImpl::PublishCompilationResults(
     DCHECK_LT(func_index, native_module_->num_functions());
   }
 #endif
-  PublishCode(base::VectorOf(unpublished_code));
+  PublishCode(unpublished_code);
 }
 
-std::vector<WasmCode*> CompilationStateImpl::PublishCode(
+base::SmallVector<WasmCode*, 1> CompilationStateImpl::PublishCode(
     base::Vector<UnpublishedWasmCode> code) {
   WasmCodeRefScope code_ref_scope;
-  std::vector<WasmCode*> published_code =
+  base::SmallVector<WasmCode*, 1> published_code =
       native_module_->PublishCode(std::move(code));
   // Defer logging code in case wire bytes were not fully received yet.
   if (native_module_->log_code() && native_module_->HasWireBytes()) {
@@ -4448,7 +4464,8 @@ std::vector<WasmCode*> CompilationStateImpl::PublishCode(
 }
 
 void CompilationStateImpl::SchedulePublishCompilationResults(
-    std::vector<UnpublishedWasmCode> unpublished_code, CompilationPhase phase) {
+    base::Vector<UnpublishedWasmCode> unpublished_code,
+    CompilationPhase phase) {
   PublishState& state = publish_state_[phase];
   {
     base::MutexGuard guard(&state.mutex_);
@@ -4456,25 +4473,29 @@ void CompilationStateImpl::SchedulePublishCompilationResults(
       // Add new code to the queue and return.
       state.publish_queue_.reserve(state.publish_queue_.size() +
                                    unpublished_code.size());
-      for (auto& c : unpublished_code) {
+      for (UnpublishedWasmCode& c : unpublished_code) {
         state.publish_queue_.emplace_back(std::move(c));
       }
       return;
     }
     state.publisher_running_ = true;
   }
-  while (true) {
-    PublishCompilationResults(std::move(unpublished_code));
-    unpublished_code.clear();
+  PublishCompilationResults(unpublished_code);
 
-    // Keep publishing new code that came in.
-    base::MutexGuard guard(&state.mutex_);
-    DCHECK(state.publisher_running_);
-    if (state.publish_queue_.empty()) {
-      state.publisher_running_ = false;
-      return;
+  std::vector<UnpublishedWasmCode> queued_code;
+  while (true) {
+    {
+      // Keep publishing new code that came in.
+      base::MutexGuard guard(&state.mutex_);
+      DCHECK(state.publisher_running_);
+      if (state.publish_queue_.empty()) {
+        state.publisher_running_ = false;
+        return;
+      }
+      queued_code.swap(state.publish_queue_);
     }
-    unpublished_code.swap(state.publish_queue_);
+    PublishCompilationResults(base::VectorOf(queued_code));
+    queued_code.clear();
   }
 }
 
@@ -4495,11 +4516,13 @@ void CompilationStateImpl::SetError() {
 }
 
 void CompilationStateImpl::WaitForBlockingCompileJob() {
+  // Blocking compile jobs must be joined at most once by the compilation that
+  // created the NativeModule (never on a cache hit), since JobHandle::Join()
+  // is not thread-safe and invalidates the handle.
   for (CompilationPhase phase : {CompilationPhase::kBlockingLiftoff,
                                  CompilationPhase::kBlockingTurbofan}) {
-    if (compile_jobs_[phase]->IsValid()) {
-      compile_jobs_[phase]->Join();
-    }
+    DCHECK(compile_jobs_[phase]->IsValid());
+    compile_jobs_[phase]->Join();
   }
 #ifdef DEBUG
   base::EnumSet<CompilationEvent> events{

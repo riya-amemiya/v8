@@ -90,11 +90,6 @@ StackMemory::~StackMemory() {
   }
 }
 
-Address StackMemory::limit() const {
-  return reinterpret_cast<uintptr_t>(active_segment_ ? active_segment_->limit_
-                                                     : limit_);
-}
-
 void* StackMemory::jslimit() const {
   return (active_segment_ ? active_segment_->limit_ : limit_) +
          (owned_ ? StackMemory::JSGrowableStackLimitMarginKB() * KB
@@ -217,7 +212,7 @@ void StackMemory::Iterate(v8::internal::RootVisitor* v, Isolate* isolate,
     }
     IterateWasmFXRoots(v);
   } else {
-    if (Heap::IsYoungGenerationCollector(v->collector())) {
+    if (v->collector() == GarbageCollector::SCAVENGER) {
       if (contains_only_old_pointers_) {
 #ifdef DEBUG
         VerifyNoYoungPointersVisitor verifier;

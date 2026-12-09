@@ -5,9 +5,12 @@
 #ifndef V8_MAGLEV_MAGLEV_KNOWN_NODE_ASPECTS_H_
 #define V8_MAGLEV_MAGLEV_KNOWN_NODE_ASPECTS_H_
 
+#include <functional>
 #include <iosfwd>
 #include <utility>
 
+#include "src/base/functional/function-ref.h"
+#include "src/base/hashing.h"
 #include "src/base/logging.h"
 #include "src/base/sanitizer/asan.h"
 #include "src/base/vector.h"
@@ -296,9 +299,9 @@ class NodeInfo {
     return possible_maps_;
   }
 
-  static void TraceSetPossibleMaps(const KnownNodeAspects& known_node_aspects,
-                                   const NodeInfo* node_info,
-                                   const PossibleMaps& possible_maps);
+  V8_EXPORT_PRIVATE static void TraceSetPossibleMaps(
+      const KnownNodeAspects& known_node_aspects, const NodeInfo* node_info,
+      const PossibleMaps& possible_maps);
 
   V8_NODISCARD bool SetPossibleMaps(
       const PossibleMaps& possible_maps, bool any_map_is_unstable,
@@ -408,6 +411,11 @@ class KnownNodeAspects {
   // with identities to the peel-exit-merge phis.
   void RemapLoopHeaderPhis(const ZoneAbslFlatHashMap<Phi*, Phi*>& replacements);
 
+  // Removes entries from a saved backedge KNA that reference any node matching
+  // `should_remove_node` (directly or along `Unwrap()` chains).
+  void RemoveBackedgeNodesIf(
+      base::FunctionRef<bool(ValueNode*)> should_remove_node);
+
   // Loop headers can safely clone the node types, since those won't be
   // invalidated in the loop body, and similarly stable maps will have
   // dependencies installed. Unstable maps however might be invalidated by
@@ -422,7 +430,7 @@ class KnownNodeAspects {
   void ClearUnstableNodeAspectsForElementsTransition(
       const ZoneVector<compiler::MapRef>& transition_sources,
       bool is_tracing_enabled);
-  void ClearUnstableNodeAspects(bool is_tracing_enabled);
+  V8_EXPORT_PRIVATE void ClearUnstableNodeAspects(bool is_tracing_enabled);
 
   // Returns the node info for `object` if its possible maps are known and not
   // stale, otherwise nullptr. Cached [Elements] facts survive an elements-kind
@@ -575,7 +583,7 @@ class KnownNodeAspects {
                             UpdateTypeOnContradiction{false});
   }
 
-  void Merge(const KnownNodeAspects& other, Zone* zone);
+  V8_EXPORT_PRIVATE void Merge(const KnownNodeAspects& other, Zone* zone);
   V8_EXPORT_PRIVATE void MergeForLoop(const KnownNodeAspects& backedge,
                                       Zone* zone,
                                       const LoopEffects* loop_effects,
@@ -598,7 +606,48 @@ class KnownNodeAspects {
   using PropertyObjectMap = KnaMap<ValueNode*, ValueNode*>;
   using LoadedPropertyMap = KnaMap<PropertyKey, PropertyObjectMap>;
 
-  using LoadedContextSlotsKey = std::tuple<ValueNode*, int>;
+  // Keys a context slot by its root context and PREVIOUS_INDEX depth rather
+  // than an intermediate LoadContextSlotNoCells node, so duplicate parent loads
+  // map to the same entry even if loaded_context_constants_ drops a link.
+  struct LoadedContextSlotsKey {
+    ValueNode* root;
+    int depth;
+    int offset;
+
+    bool operator==(const LoadedContextSlotsKey& other) const = default;
+    bool operator<(const LoadedContextSlotsKey& other) const {
+      if (root != other.root) return std::less<ValueNode*>{}(root, other.root);
+      if (depth != other.depth) return depth < other.depth;
+      return offset < other.offset;
+    }
+
+    friend size_t hash_value(const LoadedContextSlotsKey& key) {
+      return base::hash_combine(key.root, key.depth, key.offset);
+    }
+  };
+  static std::pair<ValueNode*, int> CanonicalizeContext(ValueNode* context,
+                                                        int initial_depth = 0) {
+    DCHECK_NOT_NULL(context);
+    int depth = initial_depth;
+    context = context->UnwrapAliases();
+    while (auto* load_prev = context->TryCast<LoadContextSlotNoCells>()) {
+      DCHECK_EQ(load_prev->offset(),
+                Context::OffsetOfElementAt(Context::PREVIOUS_INDEX));
+      ++depth;
+      context = load_prev->input(0).node()->UnwrapAliases();
+    }
+    return {context, depth};
+  }
+  static LoadedContextSlotsKey CanonicalizeContextSlotKey(ValueNode* context,
+                                                          int offset) {
+    auto [root, depth] = CanonicalizeContext(context);
+    return {root, depth, offset};
+  }
+  static LoadedContextSlotsKey CanonicalizeContextSlotKey(
+      LoadedContextSlotsKey key) {
+    auto [root, depth] = CanonicalizeContext(key.root, key.depth);
+    return {root, depth, key.offset};
+  }
   using LoadedContextSlots = KnaMap<LoadedContextSlotsKey, ValueNode*>;
 
   ValueNode* TryFindLoadedProperty(ValueNode* lookup_start_object,
@@ -729,16 +778,16 @@ class KnownNodeAspects {
   // Returns the value in the cache if exists without adding a new cache entry.
   ValueNode* TryGetContextCachedValue(ValueNode* context, int offset,
                                       MaybeAssignedFlag assigned) {
-    context = context->UnwrapAliases();
+    LoadedContextSlotsKey key = CanonicalizeContextSlotKey(context, offset);
     auto& map = (assigned == kMaybeAssigned) ? loaded_context_slots_
                                              : loaded_context_constants_;
-    auto it = std::as_const(map).find({context, offset});
+    auto it = std::as_const(map).find(key);
     if (it == map.end()) return nullptr;
     ValueNode* value = it->second;
     if (value) {
       ValueNode* unwrapped = value->UnwrapAliases();
       if (unwrapped != value) [[unlikely]] {
-        map.find({context, offset})->second = unwrapped;
+        map.find(key)->second = unwrapped;
         return unwrapped;
       }
     }
@@ -749,11 +798,10 @@ class KnownNodeAspects {
   // insertions, erasures, merges, or `Clone()` on the context cache map.
   ValueNode*& GetContextCachedValue(ValueNode* context, int offset,
                                     MaybeAssignedFlag assigned) {
-    context = context->UnwrapAliases();
-    ValueNode*& cached_value =
-        (assigned == kMaybeAssigned)
-            ? loaded_context_slots_[{context, offset}]
-            : loaded_context_constants_[{context, offset}];
+    LoadedContextSlotsKey key = CanonicalizeContextSlotKey(context, offset);
+    ValueNode*& cached_value = (assigned == kMaybeAssigned)
+                                   ? loaded_context_slots_[key]
+                                   : loaded_context_constants_[key];
     if (cached_value) {
       cached_value = cached_value->UnwrapAliases();
     }
@@ -761,10 +809,10 @@ class KnownNodeAspects {
   }
   bool HasContextCacheValue(ValueNode* context, int offset,
                             MaybeAssignedFlag assigned) const {
-    context = context->UnwrapAliases();
+    LoadedContextSlotsKey key = CanonicalizeContextSlotKey(context, offset);
     return (assigned == kMaybeAssigned)
-               ? loaded_context_slots_.contains({context, offset})
-               : loaded_context_constants_.contains({context, offset});
+               ? loaded_context_slots_.contains(key)
+               : loaded_context_constants_.contains(key);
   }
   bool IsContextCacheEmpty(MaybeAssignedFlag assigned) const {
     return (assigned == kMaybeAssigned) ? loaded_context_slots_.empty()
@@ -910,7 +958,11 @@ class KnownNodeAspects {
     return EnsureTypeResult::kTypeUpdated;
   }
 
-  bool SetContextCachedValue(ValueNode* context, int offset, ValueNode* value,
+  void UpdateMayHaveAliasingContexts(compiler::JSHeapBroker* broker,
+                                     LocalIsolate* local_isolate,
+                                     ValueNode* root, int depth);
+
+  bool SetContextCachedValue(LoadedContextSlotsKey key, ValueNode* value,
                              MaybeAssignedFlag assigned);
 
   V8_EXPORT_PRIVATE NodeBase* FindCandidateExpression(
@@ -918,11 +970,11 @@ class KnownNodeAspects {
       base::Vector<ValueNode* const> inputs);
 
   SmallZoneVector<LoadedContextSlotsKey, 8> ClearAliasedContextSlotsFor(
-      Graph* graph, ValueNode* context, int offset, ValueNode* value);
+      Graph* graph, LoadedContextSlotsKey key, ValueNode* value);
 
   bool MarkSingleMapAsStale(ValueNode* node, bool is_tracing_enabled);
 
-  template <bool kRemapValues, typename RemapFn>
+  template <bool kRemapValues, bool kCanonicalizeContexts, typename RemapFn>
   void RemapPropertyAndContextNodes(RemapFn&& remap);
 
   static constexpr uint32_t kEffectEpochForPureInstructions =
@@ -955,9 +1007,10 @@ class KnownNodeAspects {
 
   KNAPool* pool_;
   // Keys and values in the property and context caches are unwrapped with
-  // UnwrapAliases() on insert and lookup. Only RecordKnownProperty strips
-  // conversions too (Unwrap()); other writes keep conversions to preserve type
-  // checks (e.g. Smi vs. HeapNumber).
+  // UnwrapAliases() on insert and lookup, and context keys also walk
+  // PREVIOUS_INDEX loads to anchor on (root, depth, offset). Only
+  // RecordKnownProperty strips conversions too (Unwrap()), while other writes
+  // keep conversions to preserve type checks (e.g. Smi vs. HeapNumber).
   //
   // A key can still turn into an alias later (e.g. when MergeDeadLoop
   // collapses a loop Phi). Lookups just miss that old entry until

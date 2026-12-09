@@ -460,7 +460,7 @@ Reduction
 JSNativeContextSpecialization::ReduceJSFindNonDefaultConstructorOrConstruct(
     Node* node) {
   JSFindNonDefaultConstructorOrConstructNode n(node);
-  Node* this_function = n.this_function();
+  Node* super_constructor = n.super_constructor();
   Node* new_target = n.new_target();
   Node* effect = n.effect();
   Control control = n.control();
@@ -482,14 +482,14 @@ JSNativeContextSpecialization::ReduceJSFindNonDefaultConstructorOrConstruct(
   // Tools would always see the full stack trace.
 
   // Check if the input is a known JSFunction.
-  HeapObjectMatcher m(this_function);
+  HeapObjectMatcher m(super_constructor);
   if (!m.HasResolvedValue() || !m.Ref(broker()).IsJSFunction()) {
     return NoChange();
   }
 
-  JSFunctionRef this_function_ref = m.Ref(broker()).AsJSFunction();
-  MapRef function_map = this_function_ref.map(broker());
-  HeapObjectRef current = function_map.prototype(broker());
+  JSFunctionRef super_constructor_ref = m.Ref(broker()).AsJSFunction();
+  MapRef super_constructor_map = super_constructor_ref.map(broker());
+  HeapObjectRef current = super_constructor_ref;
   // The uppermost JSFunction on the class hierarchy (above it, there can be
   // other JSObjects, e.g., Proxies).
   OptionalJSObjectRef last_function;
@@ -547,7 +547,7 @@ JSNativeContextSpecialization::ReduceJSFindNonDefaultConstructorOrConstruct(
         return_value = jsgraph()->BooleanConstant(true);
 
         // Generate a builtin call for creating the instance.
-        Node* constructor =
+        Node* base_constructor =
             jsgraph()->ConstantNoHole(current_function, broker());
 
         // In the current FrameState setup, the two outputs of this bytecode are
@@ -574,7 +574,7 @@ JSNativeContextSpecialization::ReduceJSFindNonDefaultConstructorOrConstruct(
             OutputFrameStateCombine::PokeAt(old_poke_offset - 1));
 
         effect = ctor_or_instance = graph()->NewNode(
-            jsgraph()->javascript()->Create(), constructor, new_target,
+            jsgraph()->javascript()->Create(), base_constructor, new_target,
             n.context(), new_frame_state, effect, control);
       } else {
         return_value = jsgraph()->BooleanConstant(false);
@@ -588,8 +588,11 @@ JSNativeContextSpecialization::ReduceJSFindNonDefaultConstructorOrConstruct(
     current = current_function.map(broker()).prototype(broker());
   }
 
-  dependencies()->DependOnStablePrototypeChain(
-      function_map, WhereToStart::kStartAtReceiver, last_function);
+  DCHECK(last_function.has_value());
+  if (!super_constructor_ref.equals(last_function.value())) {
+    dependencies()->DependOnStablePrototypeChain(
+        super_constructor_map, WhereToStart::kStartAtReceiver, last_function);
+  }
 
   // Update the uses of {node}.
   for (Edge edge : node->use_edges()) {
@@ -2827,6 +2830,14 @@ Reduction JSNativeContextSpecialization::ReduceJSDefineKeyedOwnProperty(
   JSDefineKeyedOwnPropertyNode n(node);
   PropertyAccess const& p = n.Parameters();
   if (!p.feedback().IsValid()) return NoChange();
+
+  NumberMatcher mflags(n.flags());
+  CHECK(mflags.HasResolvedValue());
+  DefineKeyedOwnPropertyFlags cflags(mflags.ResolvedValue());
+  if (cflags & DefineKeyedOwnPropertyFlag::kSetFunctionName) {
+    return NoChange();
+  }
+
   return ReducePropertyAccess(node, n.key(), std::nullopt, n.value(),
                               FeedbackSource(p.feedback()),
                               AccessMode::kDefine);
@@ -4372,52 +4383,18 @@ Node* JSNativeContextSpecialization::BuildExtendPropertiesBackingStore(
   SBXCHECK_GE(length, 0);
   int new_length = length + JSObject::kFieldsAdded;
 
-  // Find the descriptor index corresponding to the first out-of-object
-  // property.
-  DescriptorArrayRef descs = map.instance_descriptors(broker());
-  InternalIndex first_out_of_object_descriptor(map.GetInObjectProperties());
-  InternalIndex number_of_descriptors(descs.object()->number_of_descriptors());
-  for (InternalIndex i = first_out_of_object_descriptor;
-       i < number_of_descriptors; ++i) {
-    PropertyDetails details = descs.GetPropertyDetails(i);
-    // Skip over non-field properties.
-    if (details.location() != PropertyLocation::kField) {
-      continue;
-    }
-    // Skip over in-object fields.
-    // TODO(leszeks): We could make this smarter, like a binary search.
-    if (details.is_in_object()) {
-      continue;
-    }
-    first_out_of_object_descriptor = i;
-    break;
-  }
-
   // Collect the field values from the {properties}.
   ZoneVector<std::pair<Node*, Representation>> values(zone());
   values.reserve(new_length);
 
-  // Walk the property descriptors alongside the property values, to make
-  // sure to get and store them with the right machine type.
-  InternalIndex descriptor = first_out_of_object_descriptor;
-  for (int i = 0; i < length; ++i, ++descriptor) {
-    PropertyDetails details = descs.GetPropertyDetails(descriptor);
-    while (details.location() != PropertyLocation::kField) {
-      ++descriptor;
-      details = descs.GetPropertyDetails(descriptor);
-    }
-    DCHECK(!details.is_in_object());
-    DCHECK_EQ(i, PropertyArray::OffsetInWordsToIndex(details.field_offset()));
-    Representation repr = details.representation();
-    MapRef field_owner_map = map.FindFieldOwner(broker(), descriptor);
-    dependencies()->DependOnFieldRepresentation(map, field_owner_map,
-                                                descriptor, repr);
-    Node* value = effect = graph()->NewNode(
-        simplified()->LoadField(
-            AccessBuilder::ForPropertyArraySlot(i, repr, false)),
-        properties, effect, control);
-    values.push_back({value, repr});
-  }
+  dependencies()->DependOnOutOfObjectFieldRepresentations(
+      map, length, [&](int i, Representation repr) {
+        Node* value = effect = graph()->NewNode(
+            simplified()->LoadField(
+                AccessBuilder::ForPropertyArraySlot(i, repr, false)),
+            properties, effect, control);
+        values.push_back({value, repr});
+      });
   // Initialize the new fields to undefined.
   for (int i = 0; i < JSObject::kFieldsAdded; ++i) {
     values.push_back(

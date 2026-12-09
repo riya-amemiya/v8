@@ -252,6 +252,11 @@ grantInvocationCreator(["ci", "ci.experimental"], [V8_CI_ACCOUNT])
 
 luci.logdog(gs_bucket = "chromium-luci-logdog")
 
+# Notify findit about completed builds for code coverage purposes.
+luci.buildbucket_notification_topic(
+    name = "projects/findit-for-me/topics/buildbucket_notification",
+)
+
 def led_config(service_accounts, pools = None, groups = None):
     return struct(
         service_accounts = service_accounts,
@@ -311,7 +316,7 @@ bucket(
 bucket(name = "try.triggered", acls = tryserver_acls)
 [bucket(name = "ci." + v, acls = waterfall_acls) for v in ACTIVE_BRANCHES]
 
-bucket(name = "crossbench.try", acls = tryserver_acls, led_config = led_config([V8_TRY_ACCOUNT], groups = ["project-v8-tryjob-access"] + LED_GROUPS))
+bucket(name = "crossbench.try", acls = tryserver_acls, led_config = led_config([V8_TRY_ACCOUNT], pools = ["luci.v8.try"], groups = ["project-v8-tryjob-access"] + LED_GROUPS))
 
 exec("//lib/recipes.star")
 

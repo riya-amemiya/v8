@@ -150,15 +150,21 @@ void LiftoffAssembler::PatchPrepareStackFrame(
   CHECK_EQ(kPrepareStackFrameInstrSize, patching_assembler.pc_offset());
 
   // If the frame is bigger than the stack, we throw the stack overflow
-  // exception unconditionally. Thereby we can avoid the integer overflow
-  // check in the condition code.
+  // exception unconditionally.
   RecordComment("OOL: stack check for large frame");
   Label continuation;
   if (max_stack_space < v8_flags.stack_size * 1024) {
-    Register stack_limit = kScratchReg;
+    Label underflow;
+    Register sp_minus_space = kScratchReg;
+    // Check for unsigned underflow: if sp <u max_stack_space,
+    // sp - max_stack_space wraps past zero and must not reach the
+    // continuation below.
+    Branch(&underflow, ult, sp, Operand(max_stack_space));
+    SubWord(sp_minus_space, sp, Operand(max_stack_space));
+    Register stack_limit = kScratchReg2;
     LoadStackLimit(stack_limit, StackLimitKind::kRealStackLimit);
-    AddWord(stack_limit, stack_limit, Operand(max_stack_space));
-    Branch(&continuation, uge, sp, Operand(stack_limit));
+    Branch(&continuation, uge, sp_minus_space, Operand(stack_limit));
+    bind(&underflow);
   }
 
   if (v8_flags.wasm_growable_stacks) {
@@ -388,7 +394,21 @@ bool LiftoffAssembler::emit_select(LiftoffRegister dst, Register condition,
                                    LiftoffRegister true_value,
                                    LiftoffRegister false_value,
                                    ValueKind kind) {
-  return false;
+  if ((kind != kI32 && kind != kI64) || !CpuFeatures::IsSupported(ZICOND)) {
+    return false;
+  }
+
+  Register dst_reg = dst.gp();
+  UseScratchRegisterScope temps(this);
+  if (dst_reg == condition || !temps.CanAcquire()) {
+    return false;
+  }
+
+  Register scratch = temps.Acquire();
+  czero_nez(scratch, false_value.gp(), condition);
+  czero_eqz(dst_reg, true_value.gp(), condition);
+  or_(dst_reg, dst_reg, scratch);
+  return true;
 }
 
 void LiftoffAssembler::emit_smi_check(Register obj, Label* target,

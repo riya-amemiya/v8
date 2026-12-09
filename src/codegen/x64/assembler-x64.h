@@ -69,10 +69,12 @@ class MaglevSafepointTableBuilder;
 V8_EXPORT_PRIVATE bool UseApxSetzucc();
 V8_EXPORT_PRIVATE bool UseApxCmovcc();
 V8_EXPORT_PRIVATE bool UseApxCcmp();
+V8_EXPORT_PRIVATE bool UseApxEgpr();
 #else
 V8_EXPORT_PRIVATE inline bool UseApxSetzucc() { return false; }
 V8_EXPORT_PRIVATE inline bool UseApxCmovcc() { return false; }
 V8_EXPORT_PRIVATE inline bool UseApxCcmp() { return false; }
+V8_EXPORT_PRIVATE inline bool UseApxEgpr() { return false; }
 #endif
 
 // AVX10.2 support is gated by the same V8_ENABLE_AVX10_1 build flag.
@@ -2132,6 +2134,11 @@ class V8_EXPORT_PRIVATE Assembler : public AssemblerBase {
   void vperm2f128(YMMRegister dst, YMMRegister src1, YMMRegister src2,
                   uint8_t lane);
   void vextractf128(XMMRegister dst, YMMRegister src, uint8_t lane);
+  void vzeroupper();
+
+#ifdef DEBUG
+  bool emitted_ymm_instruction() const { return emitted_ymm_instruction_; }
+#endif
 
   template <typename Reg1, typename Reg2, typename Op>
   void fma_instr(uint8_t op, Reg1 dst, Reg2 src1, Op src2, VectorLength l,
@@ -4421,6 +4428,10 @@ class V8_EXPORT_PRIVATE Assembler : public AssemblerBase {
 
 #if defined(V8_OS_WIN_X64)
   std::unique_ptr<win64_unwindinfo::XdataEncoder> xdata_encoder_;
+#endif
+
+#ifdef DEBUG
+  bool emitted_ymm_instruction_ = false;
 #endif
 };
 

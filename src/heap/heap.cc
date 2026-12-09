@@ -324,11 +324,15 @@ Heap::Heap()
 
 Heap::~Heap() = default;
 
+namespace {
+constexpr size_t kNumOfSemiSpaces = 2;
+}  // namespace
+
 size_t Heap::MaxReserved() const {
   const size_t kMaxNewLargeObjectSpaceSize = max_semi_space_size_;
-  return static_cast<size_t>(
-      (v8_flags.minor_ms ? 1 : 2) * max_semi_space_size_ +
-      kMaxNewLargeObjectSpaceSize + limits()->max_old_generation_size());
+  return static_cast<size_t>(kNumOfSemiSpaces * max_semi_space_size_ +
+                             kMaxNewLargeObjectSpaceSize +
+                             limits()->max_old_generation_size());
 }
 
 // static
@@ -399,19 +403,15 @@ size_t Heap::MaxOldGenerationSize() {
   return limits()->max_old_generation_size();
 }
 
-namespace {
-int NumberOfSemiSpaces() { return v8_flags.minor_ms ? 1 : 2; }
-}  // namespace
-
 size_t Heap::YoungGenerationSizeFromSemiSpaceSize(size_t semi_space_size) {
   return semi_space_size *
-         (NumberOfSemiSpaces() + kNewLargeObjectSpaceToSemiSpaceRatio);
+         (kNumOfSemiSpaces + kNewLargeObjectSpaceToSemiSpaceRatio);
 }
 
 size_t Heap::SemiSpaceSizeFromYoungGenerationSize(
     size_t young_generation_size) {
   return young_generation_size /
-         (NumberOfSemiSpaces() + kNewLargeObjectSpaceToSemiSpaceRatio);
+         (kNumOfSemiSpaces + kNewLargeObjectSpaceToSemiSpaceRatio);
 }
 
 size_t Heap::Capacity() {
@@ -525,9 +525,7 @@ bool Heap::CanPromoteYoungAndExpandOldGeneration(size_t size) const {
   }
   size_t new_space_capacity =
       new_space()->Capacity() + new_lo_space()->Size() +
-      (v8_flags.minor_ms ? 0
-                         : semi_space_new_space()->QuarantinedPageCount() *
-                               NormalPage::kPageSize);
+      new_space()->QuarantinedPageCount() * NormalPage::kPageSize;
 
   // Over-estimate the new space size using capacity to allow some slack.
   return CanExpandOldGeneration(size + new_space_capacity);
@@ -573,7 +571,7 @@ GarbageCollector Heap::SelectGarbageCollector(AllocationSpace space,
     return GarbageCollector::MARK_COMPACTOR;
   }
 
-  if (incremental_marking()->IsMajorMarking()) {
+  if (incremental_marking()->IsMarking()) {
     *reason = "Incremental marking forced finalization";
     return GarbageCollector::MARK_COMPACTOR;
   }
@@ -590,7 +588,7 @@ GarbageCollector Heap::SelectGarbageCollector(AllocationSpace space,
   DCHECK(!v8_flags.gc_global);
   // Default
   *reason = nullptr;
-  return YoungGenerationCollector();
+  return GarbageCollector::SCAVENGER;
 }
 
 void Heap::SetGCState(HeapState state) {
@@ -606,14 +604,13 @@ bool Heap::IsGCWithStack() const {
 }
 
 bool Heap::CanShortcutStringsDuringGC(GarbageCollector collector) const {
+  if (!v8_flags.shortcut_strings) return false;
   if (!v8_flags.shortcut_strings_with_stack && IsGCWithStack()) return false;
 
   switch (collector) {
-    case GarbageCollector::MINOR_MARK_SWEEPER:
-      UNREACHABLE();
     case GarbageCollector::SCAVENGER:
       // Scavenger cannot short cut strings during incremental marking.
-      DCHECK(!incremental_marking()->IsMajorMarking());
+      DCHECK(!incremental_marking()->IsMarking());
 
       if (isolate()->has_shared_space() &&
           !isolate()->is_shared_space_isolate() &&
@@ -622,16 +619,11 @@ bool Heap::CanShortcutStringsDuringGC(GarbageCollector collector) const {
               ->heap()
               ->incremental_marking()
               ->IsMarking()) {
-        DCHECK(isolate()
-                   ->shared_space_isolate()
-                   ->heap()
-                   ->incremental_marking()
-                   ->IsMajorMarking());
         return false;
       }
       break;
-    default:
-      UNREACHABLE();
+    case GarbageCollector::MARK_COMPACTOR:
+      break;
   }
 
   return true;
@@ -652,11 +644,9 @@ void Heap::PrintShortHeapStatistics() {
                read_only_space_->CommittedMemory() / KB);
   PrintIsolate(isolate_,
                "New space,                  used: %6zu KB"
-               ", available:%c %7zu KB"
+               ", available:  %7zu KB"
                ", committed: %6zu KB\n",
-               NewSpaceSize() / KB,
-               (v8_flags.minor_ms && minor_sweeping_in_progress()) ? '*' : ' ',
-               new_space_->Available() / KB,
+               NewSpaceSize() / KB, new_space_->Available() / KB,
                new_space_->CommittedMemory() / KB);
   PrintIsolate(isolate_,
                "New large object space,     used: %6zu KB"
@@ -670,17 +660,15 @@ void Heap::PrintShortHeapStatistics() {
                ", available:%c %7zu KB"
                ", committed: %6zu KB\n",
                old_space_->SizeOfObjects() / KB,
-               major_sweeping_in_progress() ? '*' : ' ',
-               old_space_->Available() / KB,
+               sweeping_in_progress() ? '*' : ' ', old_space_->Available() / KB,
                old_space_->CommittedMemory() / KB);
-  PrintIsolate(isolate_,
-               "Code space,                 used: %6zu KB"
-               ", available:%c %7zu KB"
-               ", committed: %6zu KB\n",
-               code_space_->SizeOfObjects() / KB,
-               major_sweeping_in_progress() ? '*' : ' ',
-               code_space_->Available() / KB,
-               code_space_->CommittedMemory() / KB);
+  PrintIsolate(
+      isolate_,
+      "Code space,                 used: %6zu KB"
+      ", available:%c %7zu KB"
+      ", committed: %6zu KB\n",
+      code_space_->SizeOfObjects() / KB, sweeping_in_progress() ? '*' : ' ',
+      code_space_->Available() / KB, code_space_->CommittedMemory() / KB);
   PrintIsolate(isolate_,
                "Large object space,         used: %6zu KB"
                ", available:  %7zu KB"
@@ -694,14 +682,13 @@ void Heap::PrintShortHeapStatistics() {
                code_lo_space_->SizeOfObjects() / KB,
                code_lo_space_->Available() / KB,
                code_lo_space_->CommittedMemory() / KB);
-  PrintIsolate(isolate_,
-               "Trusted space,              used: %6zu KB"
-               ", available:%c %7zu KB"
-               ", committed: %6zu KB\n",
-               trusted_space_->SizeOfObjects() / KB,
-               major_sweeping_in_progress() ? '*' : ' ',
-               trusted_space_->Available() / KB,
-               trusted_space_->CommittedMemory() / KB);
+  PrintIsolate(
+      isolate_,
+      "Trusted space,              used: %6zu KB"
+      ", available:%c %7zu KB"
+      ", committed: %6zu KB\n",
+      trusted_space_->SizeOfObjects() / KB, sweeping_in_progress() ? '*' : ' ',
+      trusted_space_->Available() / KB, trusted_space_->CommittedMemory() / KB);
   PrintIsolate(isolate_,
                "Trusted large object space, used: %6zu KB"
                ", available:  %7zu KB"
@@ -933,7 +920,6 @@ void Heap::GarbageCollectionPrologue(
   nodes_copied_in_new_space_ = 0;
   nodes_promoted_ = 0;
 
-
   DCHECK(!AllowGarbageCollection::IsAllowed());
   DCHECK_EQ(gc_state(), NOT_IN_GC);
 }
@@ -1013,8 +999,6 @@ static GCType GetGCTypeFromGarbageCollector(GarbageCollector collector) {
       return kGCTypeMarkSweepCompact;
     case GarbageCollector::SCAVENGER:
       return kGCTypeScavenge;
-    case GarbageCollector::MINOR_MARK_SWEEPER:
-      return kGCTypeMinorMarkSweep;
     default:
       UNREACHABLE();
   }
@@ -1089,7 +1073,8 @@ void Heap::GarbageCollectionEpilogueInSafepoint(GarbageCollector collector) {
 
   // Young generation GCs only run with  memory reducing flags during
   // interleaved GCs.
-  DCHECK_IMPLIES(IsYoungGenerationCollector(collector), !ShouldReduceMemory());
+  DCHECK_IMPLIES(collector == GarbageCollector::SCAVENGER,
+                 !ShouldReduceMemory());
   if (collector == GarbageCollector::MARK_COMPACTOR) {
     memory_pressure_level_.store(MemoryPressureLevel::kNone,
                                  std::memory_order_relaxed);
@@ -1124,7 +1109,6 @@ void Heap::GarbageCollectionEpilogueInSafepoint(GarbageCollector collector) {
 void Heap::GarbageCollectionEpilogue(GarbageCollector collector) {
   TRACE_GC(tracer(), GCTracer::Scope::HEAP_EPILOGUE);
   AllowGarbageCollection for_the_rest_of_the_epilogue;
-
 
   isolate_->counters()->alive_after_last_gc()->Set(
       static_cast<int>(SizeOfObjects()));
@@ -1165,7 +1149,7 @@ void Heap::HandleGCRequest() {
     CheckMemoryPressure();
   } else if (CollectionRequested()) {
     PerformRequestedGC(main_thread_local_heap_);
-  } else if (incremental_marking()->MajorCollectionRequested()) {
+  } else if (incremental_marking()->CollectionRequested()) {
     CollectAllGarbage(current_gc_flags_,
                       GarbageCollectionReason::kFinalizeMarkingViaStackGuard,
                       current_gc_callback_flags_);
@@ -1285,7 +1269,6 @@ void Heap::CollectAllAvailableGarbage(GarbageCollectionReason gc_reason) {
 
   CheckHeapLimitReached();
   CheckIneffectiveMarkCompact(OldGenerationConsumedBytes(),
-                              GlobalConsumedBytes(),
                               tracer()->AverageMarkCompactMutatorUtilization());
 
   CompleteArrayBufferSweeping();
@@ -1365,7 +1348,6 @@ void Heap::CollectGarbage(
   // but some APIs require it - they should at least be short lived.
   SealHandleScope scope(isolate_);
   DCHECK_EQ(Isolate::TryGetCurrent(), isolate_);
-  DCHECK_EQ(resize_new_space_mode_, ResizeNewSpaceMode::kNone);
 
   if (V8_UNLIKELY(!deserialization_complete_)) {
     // During isolate initialization heap always grows. GC is only requested
@@ -1407,8 +1389,6 @@ void Heap::CollectGarbage(
   const GarbageCollector collector =
       SelectGarbageCollector(space, gc_reason, &collector_reason);
   current_or_last_garbage_collector_ = collector;
-  DCHECK_IMPLIES(v8_flags.minor_ms && IsYoungGenerationCollector(collector),
-                 !ShouldReduceMemory());
 
   const GCType gc_type = GetGCTypeFromGarbageCollector(collector);
 
@@ -1445,7 +1425,7 @@ void Heap::CollectGarbage(
     tracer()->StartObservablePause(base::TimeTicks::Now());
     VMState<GC> state(isolate());
     DevToolsTraceEventScope devtools_trace_event_scope(
-        this, IsYoungGenerationCollector(collector) ? "MinorGC" : "MajorGC",
+        this, collector == GarbageCollector::SCAVENGER ? "MinorGC" : "MajorGC",
         ToString(gc_reason));
 
     GarbageCollectionPrologue(gc_reason, gc_callback_flags);
@@ -1474,12 +1454,8 @@ void Heap::CollectGarbage(
       is_current_gc_forced_ = false;
       is_current_gc_for_heap_profiler_ = false;
 
-      if (collector == GarbageCollector::MARK_COMPACTOR ||
-          collector == GarbageCollector::SCAVENGER) {
-        tracer()->RecordGCPhasesHistograms(record_gc_phases_info.mode());
-      }
-      if (collector == GarbageCollector::MARK_COMPACTOR ||
-          collector == GarbageCollector::MINOR_MARK_SWEEPER) {
+      tracer()->RecordGCPhasesHistograms(record_gc_phases_info.mode());
+      if (collector == GarbageCollector::MARK_COMPACTOR) {
         cpp_heap()->FinishAtomicSweepingIfRunning();
       }
     }
@@ -1506,7 +1482,7 @@ void Heap::CollectGarbage(
     // StopObservablePause, and StopCycle are called in this
     // order; the latter may replace the current event with that of an
     // interrupted full cycle.
-    if (IsYoungGenerationCollector(collector)) {
+    if (collector == GarbageCollector::SCAVENGER) {
       tracer()->StopYoungCycleIfFinished();
     } else {
       tracer()->StopFullCycleIfFinished();
@@ -1562,18 +1538,14 @@ void Heap::CollectGarbage(
   if (collector == GarbageCollector::MARK_COMPACTOR) {
     if (check_ineffective_mark_compact) {
       CheckIneffectiveMarkCompact(
-          OldGenerationConsumedBytes(), GlobalConsumedBytes(),
+          OldGenerationConsumedBytes(),
           tracer()->AverageMarkCompactMutatorUtilization());
     }
     current_gc_flags_ = GCFlag::kNoFlags;
   }
 }
 
-bool Heap::ReachedHeapLimit() {
-  return !CanExpandOldGeneration(0) ||
-         (v8_flags.enforce_global_heap_limit &&
-          GlobalConsumedBytes() >= limits()->max_global_memory_size());
-}
+bool Heap::ReachedHeapLimit() { return !CanExpandOldGeneration(0); }
 
 bool Heap::HasConsecutiveIneffectiveMarkCompact() const {
   return consecutive_ineffective_mark_compacts_.load(
@@ -1725,7 +1697,6 @@ int Heap::NotifyContextDisposed(bool has_dependent_context) {
 void Heap::StartIncrementalMarking(GCFlags gc_flags,
                                    GarbageCollectionReason gc_reason,
                                    GCCallbackFlags gc_callback_flags,
-                                   GarbageCollector collector,
                                    const char* reason) {
   DCHECK(incremental_marking()->IsStopped());
   DCHECK_EQ(isolate(), Isolate::TryGetCurrent());
@@ -1747,11 +1718,8 @@ void Heap::StartIncrementalMarking(GCFlags gc_flags,
   DisallowJSObjectModification no_js_object_modification(isolate());
 
   TRACE_EVENT(
-      "v8",
-      perfetto::StaticString(IsYoungGenerationCollector(collector)
-                                 ? "V8.GCMinorIncrementalMarkingStart"
-                                 : "V8.GCIncrementalMarkingStart"),
-      "value", [this, reason, gc_reason](perfetto::TracedValue ctx) {
+      "v8", "V8.GCIncrementalMarkingStart", "value",
+      [this, reason, gc_reason](perfetto::TracedValue ctx) {
         auto dict = std::move(ctx).WriteDictionary();
         // Do not emit an epoch on purpose here because finishing sweeping and
         // starting the next marking cycle (which are both within this scope)
@@ -1768,13 +1736,9 @@ void Heap::StartIncrementalMarking(GCFlags gc_flags,
         dict.Add("global_space_available", GlobalSpaceAvailable());
       });
 
-  if (IsYoungGenerationCollector(collector)) {
-    CompleteSweepingYoung(CompleteSweepingReason::kStartMinorMarking);
-  } else {
-    // Sweeping needs to be completed such that markbits are all cleared before
-    // starting marking again.
-    CompleteSweepingFull(CompleteSweepingReason::kStartMajorMarking);
-  }
+  // Sweeping needs to be completed such that markbits are all cleared before
+  // starting marking again.
+  CompleteSweepingFull(CompleteSweepingReason::kStartMarking);
 
   std::optional<SafepointScope> safepoint_scope;
 
@@ -1787,24 +1751,21 @@ void Heap::StartIncrementalMarking(GCFlags gc_flags,
   VerifyCountersAfterSweeping();
 #endif
 
-  std::vector<Isolate*> paused_clients =
-      PauseConcurrentThreadsInClients(collector);
+  std::vector<Isolate*> paused_clients = PauseConcurrentThreadsInClients();
 
   // Now that sweeping is completed, we can start the next full GC cycle.
-  tracer()->StartCycle(collector, gc_reason, nullptr,
+  tracer()->StartCycle(GarbageCollector::MARK_COMPACTOR, gc_reason, nullptr,
                        GCTracer::MarkingType::kIncremental);
 
   current_gc_flags_ = gc_flags;
   current_gc_callback_flags_ = gc_callback_flags;
 
-  incremental_marking()->Start(collector, gc_reason, reason);
+  incremental_marking()->Start(gc_reason, reason);
 
-  if (collector == GarbageCollector::MARK_COMPACTOR) {
-    // During loading we might overshoot the limit by a large amount. Ensure
-    // allocation limits are at least at or above current sizes to not finalize
-    // incremental marking prematurely.
-    EnsureMinimumRemainingAllocationLimit(0);
-  }
+  // During loading we might overshoot the limit by a large amount. Ensure
+  // allocation limits are at least at or above current sizes to not finalize
+  // incremental marking prematurely.
+  EnsureMinimumRemainingAllocationLimit(0);
 
   if (isolate()->is_shared_space_isolate()) {
     for (Isolate* client : paused_clients) {
@@ -1820,14 +1781,12 @@ void Heap::CompleteArrayBufferSweeping() {
     GCTracer::Scope::ScopeId scope_id;
 
     switch (tracer()->GetCurrentCollector()) {
-      case GarbageCollector::MINOR_MARK_SWEEPER:
-        scope_id = GCTracer::Scope::MINOR_MS_COMPLETE_SWEEP_ARRAY_BUFFERS;
-        break;
       case GarbageCollector::SCAVENGER:
         scope_id = GCTracer::Scope::SCAVENGER_COMPLETE_SWEEP_ARRAY_BUFFERS;
         break;
       case GarbageCollector::MARK_COMPACTOR:
         scope_id = GCTracer::Scope::MC_COMPLETE_SWEEP_ARRAY_BUFFERS;
+        break;
     }
 
     TRACE_GC_EPOCH_WITH_FLOW(
@@ -1866,7 +1825,7 @@ void Heap::StartIncrementalMarkingIfAllocationLimitIsReached(
               OldGenerationSpaceAvailable() <= NewSpaceTargetCapacity()
                   ? GarbageCollectionReason::kAllocationLimit
                   : GarbageCollectionReason::kGlobalAllocationLimit,
-              gc_callback_flags, GarbageCollector::MARK_COMPACTOR, reason);
+              gc_callback_flags, reason);
         } else {
           ExecutionAccess access(isolate());
           isolate()->stack_guard()->RequestStartIncrementalMarking();
@@ -1915,12 +1874,8 @@ void CopyOrMoveRangeImpl(Heap* heap, Tagged<HeapObject> dst_object,
   const TSlot dst_end(dst_slot + len);
   // Falling through here means either old generation object or marking being
   // on.
-  DCHECK_IMPLIES(heap->sweeper()->IsIteratingPromotedPages(),
-                 v8_flags.minor_ms);
   if (v8_flags.concurrent_marking &&
       WriteBarrier::IsMarking(heap->isolate(), dst_object)) {
-    atomic_op(dst_slot, dst_end, src_slot, len);
-  } else if (v8_flags.minor_ms && heap->sweeper()->IsIteratingPromotedPages()) {
     atomic_op(dst_slot, dst_end, src_slot, len);
   } else {
     non_atomic_op(dst_slot, src_slot, len);
@@ -2112,8 +2067,6 @@ GCTracer::Scope::ScopeId CollectorScopeId(GarbageCollector collector) {
   switch (collector) {
     case GarbageCollector::MARK_COMPACTOR:
       return GCTracer::Scope::ScopeId::MARK_COMPACTOR;
-    case GarbageCollector::MINOR_MARK_SWEEPER:
-      return GCTracer::Scope::ScopeId::MINOR_MARK_SWEEPER;
     case GarbageCollector::SCAVENGER:
       return GCTracer::Scope::ScopeId::SCAVENGER;
   }
@@ -2141,7 +2094,7 @@ void ClearStubCaches(Isolate* isolate) {
 void Heap::PerformGarbageCollection(GarbageCollector collector,
                                     GarbageCollectionReason gc_reason,
                                     const char* collector_reason) {
-  if (IsYoungGenerationCollector(collector)) {
+  if (collector == GarbageCollector::SCAVENGER) {
     CompleteSweepingYoung(CompleteSweepingReason::kMinorGC);
     if (v8_flags.verify_heap) {
       // If heap verification is enabled, we want to ensure that sweeping is
@@ -2150,7 +2103,7 @@ void Heap::PerformGarbageCollection(GarbageCollector collector,
       // full GC cycle.
       CompleteSweepingFull(CompleteSweepingReason::kTesting);
     }
-  } else if (!incremental_marking()->IsMajorMarking()) {
+  } else if (!incremental_marking()->IsMarking()) {
     DCHECK_EQ(GarbageCollector::MARK_COMPACTOR, collector);
     CompleteSweepingFull(CompleteSweepingReason::kMajorGC);
   }
@@ -2168,10 +2121,8 @@ void Heap::PerformGarbageCollection(GarbageCollector collector,
   }
 
   tracer()->StartAtomicPause();
-  if ((!Heap::IsYoungGenerationCollector(collector) || v8_flags.minor_ms) &&
+  if (collector == GarbageCollector::MARK_COMPACTOR &&
       incremental_marking_->IsMarking()) {
-    DCHECK_IMPLIES(Heap::IsYoungGenerationCollector(collector),
-                   incremental_marking_->IsMinorMarking());
     tracer()->UpdateCurrentEvent(gc_reason, collector_reason);
   }
 
@@ -2180,8 +2131,7 @@ void Heap::PerformGarbageCollection(GarbageCollector collector,
 
   collection_barrier_->StopTimeToCollectionTimer(RequestedGCKind::kMajor);
 
-  std::vector<Isolate*> paused_clients =
-      PauseConcurrentThreadsInClients(collector);
+  std::vector<Isolate*> paused_clients = PauseConcurrentThreadsInClients();
 
   if (v8_flags.empty_shared_heap) {
     VerifyEmptySharedHeap();
@@ -2208,8 +2158,6 @@ void Heap::PerformGarbageCollection(GarbageCollector collector,
 
   if (collector == GarbageCollector::MARK_COMPACTOR) {
     MarkCompact();
-  } else if (collector == GarbageCollector::MINOR_MARK_SWEEPER) {
-    UNREACHABLE();
   } else {
     DCHECK_EQ(GarbageCollector::SCAVENGER, collector);
     Scavenge();
@@ -2236,8 +2184,7 @@ void Heap::PerformGarbageCollection(GarbageCollector collector,
   // nested GCs.
   isolate_->global_handles()->InvokeFirstPassWeakCallbacks();
 
-  if (collector == GarbageCollector::MARK_COMPACTOR ||
-      collector == GarbageCollector::MINOR_MARK_SWEEPER) {
+  if (collector == GarbageCollector::MARK_COMPACTOR) {
     // TraceEpilogue may trigger operations that invalidate global handles. It
     // has to be called *after* all other operations that potentially touch
     // and reset global handles. It is also still part of the main garbage
@@ -2287,23 +2234,17 @@ void Heap::VerifyEmptySharedHeap() {
   }
 }
 
-std::vector<Isolate*> Heap::PauseConcurrentThreadsInClients(
-    GarbageCollector collector) {
+std::vector<Isolate*> Heap::PauseConcurrentThreadsInClients() {
   std::vector<Isolate*> paused_clients;
 
   if (isolate()->is_shared_space_isolate()) {
     isolate()->global_safepoint()->IterateClientIsolates(
-        [collector, &paused_clients](Isolate* client) {
+        [&paused_clients](Isolate* client) {
           CHECK(client->heap()->deserialization_complete());
 
           if (v8_flags.concurrent_marking &&
               client->heap()->concurrent_marking()->Pause()) {
             paused_clients.push_back(client);
-          }
-
-          if (collector == GarbageCollector::MARK_COMPACTOR) {
-            Sweeper* const client_sweeper = client->heap()->sweeper();
-            client_sweeper->ContributeAndWaitForPromotedPagesIteration();
           }
         });
   }
@@ -2373,7 +2314,8 @@ void Heap::CompleteSweepingYoung(CompleteSweepingReason reason) {
   // generation GC.
   FinishSweepingIfOutOfWork(reason);
 
-  EnsureYoungSweepingCompleted();
+  CompleteArrayBufferSweeping();
+  EnsureQuarantinedPagesSweepingCompleted();
 
 #if defined(CPPGC_YOUNG_GENERATION)
   // Always complete sweeping if young generation is enabled.
@@ -2408,7 +2350,7 @@ void Heap::RecomputeLimits(GarbageCollector collector) {
     limits()->UpdateAllocationLimits(CurrentHeapGrowingMode(), {},
                                      "RecomputeLimitsAfterMajorGC");
   } else if (v8_flags.scavenger_updates_allocation_limit &&
-             IsYoungGenerationCollector(collector) &&
+             collector == GarbageCollector::SCAVENGER &&
              HasLowYoungGenerationAllocationRate() &&
              !limits()->using_initial_limit()) {
     limits()->UpdateAllocationLimits(CurrentHeapGrowingMode(),
@@ -2639,7 +2581,7 @@ void* Heap::AllocateExternalBackingStore(
   }
   if (!always_allocate() && new_space()) {
     size_t new_space_backing_store_bytes = YoungExternalMemoryBytes();
-    if ((!incremental_marking()->IsMajorMarking()) &&
+    if ((!incremental_marking()->IsMarking()) &&
         new_space_backing_store_bytes >=
             2 * DefaultMaxSemiSpaceSize(physical_memory()) &&
         new_space_backing_store_bytes >= byte_length) {
@@ -3133,7 +3075,6 @@ void Heap::MarkSharedLinearAllocationAreasBlack() {
   });
 }
 
-
 void Heap::FreeSharedLinearAllocationAreasAndResetFreeLists() {
   DCHECK(v8_flags.black_allocated_pages);
   allocator()->FreeSharedLinearAllocationAreasAndResetFreeLists();
@@ -3225,16 +3166,9 @@ size_t Heap::GlobalSpaceAvailable() {
 }
 
 bool Heap::IsIneffectiveMarkCompact(size_t old_generation_size,
-                                    size_t global_size,
                                     double mutator_utilization) {
-  bool high_heap_ratio =
-      (old_generation_size >= v8_flags.ineffective_gc_size_threshold *
-                                  limits()->max_old_generation_size());
-  if (v8_flags.enforce_global_heap_limit) {
-    high_heap_ratio |= (global_size >= v8_flags.ineffective_gc_size_threshold *
-                                           limits()->max_global_memory_size());
-  }
-  return high_heap_ratio &&
+  return old_generation_size >= v8_flags.ineffective_gc_size_threshold *
+                                    limits()->max_old_generation_size() &&
          mutator_utilization <
              v8_flags.ineffective_gc_mutator_utilization_threshold;
 }
@@ -3244,11 +3178,9 @@ static constexpr int kMaxConsecutiveIneffectiveMarkCompacts = 4;
 }
 
 void Heap::CheckIneffectiveMarkCompact(size_t old_generation_size,
-                                       size_t global_size,
                                        double mutator_utilization) {
   if (!v8_flags.detect_ineffective_gcs_near_heap_limit) return;
-  if (!IsIneffectiveMarkCompact(old_generation_size, global_size,
-                                mutator_utilization)) {
+  if (!IsIneffectiveMarkCompact(old_generation_size, mutator_utilization)) {
     consecutive_ineffective_mark_compacts_ = 0;
     return;
   }
@@ -3366,24 +3298,8 @@ size_t ComputeReducedNewSpaceSize(NewSpace* new_space) {
 }
 }  // anonymous namespace
 
-void Heap::StartResizeNewSpace() {
-  DCHECK_EQ(ResizeNewSpaceMode::kNone, resize_new_space_mode_);
-  DCHECK(v8_flags.minor_ms);
-  resize_new_space_mode_ = ShouldResizeNewSpace();
-  if (resize_new_space_mode_ == ResizeNewSpaceMode::kShrink) {
-    size_t reduced_capacity = ComputeReducedNewSpaceSize(new_space());
-    paged_new_space()->StartShrinking(reduced_capacity);
-  }
-}
-
 void Heap::ResizeNewSpace() {
-  DCHECK_IMPLIES(!v8_flags.minor_ms,
-                 resize_new_space_mode_ == ResizeNewSpaceMode::kNone);
-  const ResizeNewSpaceMode mode =
-      v8_flags.minor_ms ? resize_new_space_mode_ : ShouldResizeNewSpace();
-  resize_new_space_mode_ = ResizeNewSpaceMode::kNone;
-
-  switch (mode) {
+  switch (ShouldResizeNewSpace()) {
     case ResizeNewSpaceMode::kShrink:
       ReduceNewSpaceSize();
       break;
@@ -3420,13 +3336,8 @@ void Heap::ReduceNewSpaceSize() {
   // Shrinking indicates a low allocation rate or memory reduction. The
   // survival rate of earlier scavenges is not indicative anymore.
   high_young_generation_survival_rate_ = false;
-  if (!v8_flags.minor_ms) {
-    const size_t reduced_capacity = ComputeReducedNewSpaceSize(new_space());
-    semi_space_new_space()->Shrink(reduced_capacity);
-  } else {
-    // MinorMS starts shrinking new space as part of sweeping.
-    paged_new_space()->FinishShrinking();
-  }
+  const size_t reduced_capacity = ComputeReducedNewSpaceSize(new_space());
+  new_space()->Shrink(reduced_capacity);
   new_lo_space_->SetCapacity(new_space()->TotalCapacity());
 }
 
@@ -4051,13 +3962,7 @@ void Heap::VerifyCountersAfterSweeping() {
   }
 }
 
-void Heap::VerifyCountersBeforeConcurrentSweeping(GarbageCollector collector) {
-  if (v8_flags.minor_ms && new_space()) {
-    PagedSpaceBase* space = paged_new_space()->paged_space();
-    space->RefillFreeList();
-    space->VerifyCountersBeforeConcurrentSweeping();
-  }
-  if (collector != GarbageCollector::MARK_COMPACTOR) return;
+void Heap::VerifyCountersBeforeConcurrentSweeping() {
   PagedSpaceIterator spaces(this);
   for (PagedSpace* space = spaces.Next(); space != nullptr;
        space = spaces.Next()) {
@@ -4074,9 +3979,6 @@ void Heap::VerifyCommittedPhysicalMemory() {
   for (PagedSpace* space = spaces.Next(); space != nullptr;
        space = spaces.Next()) {
     space->VerifyCommittedPhysicalMemory();
-  }
-  if (v8_flags.minor_ms && new_space()) {
-    paged_new_space()->paged_space()->VerifyCommittedPhysicalMemory();
   }
 }
 #endif  // DEBUG
@@ -4163,28 +4065,28 @@ bool ClearStaleLeftTrimmedPointerVisitor::IsLeftTrimmed(FullObjectSlot p) {
   MapWord map_word = current->map_word(kRelaxedLoad);
   if (!IsInterestingObjectStart(map_word)) {
 #ifdef DEBUG
-      // We need to find a FixedArrayBase map after walking the fillers.
-      while (!IsInterestingObjectStart(map_word)) {
-        Address next = current.ptr();
-        Tagged<Map> map = map_word.ToMap();
-        if (map == ReadOnlyRoots(heap_).one_pointer_filler_map()) {
-          next += kTaggedSize;
-        } else if (map == ReadOnlyRoots(heap_).two_pointer_filler_map()) {
-          next += 2 * kTaggedSize;
-        } else {
-          next += current->SizeFromMap(map);
-        }
-        current = Cast<HeapObject>(Tagged<Object>(next));
-        map_word = current->map_word(kRelaxedLoad);
+    // We need to find a FixedArrayBase map after walking the fillers.
+    while (!IsInterestingObjectStart(map_word)) {
+      Address next = current.ptr();
+      Tagged<Map> map = map_word.ToMap();
+      if (map == ReadOnlyRoots(heap_).one_pointer_filler_map()) {
+        next += kTaggedSize;
+      } else if (map == ReadOnlyRoots(heap_).two_pointer_filler_map()) {
+        next += 2 * kTaggedSize;
+      } else {
+        next += current->SizeFromMap(map);
       }
-      // Scavenge tasks may run concurrently to this function and therefore
-      // could introduce forwarding pointers at any moment. This is the reason
-      // why we pass the Map from the MapWord to
-      // InstanceTypeChecker::IsFreeSpaceOrFiller.
-      DCHECK(map_word.IsForwardingAddress() ||
-             InstanceTypeChecker::IsFixedArrayBase(map_word.ToMap()));
+      current = Cast<HeapObject>(Tagged<Object>(next));
+      map_word = current->map_word(kRelaxedLoad);
+    }
+    // Scavenge tasks may run concurrently to this function and therefore
+    // could introduce forwarding pointers at any moment. This is the reason
+    // why we pass the Map from the MapWord to
+    // InstanceTypeChecker::IsFreeSpaceOrFiller.
+    DCHECK(map_word.IsForwardingAddress() ||
+           InstanceTypeChecker::IsFixedArrayBase(map_word.ToMap()));
 #endif  // DEBUG
-      return true;
+    return true;
   } else {
     return false;
   }
@@ -4485,11 +4387,6 @@ size_t Heap::DefaultMinSemiSpaceSize() {
 
 // static
 size_t Heap::DefaultMaxSemiSpaceSize(uint64_t physical_memory) {
-  if (v8_flags.minor_ms) {
-    static constexpr size_t kMinorMsMaxCapacity = 72 * MB;
-    return RoundUp(kMinorMsMaxCapacity, NormalPage::kPageSize);
-  }
-
   // Compute default max semi space size for Scavenger.
   static constexpr size_t kScavengerDefaultMaxCapacity = 32 * MB;
   size_t max_semi_space_size = kScavengerDefaultMaxCapacity;
@@ -4509,9 +4406,6 @@ size_t Heap::HeapSizeToSemiSpaceRatio(uint64_t physical_memory) {
   // The ratio is determined so that we hit DefaultMaxSemiSpaceSize()
   // at about `heap_size = 256MB`, which corresponds to
   // `physical_memory = 1GB`.
-  if (v8_flags.minor_ms) {
-    return 4;  // DefaultMaxSemiSpaceSize() = 72MB would give a ratio of 3.55
-  }
 #if defined(ANDROID)
   if (!IsHighEndAndroid(physical_memory)) {
     return 128;  // DefaultMaxSemiSpaceSize() = 8MB
@@ -4553,11 +4447,9 @@ void Heap::ConfigureHeap(const v8::ResourceConstraints& constraints,
       max_semi_space_size_ =
           SemiSpaceSizeFromYoungGenerationSize(young_generation_size);
     }
-    if (!v8_flags.minor_ms) {
-      // TODO(dinfuehr): Rounding to a power of 2 is technically no longer
-      // needed but yields best performance on Pixel2.
-      max_semi_space_size_ = std::bit_ceil(max_semi_space_size_);
-    }
+    // TODO(dinfuehr): Rounding to a power of 2 is technically no longer
+    // needed but yields best performance on Pixel2.
+    max_semi_space_size_ = std::bit_ceil(max_semi_space_size_);
     max_semi_space_size_ =
         std::max(max_semi_space_size_, DefaultMinSemiSpaceSize());
     max_semi_space_size_ =
@@ -4569,10 +4461,10 @@ void Heap::ConfigureHeap(const v8::ResourceConstraints& constraints,
         std::numeric_limits<Tagged_t>::max();
 #endif  // !V8_COMPRESS_POINTERS
     // Check that the semi space size doesn't exceed the max possible size of
-    // the heap. In Scavenger, 2 semi space are needed so semi space should not
+    // the heap. In Scavenger, 2 semi spaces are needed so semi space should not
     // exceed half the max heap size.
     const size_t max_possible_semi_space_size =
-        max_possible_heap_size / (v8_flags.minor_ms ? 1 : 2);
+        max_possible_heap_size / kNumOfSemiSpaces;
     max_semi_space_size_ =
         std::min(max_semi_space_size_, max_possible_semi_space_size);
   }
@@ -4947,27 +4839,17 @@ size_t Heap::YoungGenerationSizeOfObjects() const {
   return new_space()->SizeOfObjects() + new_lo_space()->SizeOfObjects();
 }
 
-size_t Heap::YoungGenerationWastedBytes() const {
-  DCHECK_NOT_NULL(new_space());
-  DCHECK(v8_flags.minor_ms);
-  return paged_new_space()->paged_space()->Waste();
-}
-
 size_t Heap::YoungGenerationConsumedBytes() const {
   if (!new_space()) {
     return 0;
   }
   DCHECK_NOT_NULL(new_lo_space());
-  if (v8_flags.minor_ms) {
-    return YoungGenerationSizeOfObjects() + YoungGenerationWastedBytes();
-  }
   // When using Scavenger, memory is compacted. Thus wasted space is always 0.
   // The diff between `new_space()->SizeOfObjects()` and
   // `new_space()->CurrentCapacitySafe()` is less than one page. Using capacity
   // here is also easier for concurrency since this method is reachable from
   // background old allocations.
-  return semi_space_new_space()->CurrentCapacitySafe() +
-         new_lo_space()->SizeOfObjects();
+  return new_space()->CurrentCapacitySafe() + new_lo_space()->SizeOfObjects();
 }
 
 size_t Heap::EmbedderSizeOfObjects() const { return cpp_heap_->used_size(); }
@@ -5005,7 +4887,7 @@ uint64_t Heap::AllocatedExternalMemorySinceMarkCompact() const {
 
 bool Heap::AllocationLimitOvershotByLargeMargin() const {
   uint64_t old_generation_consumed = OldGenerationConsumedBytes();
-  if (incremental_marking()->IsMajorMarking()) {
+  if (incremental_marking()->IsMarking()) {
     // No interleaved GCs, so we count young gen as part of old gen.
     old_generation_consumed += YoungGenerationConsumedBytes();
   }
@@ -5047,7 +4929,7 @@ uint64_t GetFixedMarginForInputHandlingBytes() {
 bool Heap::AllocationLimitOvershotByFixedMargin(
     const uint64_t overshoot_margin) const {
   uint64_t old_generation_size = OldGenerationConsumedBytes();
-  if (incremental_marking()->IsMajorMarking()) {
+  if (incremental_marking()->IsMarking()) {
     // No interleaved GCs, so we count young gen as part of old gen.
     old_generation_size += YoungGenerationConsumedBytes();
   }
@@ -5147,7 +5029,7 @@ bool Heap::ShouldExpandOldGenerationOnSlowAllocation(LocalHeap* local_heap,
 
   if (ShouldOptimizeForInputHandlingResponsiveness()) return true;
 
-  if (incremental_marking()->IsMajorMarking() &&
+  if (incremental_marking()->IsMarking() &&
       AllocationLimitOvershotByLargeMargin()) {
     return false;
   }
@@ -5180,7 +5062,7 @@ bool Heap::ShouldExpandYoungGenerationOnSlowAllocation(size_t allocation_size) {
     return false;
   }
 
-  if (incremental_marking()->IsMajorMarking() &&
+  if (incremental_marking()->IsMarking() &&
       !AllocationLimitOvershotByLargeMargin()) {
     // Allocate a new page during full GC incremental marking to avoid
     // prematurely finalizing the incremental GC. Once the full GC is over, new
@@ -5614,15 +5496,9 @@ void Heap::SetUpSpaces() {
   old_space_ = static_cast<OldSpace*>(space_[OLD_SPACE].get());
 
   if (!v8_flags.single_generation) {
-    if (v8_flags.minor_ms) {
-      space_[NEW_SPACE] = std::make_unique<PagedNewSpace>(
-          this, initial_semispace_size_, min_semi_space_size_,
-          max_semi_space_size_);
-    } else {
-      space_[NEW_SPACE] = std::make_unique<SemiSpaceNewSpace>(
-          this, initial_semispace_size_, min_semi_space_size_,
-          max_semi_space_size_);
-    }
+    space_[NEW_SPACE] =
+        std::make_unique<NewSpace>(this, initial_semispace_size_,
+                                   min_semi_space_size_, max_semi_space_size_);
     new_space_ = static_cast<NewSpace*>(space_[NEW_SPACE].get());
 
     space_[NEW_LO_SPACE] =
@@ -5937,7 +5813,6 @@ void Heap::TearDown() {
 
   // It's too late for Heap::Verify() here, as parts of the Isolate are
   // already gone by the time this is called.
-
 
   if (v8_flags.fuzzer_gc_analysis) {
     if (v8_flags.stress_marking > 0) {
@@ -6698,7 +6573,7 @@ uint64_t Heap::UpdateExternalMemory(int64_t delta) {
     StartIncrementalMarkingIfAllocationLimitIsReached(
         local_heap, GCFlagsForIncrementalMarking(),
         kGCCallbackFlagsForExternalMemory);
-    if (incremental_marking()->IsMajorMarking() &&
+    if (incremental_marking()->IsMarking() &&
         AllocationLimitOvershotByLargeMargin()) {
       CollectGarbageWithRetry(local_heap, space,
                               GarbageCollectionReason::kExternalMemoryPressure);
@@ -7158,16 +7033,12 @@ void Heap::SetMarkingFlag(IsolateMarkingFlag flag, bool value) {
 }
 
 void Heap::SetIsMarkingFlag(bool value) {
-  SetMarkingFlag(IsolateMarkingFlag::kLocalMajorMarking, value);
+  SetMarkingFlag(IsolateMarkingFlag::kLocalMarking, value);
 }
 
 uint8_t* Heap::IsMarkingFlagAddress() {
   return reinterpret_cast<uint8_t*>(
       &isolate()->isolate_data()->is_marking_flag_);
-}
-
-void Heap::SetIsMinorMarkingFlag(bool value) {
-  SetMarkingFlag(IsolateMarkingFlag::kLocalMinorMarking, value);
 }
 
 void Heap::SetIsSharedMarkingFlag(bool value) {
@@ -7237,19 +7108,18 @@ void Heap::ResetAllocationTimeouts() {
 #endif  // V8_ENABLE_ALLOCATION_TIMEOUT
 
 void Heap::FinishSweepingIfOutOfWork(CompleteSweepingReason reason) {
-  if (sweeper()->major_sweeping_in_progress() &&
-      sweeper()->UsingMajorSweeperTasks() &&
-      !sweeper()->AreMajorSweeperTasksRunning()) {
+  if (sweeper()->sweeping_in_progress() && sweeper()->UsingSweeperTasks() &&
+      !sweeper()->AreSweeperTasksRunning()) {
     // At this point we know that all concurrent sweeping tasks have run
     // out of work and quit: all pages are swept. The main thread still needs
     // to complete sweeping though.
     DCHECK_IMPLIES(!delay_sweeper_tasks_for_testing_,
-                   !sweeper()->HasUnsweptPagesForMajorSweeping());
+                   !sweeper()->HasUnsweptPages());
     EnsureSweepingCompleted(SweepingForcedFinalizationMode::kV8Only, reason);
     // Ensure that we don't update limits when starting incremental marking.
     // Shrinking limits there could lead to finalizing incremental marking
     // prematurely.
-    DCHECK_NE(reason, CompleteSweepingReason::kStartMajorMarking);
+    DCHECK_NE(reason, CompleteSweepingReason::kStartMarking);
     DCHECK_NE(reason, CompleteSweepingReason::kMajorGC);
     // Make sure we don't increase heap limits here.
     HeapLimitBounds bounds = limits()->AtMostCurrentLimits();
@@ -7279,29 +7149,16 @@ void Heap::EnsureSweepingCompleted(SweepingForcedFinalizationMode mode,
   EnsureQuarantinedPagesSweepingCompleted();
 
   if (sweeper()->sweeping_in_progress()) {
-    bool was_minor_sweeping_in_progress = minor_sweeping_in_progress();
-    bool was_major_sweeping_in_progress = major_sweeping_in_progress();
-    sweeper()->EnsureMajorCompleted();
+    sweeper()->EnsureCompleted();
 
-    if (was_major_sweeping_in_progress) {
-      old_space()->RefillFreeList();
-      code_space()->RefillFreeList();
-      if (shared_space()) {
-        shared_space()->RefillFreeList();
-        shared_trusted_space()->RefillFreeList();
-      }
-
-      trusted_space()->RefillFreeList();
+    old_space()->RefillFreeList();
+    code_space()->RefillFreeList();
+    if (shared_space()) {
+      shared_space()->RefillFreeList();
+      shared_trusted_space()->RefillFreeList();
     }
 
-    if (v8_flags.minor_ms && new_space() && was_minor_sweeping_in_progress) {
-      TRACE_GC_EPOCH_WITH_FLOW(
-          tracer(), GCTracer::Scope::MINOR_MS_COMPLETE_SWEEPING,
-          ThreadKind::kMain,
-          perfetto::Flow::ProcessScoped(sweeper_->GetTraceIdForFlowEvent(
-              GCTracer::Scope::MINOR_MS_COMPLETE_SWEEPING)));
-      paged_new_space()->paged_space()->RefillFreeList();
-    }
+    trusted_space()->RefillFreeList();
 
     tracer()->NotifyFullSweepingCompletedAndStopCycleIfFinished();
 
@@ -7324,28 +7181,7 @@ void Heap::EnsureSweepingCompleted(SweepingForcedFinalizationMode mode,
 }
 
 void Heap::EnsureQuarantinedPagesSweepingCompleted() {
-  if (v8_flags.minor_ms) {
-    return;
-  }
   scavenger_collector_->CompleteSweepingQuarantinedPagesIfNeeded();
-}
-
-void Heap::EnsureYoungSweepingCompleted() {
-  CompleteArrayBufferSweeping();
-
-  EnsureQuarantinedPagesSweepingCompleted();
-
-  if (!sweeper()->minor_sweeping_in_progress()) return;
-
-  TRACE_GC_EPOCH_WITH_FLOW(
-      tracer(), GCTracer::Scope::MINOR_MS_COMPLETE_SWEEPING, ThreadKind::kMain,
-      perfetto::TerminatingFlow::ProcessScoped(sweeper_->GetTraceIdForFlowEvent(
-          GCTracer::Scope::MINOR_MS_COMPLETE_SWEEPING)));
-
-  sweeper()->EnsureMinorCompleted();
-  paged_new_space()->paged_space()->RefillFreeList();
-
-  tracer()->NotifyYoungSweepingCompletedAndStopCycleIfFinished();
 }
 
 void Heap::NotifyLoadingStarted() { loading_state_.NotifyStarted(this); }

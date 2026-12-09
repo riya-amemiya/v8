@@ -115,10 +115,6 @@ const char* ToString(GCTracer::Event::Type type, bool short_name) {
       return (short_name) ? "mc" : "Mark-Compact";
     case GCTracer::Event::Type::INCREMENTAL_MARK_COMPACTOR:
       return (short_name) ? "mc" : "Incremental Mark-Compact";
-    case GCTracer::Event::Type::MINOR_MARK_SWEEPER:
-      return (short_name) ? "mms" : "Minor Mark-Sweep";
-    case GCTracer::Event::Type::INCREMENTAL_MINOR_MARK_SWEEPER:
-      return (short_name) ? "mms" : "Incremental Minor Mark-Sweep";
     case GCTracer::Event::Type::START:
       return (short_name) ? "st" : "Start";
   }
@@ -127,16 +123,11 @@ const char* ToString(GCTracer::Event::Type type, bool short_name) {
 
 GCTracer::RecordGCPhasesInfo::RecordGCPhasesInfo(
     Heap* heap, GarbageCollector collector, GarbageCollectionReason reason) {
-  if (Heap::IsYoungGenerationCollector(collector)) {
+  if (collector == GarbageCollector::SCAVENGER) {
     type_timer_ = nullptr;
     type_priority_timer_ = nullptr;
-    if (!v8_flags.minor_ms) {
-      mode_ = Mode::Scavenger;
-      trace_event_name_ = "V8.GCScavenger";
-    } else {
-      mode_ = Mode::None;
-      trace_event_name_ = "V8.GCMinorMS";
-    }
+    mode_ = Mode::Scavenger;
+    trace_event_name_ = "V8.GCScavenger";
   } else {
     DCHECK_EQ(GarbageCollector::MARK_COMPACTOR, collector);
     Counters* counters = heap->isolate()->counters();
@@ -262,8 +253,7 @@ void GCTracer::UpdateCurrentEvent(GarbageCollectionReason gc_reason,
                                   const char* collector_reason) {
   // For incremental marking, the event has already been created and we just
   // need to update a few fields.
-  DCHECK(current_.type == Event::Type::INCREMENTAL_MARK_COMPACTOR ||
-         current_.type == Event::Type::INCREMENTAL_MINOR_MARK_SWEEPER);
+  DCHECK_EQ(current_.type, Event::Type::INCREMENTAL_MARK_COMPACTOR);
   DCHECK_EQ(Event::State::ATOMIC, current_.state);
   DCHECK(IsInObservablePause());
   DCHECK_NE(current_.incremental_marking_reason,
@@ -298,26 +288,21 @@ void GCTracer::StartCycle(GarbageCollector collector,
   CHECK_IMPLIES(young_gc_during_full_gc_sweeping_,
                 current_.state == Event::State::SWEEPING);
   if (young_gc_during_full_gc_sweeping_) {
-    // The cases for interruption are: Scavenger, MinorMS interrupting sweeping.
-    // In both cases we are fine with fetching background counters now and
-    // fixing them up later in StopAtomicPause().
+    // Scavenger interrupting sweeping. We are fine with fetching background
+    // counters now and fixing them up later in StopAtomicPause().
     FetchBackgroundCounters();
   }
 
   DCHECK_IMPLIES(young_gc_during_full_gc_sweeping_,
-                 Heap::IsYoungGenerationCollector(collector));
+                 collector == GarbageCollector::SCAVENGER);
   DCHECK_IMPLIES(young_gc_during_full_gc_sweeping_,
-                 !Event::IsYoungGenerationEvent(current_.type));
+                 current_.type != Event::Type::SCAVENGER &&
+                     current_.type != Event::Type::START);
 
   Event::Type type;
   switch (collector) {
     case GarbageCollector::SCAVENGER:
       type = Event::Type::SCAVENGER;
-      break;
-    case GarbageCollector::MINOR_MARK_SWEEPER:
-      type = marking == MarkingType::kIncremental
-                 ? Event::Type::INCREMENTAL_MINOR_MARK_SWEEPER
-                 : Event::Type::MINOR_MARK_SWEEPER;
       break;
     case GarbageCollector::MARK_COMPACTOR:
       type = marking == MarkingType::kIncremental
@@ -356,9 +341,7 @@ void GCTracer::StartCycle(GarbageCollector collector,
       break;
     case MarkingType::kIncremental:
       // The current event will be updated later.
-      DCHECK_IMPLIES(Heap::IsYoungGenerationCollector(collector),
-                     (v8_flags.minor_ms &&
-                      collector == GarbageCollector::MINOR_MARK_SWEEPER));
+      DCHECK_EQ(collector, GarbageCollector::MARK_COMPACTOR);
       DCHECK(!IsInObservablePause());
       DCHECK_NE(gc_reason, GarbageCollectionReason::kUnknown);
       current_.incremental_marking_reason = gc_reason;
@@ -447,7 +430,7 @@ void GCTracer::StopObservablePause(GarbageCollector collector,
 
   const base::TimeDelta duration = current_.end_time - current_.start_time;
   auto* long_task_stats = heap_->isolate()->GetCurrentLongTaskStats();
-  const bool is_young = Heap::IsYoungGenerationCollector(collector);
+  const bool is_young = collector == GarbageCollector::SCAVENGER;
   if (is_young) {
     recorded_minor_gc_atomic_pause_.Push(
         BytesAndDuration(current_.survived_young_object_size, duration));
@@ -529,13 +512,8 @@ namespace {
 // the atomic pause.
 constexpr v8::base::TimeDelta YoungGenerationWallTime(
     const GCTracer::Event& event) {
-  return
-      // Scavenger events.
-      event.scopes[GCTracer::Scope::SCAVENGER] +
-      event.scopes[GCTracer::Scope::SCAVENGER_BACKGROUND_SCAVENGE_PARALLEL] +
-      // Minor MS events.
-      event.scopes[GCTracer::Scope::MINOR_MS] +
-      event.scopes[GCTracer::Scope::MINOR_MS_BACKGROUND_MARKING];
+  return event.scopes[GCTracer::Scope::SCAVENGER] +
+         event.scopes[GCTracer::Scope::SCAVENGER_BACKGROUND_SCAVENGE_PARALLEL];
 }
 
 }  // namespace
@@ -553,7 +531,7 @@ void GCTracer::StopCycle(GarbageCollector collector) {
 
   FetchBackgroundCounters();
 
-  if (Heap::IsYoungGenerationCollector(collector)) {
+  if (collector == GarbageCollector::SCAVENGER) {
     ReportYoungCycleToRecorder();
 
     const v8::base::TimeDelta per_thread_wall_time =
@@ -598,7 +576,7 @@ void GCTracer::StopFullCycleIfFinished() {
 }
 
 void GCTracer::StopYoungCycleIfFinished() {
-  DCHECK(Event::IsYoungGenerationEvent(current_.type));
+  DCHECK_EQ(Event::Type::SCAVENGER, current_.type);
   if (current_.state != Event::State::SWEEPING) return;
   if (!notified_young_sweeping_completed_) return;
   // Check if young cppgc was scheduled but hasn't completed yet.
@@ -607,9 +585,8 @@ void GCTracer::StopYoungCycleIfFinished() {
   }
   bool was_young_gc_during_full_gc_sweeping_ =
       young_gc_during_full_gc_sweeping_;
-  StopCycle(current_.type == Event::Type::SCAVENGER
-                ? GarbageCollector::SCAVENGER
-                : GarbageCollector::MINOR_MARK_SWEEPER);
+  DCHECK_EQ(current_.type, Event::Type::SCAVENGER);
+  StopCycle(GarbageCollector::SCAVENGER);
   notified_young_sweeping_completed_ = false;
   notified_young_cppgc_running_ = false;
   notified_young_cppgc_completed_ = false;
@@ -626,7 +603,8 @@ void GCTracer::NotifyFullSweepingCompletedAndStopCycleIfFinished() {
       notified_full_sweeping_completed_,
       !notified_full_cppgc_completed_ || full_cppgc_completed_during_minor_gc_);
 
-  if (Event::IsYoungGenerationEvent(current_.type)) {
+  DCHECK_NE(Event::Type::START, current_.type);
+  if (current_.type == Event::Type::SCAVENGER) {
     bool was_young_gc_during_full_gc_sweeping =
         young_gc_during_full_gc_sweeping_;
     bool was_full_sweeping_notified = notified_full_sweeping_completed_;
@@ -639,7 +617,8 @@ void GCTracer::NotifyFullSweepingCompletedAndStopCycleIfFinished() {
     }
   }
 
-  DCHECK(!Event::IsYoungGenerationEvent(current_.type));
+  DCHECK_NE(Event::Type::SCAVENGER, current_.type);
+  DCHECK_NE(Event::Type::START, current_.type);
   // Sweeping finalization can also be triggered from inside a full GC cycle's
   // atomic pause.
   DCHECK(current_.state == Event::State::SWEEPING ||
@@ -657,17 +636,12 @@ void GCTracer::NotifyFullSweepingCompletedAndStopCycleIfFinished() {
 }
 
 void GCTracer::NotifyYoungSweepingCompleted() {
-  DCHECK(Event::IsYoungGenerationEvent(current_.type));
+  DCHECK_EQ(current_.type, Event::Type::SCAVENGER);
   if (v8_flags.verify_heap || v8_flags.code_stats) {
     // If heap verification or code stats are enabled, sweeping finalization can
     // also be triggered from inside a full GC cycle's atomic pause.
-    DCHECK(current_.type == Event::Type::MINOR_MARK_SWEEPER ||
-           current_.type == Event::Type::INCREMENTAL_MINOR_MARK_SWEEPER ||
-           current_.type == Event::Type::SCAVENGER);
     DCHECK(current_.state == Event::State::SWEEPING ||
            current_.state == Event::State::ATOMIC);
-  } else {
-    DCHECK(IsSweepingInProgress() || (current_.type == Event::Type::SCAVENGER));
   }
 
   DCHECK(!notified_young_sweeping_completed_);
@@ -675,7 +649,8 @@ void GCTracer::NotifyYoungSweepingCompleted() {
 }
 
 void GCTracer::NotifyYoungSweepingCompletedAndStopCycleIfFinished() {
-  if (!Event::IsYoungGenerationEvent(current_.type)) return;
+  DCHECK_NE(Event::Type::START, current_.type);
+  if (current_.type != Event::Type::SCAVENGER) return;
   NotifyYoungSweepingCompleted();
   StopYoungCycleIfFinished();
 }
@@ -688,9 +663,10 @@ void GCTracer::NotifyFullCppGCCompleted() {
   DCHECK(metric_recorder->FullGCMetricsReportPending());
   DCHECK(!notified_full_cppgc_completed_);
   notified_full_cppgc_completed_ = true;
-  // Cppgc sweeping may finalize during MinorMS sweeping. In that case, delay
-  // stopping the cycle until the nested MinorMS cycle is stopped.
-  if (Event::IsYoungGenerationEvent(current_.type)) {
+  // Cppgc sweeping may finalize during a nested minor GC. In that case, delay
+  // stopping the cycle until the nested minor GC cycle is stopped.
+  DCHECK_NE(Event::Type::START, current_.type);
+  if (current_.type == Event::Type::SCAVENGER) {
     DCHECK(young_gc_during_full_gc_sweeping_);
     full_cppgc_completed_during_minor_gc_ = true;
     return;
@@ -889,7 +865,7 @@ void GCTracer::Print() const {
   // Avoid PrintF as Output also appends the string to the tracing ring buffer
   // that gets printed on OOM failures.
   DCHECK_IMPLIES(young_gc_during_full_gc_sweeping_,
-                 Event::IsYoungGenerationEvent(current_.type));
+                 current_.type == Event::Type::SCAVENGER);
   Output(
       "[%d:%p] "
       "%8.0f ms: "
@@ -1024,58 +1000,8 @@ void GCTracer::PrintNVP() const {
              YoungGenerationSpeedInBytesPerMillisecond(
                  YoungGenerationSpeedMode::kOnlyAtomicPause)
                  .value_or(0.0))
-          .p("quarantined_size",
-             heap_->semi_space_new_space()->QuarantinedSize())
-          .p("quarantined_pages",
-             heap_->semi_space_new_space()->QuarantinedPageCount());
-      break;
-    case Event::Type::MINOR_MARK_SWEEPER:
-    case Event::Type::INCREMENTAL_MINOR_MARK_SWEEPER:
-      json.p("minor_ms", current_scope(Scope::MINOR_MS))
-          .p("mark", current_scope(Scope::MINOR_MS_MARK))
-          .p("mark.incremental_seed",
-             current_scope(Scope::MINOR_MS_MARK_INCREMENTAL_SEED))
-          .p("mark.finish_incremental",
-             current_scope(Scope::MINOR_MS_MARK_FINISH_INCREMENTAL))
-          .p("mark.seed", current_scope(Scope::MINOR_MS_MARK_SEED))
-          .p("mark.traced_handles",
-             current_scope(Scope::MINOR_MS_MARK_TRACED_HANDLES))
-          .p("mark.closure_parallel",
-             current_scope(Scope::MINOR_MS_MARK_CLOSURE_PARALLEL))
-          .p("mark.closure", current_scope(Scope::MINOR_MS_MARK_CLOSURE))
-          .p("mark.conservative_stack",
-             current_scope(Scope::MINOR_MS_MARK_CONSERVATIVE_STACK))
-          .p("clear", current_scope(Scope::MINOR_MS_CLEAR))
-          .p("clear.string_table",
-             current_scope(Scope::MINOR_MS_CLEAR_STRING_TABLE))
-          .p("clear.global_handles",
-             current_scope(Scope::MINOR_MS_CLEAR_WEAK_GLOBAL_HANDLES))
-          .p("complete.sweep_array_buffers",
-             current_scope(Scope::MINOR_MS_COMPLETE_SWEEP_ARRAY_BUFFERS))
-          .p("complete.sweeping",
-             current_scope(Scope::MINOR_MS_COMPLETE_SWEEPING))
-          .p("sweep", current_scope(Scope::MINOR_MS_SWEEP))
-          .p("sweep.new", current_scope(Scope::MINOR_MS_SWEEP_NEW))
-          .p("sweep.new_lo", current_scope(Scope::MINOR_MS_SWEEP_NEW_LO))
-          .p("sweep.update_string_table",
-             current_scope(Scope::MINOR_MS_SWEEP_UPDATE_STRING_TABLE))
-          .p("sweep.start_jobs",
-             current_scope(Scope::MINOR_MS_SWEEP_START_JOBS))
-          .p("sweep.array_buffers",
-             current_scope(Scope::YOUNG_ARRAY_BUFFER_SWEEP))
-          .p("finish", current_scope(Scope::MINOR_MS_FINISH))
-          .p("finish.ensure_capacity",
-             current_scope(Scope::MINOR_MS_FINISH_ENSURE_CAPACITY))
-          .p("finish.sweep_array_buffers",
-             current_scope(Scope::MINOR_MS_FINISH_SWEEP_ARRAY_BUFFERS))
-          .p("background.mark",
-             current_scope(Scope::MINOR_MS_BACKGROUND_MARKING))
-          .p("background.sweep",
-             current_scope(Scope::MINOR_MS_BACKGROUND_SWEEPING))
-          .p("background.sweep.array_buffers",
-             current_scope(Scope::BACKGROUND_YOUNG_ARRAY_BUFFER_SWEEP))
-          .p("conservative_stack_scanning",
-             current_scope(Scope::CONSERVATIVE_STACK_SCANNING));
+          .p("quarantined_size", heap_->new_space()->QuarantinedSize())
+          .p("quarantined_pages", heap_->new_space()->QuarantinedPageCount());
       break;
     case Event::Type::MARK_COMPACTOR:
     case Event::Type::INCREMENTAL_MARK_COMPACTOR:
@@ -1154,7 +1080,6 @@ void GCTracer::PrintNVP() const {
           .p("sweep", current_scope(Scope::MC_SWEEP))
           .p("sweep.code", current_scope(Scope::MC_SWEEP_CODE))
           .p("sweep.map", current_scope(Scope::MC_SWEEP_MAP))
-          .p("sweep.new", current_scope(Scope::MC_SWEEP_NEW))
           .p("sweep.new_lo", current_scope(Scope::MC_SWEEP_NEW_LO))
           .p("sweep.old", current_scope(Scope::MC_SWEEP_OLD))
           .p("sweep.start_jobs", current_scope(Scope::MC_SWEEP_START_JOBS))
@@ -1214,15 +1139,16 @@ void GCTracer::PrintNVP() const {
 
 void GCTracer::RecordIncrementalMarkingSpeed(size_t bytes,
                                              base::TimeDelta duration) {
-  DCHECK(!Event::IsYoungGenerationEvent(current_.type));
+  DCHECK_NE(Event::Type::SCAVENGER, current_.type);
+  DCHECK_NE(Event::Type::START, current_.type);
   if (duration.IsZero() || bytes == 0) return;
   double current_speed =
       static_cast<double>(bytes) / duration.InMillisecondsF();
-  if (recorded_major_incremental_marking_speed_ == 0) {
-    recorded_major_incremental_marking_speed_ = current_speed;
+  if (recorded_incremental_marking_speed_ == 0) {
+    recorded_incremental_marking_speed_ = current_speed;
   } else {
-    recorded_major_incremental_marking_speed_ =
-        (recorded_major_incremental_marking_speed_ + current_speed) / 2;
+    recorded_incremental_marking_speed_ =
+        (recorded_incremental_marking_speed_ + current_speed) / 2;
   }
 }
 
@@ -1285,8 +1211,8 @@ double GCTracer::CurrentMarkCompactMutatorUtilization() const {
 }
 
 double GCTracer::IncrementalMarkingSpeedInBytesPerMillisecond() const {
-  if (recorded_major_incremental_marking_speed_ != 0) {
-    return recorded_major_incremental_marking_speed_;
+  if (recorded_incremental_marking_speed_ != 0) {
+    return recorded_incremental_marking_speed_;
   }
   if (!current_.incremental_marking_duration.IsZero()) {
     return current_.incremental_marking_bytes /
@@ -1572,7 +1498,8 @@ void FlushBatchedEvents(
 }  // namespace
 
 void GCTracer::ReportFullCycleToRecorder() {
-  DCHECK(!Event::IsYoungGenerationEvent(current_.type));
+  DCHECK_NE(Event::Type::SCAVENGER, current_.type);
+  DCHECK_NE(Event::Type::START, current_.type);
   DCHECK_EQ(Event::State::NOT_RUNNING, current_.state);
   auto* cpp_heap = heap_->cpp_heap();
   DCHECK(cpp_heap->GetMetricRecorder()->FullGCMetricsReportPending());
@@ -1837,7 +1764,7 @@ void GCTracer::ReportIncrementalSweepingStepToRecorder(double v8_duration) {
 }
 
 void GCTracer::ReportYoungCycleToRecorder() {
-  DCHECK(Event::IsYoungGenerationEvent(current_.type));
+  DCHECK_EQ(Event::Type::SCAVENGER, current_.type);
   DCHECK_EQ(Event::State::NOT_RUNNING, current_.state);
   const std::shared_ptr<metrics::Recorder>& recorder =
       heap_->isolate()->metrics_recorder();
@@ -1886,14 +1813,13 @@ void GCTracer::ReportYoungCycleToRecorder() {
   const base::TimeDelta total_wall_clock_duration =
       YoungGenerationWallTime(current_);
 
-  // TODO(chromium:1154636): Consider adding BACKGROUND_YOUNG_ARRAY_BUFFER_SWEEP
-  // (both for the case of the scavenger and the minor mark-sweeper).
+  // TODO(chromium:1154636): Consider adding
+  // BACKGROUND_YOUNG_ARRAY_BUFFER_SWEEP.
   event.total_wall_clock_duration_in_us =
       total_wall_clock_duration.InMicroseconds();
   // MainThread:
   const base::TimeDelta main_thread_wall_clock_duration =
-      current_.scopes[Scope::SCAVENGER] +
-      current_.scopes[Scope::MINOR_MARK_SWEEPER];
+      current_.scopes[Scope::SCAVENGER];
   event.main_thread_wall_clock_duration_in_us =
       main_thread_wall_clock_duration.InMicroseconds();
   // Collection Rate:
@@ -1928,9 +1854,6 @@ GarbageCollector GCTracer::GetCurrentCollector() const {
     case Event::Type::MARK_COMPACTOR:
     case Event::Type::INCREMENTAL_MARK_COMPACTOR:
       return GarbageCollector::MARK_COMPACTOR;
-    case Event::Type::MINOR_MARK_SWEEPER:
-    case Event::Type::INCREMENTAL_MINOR_MARK_SWEEPER:
-      return GarbageCollector::MINOR_MARK_SWEEPER;
     case Event::Type::START:
       UNREACHABLE();
   }
@@ -1968,18 +1891,13 @@ bool GCTracer::IsConsistentWithCollector(GarbageCollector collector) const {
     case GarbageCollector::MARK_COMPACTOR:
       return current_.type == Event::Type::MARK_COMPACTOR ||
              current_.type == Event::Type::INCREMENTAL_MARK_COMPACTOR;
-    case GarbageCollector::MINOR_MARK_SWEEPER:
-      return current_.type == Event::Type::MINOR_MARK_SWEEPER ||
-             current_.type == Event::Type::INCREMENTAL_MINOR_MARK_SWEEPER;
   }
   UNREACHABLE();
 }
 
 bool GCTracer::IsSweepingInProgress() const {
   return (current_.type == Event::Type::MARK_COMPACTOR ||
-          current_.type == Event::Type::INCREMENTAL_MARK_COMPACTOR ||
-          current_.type == Event::Type::MINOR_MARK_SWEEPER ||
-          current_.type == Event::Type::INCREMENTAL_MINOR_MARK_SWEEPER) &&
+          current_.type == Event::Type::INCREMENTAL_MARK_COMPACTOR) &&
          current_.state == Event::State::SWEEPING;
 }
 #endif

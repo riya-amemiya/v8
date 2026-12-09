@@ -33,6 +33,7 @@
 #include "src/strings/unicode-inl.h"
 #include "src/trap-handler/trap-handler.h"
 #include "src/wasm/module-compiler.h"
+#include "src/wasm/module-instantiate.h"
 #include "src/wasm/signature-hashing.h"
 #include "src/wasm/value-type.h"
 #include "src/wasm/wasm-code-manager.h"
@@ -1033,16 +1034,24 @@ bool ExecuteWasmDebugBreaks(
     Isolate* isolate,
     DirectHandle<WasmTrustedInstanceData> trusted_instance_data,
     WasmFrame* frame) {
+  // Just continue if breaks are disabled or a restart frame is scheduled.
+  if (isolate->debug()->break_disabled() ||
+      isolate->debug()->IsRestartFrameScheduled()) {
+    return false;
+  }
+
   DirectHandle<Script> script{trusted_instance_data->module_object()->script(),
                               isolate};
   auto* debug_info = trusted_instance_data->native_module()->GetDebugInfo();
 
   // Enter the debugger.
   DebugScope debug_scope(isolate->debug());
+  DisableBreak no_recursive_break(isolate->debug());
 
   // Check for instrumentation breakpoints first, but still execute regular
   // breakpoints afterwards.
   bool paused_on_instrumentation = false;
+  bool should_pause_after_instrumentation = false;
   DCHECK_EQ(script->break_on_entry(), trusted_instance_data->break_on_entry());
   if (script->break_on_entry()) {
     MaybeDirectHandle<FixedArray> maybe_on_entry_breakpoints =
@@ -1062,40 +1071,91 @@ bool ExecuteWasmDebugBreaks(
     }
     DCHECK(!trusted_instance_data->break_on_entry());
     if (!maybe_on_entry_breakpoints.is_null()) {
-      isolate->debug()->OnInstrumentationBreak();
+      debug::DebugDelegate::ActionAfterInstrumentation action =
+          isolate->debug()->OnInstrumentationBreak();
+      if (!isolate->debug()->is_active()) return false;
       if (isolate->debug()->has_scheduled_restart_frame()) return true;
+      switch (action) {
+        case debug::DebugDelegate::ActionAfterInstrumentation::kPause:
+          should_pause_after_instrumentation = true;
+          break;
+        case debug::DebugDelegate::ActionAfterInstrumentation::
+            kPauseIfBreakpointsHit:
+          should_pause_after_instrumentation = false;
+          break;
+        case debug::DebugDelegate::ActionAfterInstrumentation::kContinue:
+          return false;
+      }
       paused_on_instrumentation = true;
     }
   }
 
-  // Check whether we hit a breakpoint.
+  // Check whether we hit a breakpoint or have a scheduled/break-on-next pause.
+  isolate->debug()->ClearMutedLocation();
+  bool has_break_points = false;
   DirectHandle<FixedArray> breakpoints;
-  if (isolate->debug()->break_points_active() &&
+  const bool hit_breakpoints =
+      isolate->debug()->break_points_active() &&
       WasmScript::CheckBreakPoints(isolate, script, frame->position(),
-                                   frame->id())
-          .ToHandle(&breakpoints)) {
+                                   frame->id(), &has_break_points)
+          .ToHandle(&breakpoints);
+  if (!isolate->debug()->is_active()) return false;
+  const v8::debug::BreakReasons scheduled_break_reasons =
+      isolate->debug()->scheduled_break_on_next_function_call();
+  const bool is_oom_break =
+      scheduled_break_reasons.contains(v8::debug::BreakReason::kOOM);
+  const bool needs_blackbox_check =
+      (!hit_breakpoints && !is_oom_break &&
+       !should_pause_after_instrumentation &&
+       (isolate->debug()->scheduled_break_on_function_call() ||
+        isolate->debug()->break_on_next_function_call())) ||
+      debug_info->IsStepping(frame);
+  const bool is_blackboxed =
+      needs_blackbox_check && debug_info->IsFrameBlackboxed(frame);
+  const bool scheduled_break =
+      is_oom_break || should_pause_after_instrumentation ||
+      (!is_blackboxed &&
+       (isolate->debug()->scheduled_break_on_function_call() ||
+        isolate->debug()->break_on_next_function_call()));
+  if (hit_breakpoints || scheduled_break) {
     debug_info->ClearStepping(isolate);
     StepAction step_action = isolate->debug()->last_step_action();
-    v8::debug::BreakReasons break_reasons =
-        isolate->debug()->scheduled_break_on_next_function_call();
+    v8::debug::BreakReasons break_reasons = scheduled_break_reasons;
+    if (should_pause_after_instrumentation) {
+      break_reasons.Add(v8::debug::BreakReason::kScheduled);
+    }
     isolate->debug()->ClearStepping();
-    // We hit one or several breakpoints. Notify the debug listeners.
-    isolate->debug()->OnDebugBreak(breakpoints, step_action, break_reasons);
+    // We hit one or several breakpoints, or a scheduled pause. Notify the
+    // debug listeners.
+    isolate->debug()->OnDebugBreak(
+        hit_breakpoints ? breakpoints : isolate->factory()->empty_fixed_array(),
+        step_action, break_reasons);
+    if (!hit_breakpoints && has_break_points) {
+      isolate->debug()->SetMutedWasmLocation(script, frame->position());
+    }
     return true;
   }
 
-  if (debug_info->IsStepping(frame) && !debug_info->IsFrameBlackboxed(frame)) {
+  if (debug_info->IsStepping(frame) && !is_blackboxed) {
     debug_info->ClearStepping(isolate);
     StepAction step_action = isolate->debug()->last_step_action();
-    v8::debug::BreakReasons break_reasons =
-        isolate->debug()->scheduled_break_on_next_function_call();
+    v8::debug::BreakReasons break_reasons = scheduled_break_reasons;
     isolate->debug()->ClearStepping();
+    if (has_break_points) {
+      isolate->debug()->SetMutedWasmLocation(script, frame->position());
+    }
     if (isolate->debug()->ContinueSteppingIfSkipped(step_action)) return true;
     isolate->debug()->OnDebugBreak(isolate->factory()->empty_fixed_array(),
                                    step_action, break_reasons);
+    if (has_break_points) {
+      isolate->debug()->SetMutedWasmLocation(script, frame->position());
+    }
     return true;
   }
 
+  if (has_break_points) {
+    isolate->debug()->SetMutedWasmLocation(script, frame->position());
+  }
   return paused_on_instrumentation;
 }
 }  // namespace
@@ -1103,6 +1163,9 @@ bool ExecuteWasmDebugBreaks(
 RUNTIME_FUNCTION(Runtime_WasmDebugBreak) {
   HandleScope scope(isolate);
   DCHECK_EQ(0, args.length());
+  if (isolate->debug()->IsRestartFrameScheduled()) {
+    return isolate->TerminateExecution();
+  }
   FrameFinder<WasmFrame> frame_finder(
       isolate, {StackFrame::EXIT, StackFrame::WASM_DEBUG_BREAK});
   WasmFrame* frame = frame_finder.frame();
@@ -1110,7 +1173,8 @@ RUNTIME_FUNCTION(Runtime_WasmDebugBreak) {
       frame->trusted_instance_data(), isolate};
   isolate->set_context(trusted_data->native_context());
 
-  if (!ExecuteWasmDebugBreaks(isolate, trusted_data, frame)) {
+  if (!isolate->debug()->break_disabled() &&
+      !ExecuteWasmDebugBreaks(isolate, trusted_data, frame)) {
     // We did not hit a breakpoint. If we are in stepping code, but the user did
     // not request stepping, clear this (to save further calls into this runtime
     // function).
@@ -2694,18 +2758,15 @@ RUNTIME_FUNCTION(Runtime_WasmStringToUtf8Array) {
     return ThrowWasmError(isolate, MessageTemplate::kWasmTrapArrayTooLarge);
   }
   wasm::WasmValue initial_value(int8_t{0});
-  Tagged<WeakFixedArray> rtts = isolate->heap()->wasm_canonical_rtts();
-  // This function can only get called from Wasm code, so we can safely assume
-  // that the canonical RTT is still around.
-  DirectHandle<Map> map(
-      Cast<Map>(
-          rtts->get(
-                  shared
-                      ? wasm::TypeCanonicalizer::kPredefinedArrayI8SharedIndex
-                            .index
-                      : wasm::TypeCanonicalizer::kPredefinedArrayI8Index.index)
-              .GetHeapObjectAssumeWeak()),
-      isolate);
+  wasm::CanonicalTypeIndex canonical_type_index =
+      shared ? wasm::TypeCanonicalizer::kPredefinedArrayI8SharedIndex
+             : wasm::TypeCanonicalizer::kPredefinedArrayI8Index;
+  // A tail-call to this function may have dropped the last reference to the
+  // calling instance, allowing GC (e.g. during MeasureWtf8 -> String::Flatten)
+  // to clear the weak canonical RTT slot. Recreate it on demand if needed.
+  DirectHandle<Map> map = wasm::GetOrCreateCanonicalMap(
+      isolate, canonical_type_index, wasm::RefTypeKind::kArray,
+      SharedFlag{shared != 0}, {}, 0);
   AllocationType allocation =
       shared ? AllocationType::kSharedOld : AllocationType::kYoung;
   DirectHandle<WasmArray> array =

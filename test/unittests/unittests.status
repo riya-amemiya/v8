@@ -889,6 +889,8 @@
   'LiftoffForFuzzingTest.NondeterminismUnopF64x2AllNaN': [SKIP],
   'LiftoffForFuzzingTest.NondeterminismUnopF64x2OneNaN': [SKIP],
   'CodeGeneratorTest.GapMoveCycleMixedRep': [SKIP],
+  'CodeGeneratorTest.MoveOptimizerMixedWidthFPLoad': [SKIP],
+  'CodeGeneratorTest.MoveOptimizerMixedSourceWidthFPLoad': [SKIP],
 }],  # no_simd_hardware == True
 
 ################################################################################
@@ -955,6 +957,14 @@
   # BUG(v8:10996): Flaky on Win32
   'CpuProfilerTest.StartProfilingAfterOsr': ['arch == ia32', SKIP],
 }],  # system == windows
+
+['arch == arm64 and system == windows', {
+  # Skip only the handle tests pending verification of the supported Windows
+  # SDK's DbgModel implementation on ARM64.
+  'V8windbgTest.V8windbgHandles': [SKIP],
+  # The optimized selector is also registered in x64-hosted simulator builds.
+  'V8windbgTest.V8windbgHandlesOptimized': [SKIP],
+}],  # arch == arm64 and system == windows
 
 ##############################################################################
 ['system == android', {

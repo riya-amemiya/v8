@@ -1033,27 +1033,44 @@ ArchOpcode GetSeqCstStoreOpcode(StoreRepresentation store_rep) {
   }
 }
 
+#ifdef V8_ENABLE_SIMD128
+bool CanUseSimd128StackSlot(InstructionSelector* selector) {
+  return selector->IsSupported(AVX) || V8_X64_16BYTE_STACK_ALIGNMENT_BOOL;
+}
+
+void EmitSimdBinop(InstructionSelector* selector, OpIndex node,
+                   InstructionCode opcode, OpIndex left, OpIndex right) {
+  X64OperandGenerator g(selector);
+  const bool use_avx = selector->IsSupported(AVX);
+  InstructionOperand inputs[2];
+  if (left == right) {
+    InstructionOperand reg = g.UseRegister(left);
+    inputs[0] = reg;
+    inputs[1] = reg;
+  } else {
+    inputs[0] = g.UseRegister(left);
+    inputs[1] =
+        CanUseSimd128StackSlot(selector) ? g.Use(right) : g.UseRegister(right);
+  }
+  InstructionOperand dst =
+      use_avx ? g.DefineAsRegister(node) : g.DefineSameAsFirst(node);
+  selector->Emit(opcode, 1, &dst, 2, inputs);
+}
+
 // Used for pmin/pmax and relaxed min/max.
 template <VectorLength vec_len>
 void VisitMinOrMax(InstructionSelector* selector, OpIndex node,
                    ArchOpcode opcode, bool flip_inputs) {
-  X64OperandGenerator g(selector);
   const Operation& op = selector->Get(node);
   DCHECK_EQ(op.input_count, 2);
-  InstructionOperand dst = selector->IsSupported(AVX)
-                               ? g.DefineAsRegister(node)
-                               : g.DefineSameAsFirst(node);
   InstructionCode instr_code = opcode | VectorLengthField::encode(vec_len);
-  if (flip_inputs) {
-    // Due to the way minps/minpd work, we want the dst to be same as the second
-    // input: b = pmin(a, b) directly maps to minps b a.
-    selector->Emit(instr_code, dst, g.UseRegister(op.input(1)),
-                   g.UseRegister(op.input(0)));
-  } else {
-    selector->Emit(instr_code, dst, g.UseRegister(op.input(0)),
-                   g.UseRegister(op.input(1)));
-  }
+  // Due to the way minps/minpd work, we want the dst to be same as the second
+  // input for pmin/pmax: b = pmin(a, b) directly maps to minps b, a.
+  OpIndex left = flip_inputs ? op.input(1) : op.input(0);
+  OpIndex right = flip_inputs ? op.input(0) : op.input(1);
+  EmitSimdBinop(selector, node, instr_code, left, right);
 }
+#endif  // V8_ENABLE_SIMD128
 }  // namespace
 
 void InstructionSelector::VisitTraceInstruction(OpIndex node) {
@@ -3038,9 +3055,12 @@ RO_OP_T_LIST(RO_VISITOR)
 #undef RO_VIISTOR
 #undef RO_OP_T_LIST
 
-#define RR_VISITOR(Name, opcode)                        \
-  void InstructionSelector::Visit##Name(OpIndex node) { \
-    VisitRR(this, node, opcode);                        \
+#define RR_VISITOR(Name, opcode)                                       \
+  void InstructionSelector::Visit##Name(OpIndex node) {                \
+    if constexpr (ArchOpcodeField::decode(opcode) == kX64F16x8Round) { \
+      if (!UseAvx10_1()) sequence()->MarkUsesSimd256Registers();       \
+    }                                                                  \
+    VisitRR(this, node, opcode);                                       \
   }
 RR_OP_T_LIST(RR_VISITOR)
 #undef RR_VISITOR
@@ -3202,15 +3222,16 @@ void InstructionSelector::VisitFloat64Ieee754Unop(OpIndex node,
 
 void InstructionSelector::EmitMoveParamToFPR(OpIndex node, int index) {}
 
-void InstructionSelector::EmitDecompressTaggedParam(
-    OpIndex node, InstructionOperand temp_op) {
+void InstructionSelector::EmitDecompressTaggedValue(OpIndex node,
+                                                    InstructionOperand src_op) {
   X64OperandGenerator g(this);
   InstructionOperand result_op = g.DefineAsRegister(node);
+  MachineRepresentation rep =
+      sequence()->GetRepresentation(GetVirtualRegister(node));
+  DCHECK(IsAnyTagged(rep) || IsAnyCompressed(rep));
   InstructionCode opcode =
-      Cast<ParameterOp>(node).rep == RegisterRepresentation::Compressed()
-          ? kX64Movl
-          : kX64MovqDecompressTagged;
-  Emit(opcode, 1, &result_op, 1, &temp_op);
+      IsAnyCompressed(rep) ? kX64Movl : kX64MovqDecompressTagged;
+  Emit(opcode, 1, &result_op, 1, &src_op);
 }
 
 void InstructionSelector::EmitMoveFPRToParam(InstructionOperand* op,
@@ -3311,20 +3332,7 @@ void InstructionSelector::EmitPrepareResults(
     OpIndex node) {
   X64OperandGenerator g(this);
   for (PushParameter output : *results) {
-#if V8_ENABLE_WEBASSEMBLY && V8_ENABLE_SANDBOX
-    if (!output.location.IsCallerFrameSlot()) {
-      if (!output.op.IsInvalid()) {
-        DCHECK(output.node.valid());
-        InstructionOperand result_op = g.DefineAsRegister(output.node);
-        InstructionCode opcode =
-            output.needs_decompression ? kX64MovqDecompressTagged : kX64Movl;
-        Emit(opcode, 1, &result_op, 1, &output.op);
-      }
-      continue;
-    }
-#else
     if (!output.location.IsCallerFrameSlot()) continue;
-#endif  // V8_ENABLE_WEBASSEMBLY && V8_ENABLE_SANDBOX
     // Skip any alignment holes in nodes.
     if (output.node.valid()) {
       DCHECK(!call_descriptor->IsCFunctionCall());
@@ -3345,10 +3353,7 @@ void InstructionSelector::EmitPrepareResults(
         InstructionOperand temp = g.TempRegister();
         MarkAsRepresentation(MachineRepresentation::kTagged, temp);
         Emit(kX64Peek, 1, &temp, 1, &slot);
-        InstructionOperand result = g.DefineAsRegister(output.node);
-        InstructionCode opcode =
-            output.needs_decompression ? kX64MovqDecompressTagged : kX64Movl;
-        Emit(opcode, 1, &result, 1, &temp);
+        EmitDecompressTaggedValue(output.node, temp);
         continue;
       }
 #endif  // V8_ENABLE_WEBASSEMBLY && V8_ENABLE_SANDBOX
@@ -4638,31 +4643,36 @@ VISIT_ATOMIC_BINOP(Xor)
 #undef VISIT_ATOMIC_BINOP
 
 #ifdef V8_ENABLE_SIMD128
+
+// Binary SIMD ops whose codegen supports a stack-slot memory operand for
+// input(1) (via ASSEMBLE_SIMD_BINOP / ASSEMBLE_SIMD256_BINOP).
+#define SIMD_BINOP_SSE_AVX_MEM_LIST(V) \
+  V(I32x4DotI16x8S)                    \
+  V(I32x8DotI16x16S)                   \
+  V(I16x8SConvertI32x4)                \
+  V(I16x8UConvertI32x4)                \
+  V(I8x16SConvertI16x8)                \
+  V(I8x16UConvertI16x8)                \
+  V(I16x16SConvertI32x8)               \
+  V(I16x16UConvertI32x8)               \
+  V(I8x32SConvertI16x16)               \
+  V(I8x32UConvertI16x16)
+
 #define SIMD_BINOP_SSE_AVX_LIST(V) \
   V(I64x2ExtMulLowI32x4S)          \
   V(I64x2ExtMulHighI32x4S)         \
   V(I64x2ExtMulLowI32x4U)          \
   V(I64x2ExtMulHighI32x4U)         \
-  V(I32x4DotI16x8S)                \
-  V(I32x8DotI16x16S)               \
   V(I32x4ExtMulLowI16x8S)          \
   V(I32x4ExtMulHighI16x8S)         \
   V(I32x4ExtMulLowI16x8U)          \
   V(I32x4ExtMulHighI16x8U)         \
-  V(I16x8SConvertI32x4)            \
-  V(I16x8UConvertI32x4)            \
   V(I16x8ExtMulLowI8x16S)          \
   V(I16x8ExtMulHighI8x16S)         \
   V(I16x8ExtMulLowI8x16U)          \
   V(I16x8ExtMulHighI8x16U)         \
   V(I16x8Q15MulRSatS)              \
   V(I16x8RelaxedQ15MulRS)          \
-  V(I8x16SConvertI16x8)            \
-  V(I8x16UConvertI16x8)            \
-  V(I16x16SConvertI32x8)           \
-  V(I16x16UConvertI32x8)           \
-  V(I8x32SConvertI16x16)           \
-  V(I8x32UConvertI16x16)           \
   V(I64x4ExtMulI32x4S)             \
   V(I64x4ExtMulI32x4U)             \
   V(I32x8ExtMulI16x8S)             \
@@ -5186,21 +5196,31 @@ SIMD_NARROW_SHIFT_LANE_SIZE_VECTOR_LENGTH_OPCODES(
     X64OperandGenerator g(this);                                              \
     const Operation& op = Get(node);                                          \
     DCHECK_EQ(op.input_count, 1);                                             \
+    if constexpr (kX64##Opcode == kX64I16x8SConvertF16x8 ||                   \
+                  kX64##Opcode == kX64I16x8UConvertF16x8 ||                   \
+                  kX64##Opcode == kX64F16x8SConvertI16x8 ||                   \
+                  kX64##Opcode == kX64F16x8UConvertI16x8) {                   \
+      sequence()->MarkUsesSimd256Registers();                                 \
+    }                                                                         \
     Emit(kX64##Opcode, g.DefineAsRegister(node), g.UseRegister(op.input(0))); \
   }
 SIMD_UNOP_LIST(VISIT_SIMD_UNOP)
 #undef VISIT_SIMD_UNOP
 #undef SIMD_UNOP_LIST
 
-#define VISIT_SIMD_UNOP_LANE_SIZE_VECTOR_LENGTH(Name, Opcode, LaneSize, \
-                                                VectorLength)           \
-  void InstructionSelector::Visit##Name(OpIndex node) {                 \
-    X64OperandGenerator g(this);                                        \
-    const Operation& op = Get(node);                                    \
-    DCHECK_EQ(op.input_count, 1);                                       \
-    Emit(kX64##Opcode | LaneSizeField::encode(LaneSize) |               \
-             VectorLengthField::encode(VectorLength),                   \
-         g.DefineAsRegister(node), g.UseRegister(op.input(0)));         \
+#define VISIT_SIMD_UNOP_LANE_SIZE_VECTOR_LENGTH(Name, Opcode, lane_size,      \
+                                                vector_length)                \
+  void InstructionSelector::Visit##Name(OpIndex node) {                       \
+    X64OperandGenerator g(this);                                              \
+    const Operation& op = Get(node);                                          \
+    DCHECK_EQ(op.input_count, 1);                                             \
+    if constexpr (kX64##Opcode == kX64FSqrt && lane_size == LaneSize::kL16 && \
+                  vector_length == VectorLength::kV128) {                     \
+      if (!UseAvx10_1()) sequence()->MarkUsesSimd256Registers();              \
+    }                                                                         \
+    Emit(kX64##Opcode | LaneSizeField::encode(lane_size) |                    \
+             VectorLengthField::encode(vector_length),                        \
+         g.DefineAsRegister(node), g.UseRegister(op.input(0)));               \
   }
 
 SIMD_UNOP_LANE_SIZE_VECTOR_LENGTH_LIST(VISIT_SIMD_UNOP_LANE_SIZE_VECTOR_LENGTH)
@@ -5226,6 +5246,17 @@ SIMD_BINOP_LANE_SIZE_VECTOR_LENGTH_LIST(
 #undef VISIT_SIMD_BINOP_LANE_SIZE_VECTOR_LENGTH
 #undef SIMD_BINOP_LANE_SIZE_VECTOR_LENGTH_LIST
 
+#define VISIT_SIMD_BINOP_MEM(Opcode)                                   \
+  void InstructionSelector::Visit##Opcode(OpIndex node) {              \
+    const Operation& op = Get(node);                                   \
+    DCHECK_EQ(op.input_count, 2);                                      \
+    EmitSimdBinop(this, node, kX64##Opcode, op.input(0), op.input(1)); \
+  }
+
+SIMD_BINOP_SSE_AVX_MEM_LIST(VISIT_SIMD_BINOP_MEM)
+#undef VISIT_SIMD_BINOP_MEM
+#undef SIMD_BINOP_SSE_AVX_MEM_LIST
+
 #define VISIT_SIMD_BINOP(Opcode)                                               \
   void InstructionSelector::Visit##Opcode(OpIndex node) {                      \
     X64OperandGenerator g(this);                                               \
@@ -5247,20 +5278,12 @@ SIMD_BINOP_SSE_AVX_LIST(VISIT_SIMD_BINOP)
 #define VISIT_SIMD_BINOP_LANE_SIZE_VECTOR_LENGTH(Name, Opcode, LaneSize, \
                                                  VectorLength)           \
   void InstructionSelector::Visit##Name(OpIndex node) {                  \
-    X64OperandGenerator g(this);                                         \
     const Operation& op = Get(node);                                     \
     DCHECK_EQ(op.input_count, 2);                                        \
-    if (IsSupported(AVX)) {                                              \
-      Emit(kX64##Opcode | LaneSizeField::encode(LaneSize) |              \
-               VectorLengthField::encode(VectorLength),                  \
-           g.DefineAsRegister(node), g.UseRegister(op.input(0)),         \
-           g.UseRegister(op.input(1)));                                  \
-    } else {                                                             \
-      Emit(kX64##Opcode | LaneSizeField::encode(LaneSize) |              \
-               VectorLengthField::encode(VectorLength),                  \
-           g.DefineSameAsFirst(node), g.UseRegister(op.input(0)),        \
-           g.UseRegister(op.input(1)));                                  \
-    }                                                                    \
+    EmitSimdBinop(this, node,                                            \
+                  kX64##Opcode | LaneSizeField::encode(LaneSize) |       \
+                      VectorLengthField::encode(VectorLength),           \
+                  op.input(0), op.input(1));                             \
   }
 
 SIMD_BINOP_SSE_AVX_LANE_SIZE_VECTOR_LENGTH_LIST(
@@ -5434,24 +5457,22 @@ void InstructionSelector::VisitS256Select(OpIndex node) {
 }
 
 void InstructionSelector::VisitS128AndNot(OpIndex node) {
-  X64OperandGenerator g(this);
   const Simd128BinopOp& op = Cast<Simd128BinopOp>(node);
   DCHECK_EQ(op.input_count, 2);
   // andnps a b does ~a & b, but we want a & !b, so flip the input.
-  Emit(kX64SAndNot | VectorLengthField::encode(VectorLength::kV128),
-       IsSupported(AVX) ? g.DefineAsRegister(node) : g.DefineSameAsFirst(node),
-       g.UseRegister(op.right()), g.UseRegister(op.left()));
+  EmitSimdBinop(this, node,
+                kX64SAndNot | VectorLengthField::encode(VectorLength::kV128),
+                op.right(), op.left());
 }
 
 void InstructionSelector::VisitS256AndNot(OpIndex node) {
 #ifdef V8_ENABLE_SIMD256
-  X64OperandGenerator g(this);
   const Simd256BinopOp& op = Cast<Simd256BinopOp>(node);
   DCHECK_EQ(op.input_count, 2);
   // andnps a b does ~a & b, but we want a & !b, so flip the input.
-  Emit(kX64SAndNot | VectorLengthField::encode(VectorLength::kV256),
-       IsSupported(AVX) ? g.DefineAsRegister(node) : g.DefineSameAsFirst(node),
-       g.UseRegister(op.right()), g.UseRegister(op.left()));
+  EmitSimdBinop(this, node,
+                kX64SAndNot | VectorLengthField::encode(VectorLength::kV256),
+                op.right(), op.left());
 #else
   UNREACHABLE();
 #endif

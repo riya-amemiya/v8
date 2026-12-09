@@ -277,7 +277,8 @@ class ExceptionHandlerInfo;
   V(UnsafeSmiTagHoleyFloat64)           \
   V(UnsafeSmiTagIntPtr)                 \
   V(UnsafeSmiTagUint32)                 \
-  V(UnsafeSmiUntag)
+  V(UnsafeSmiUntag)                     \
+  V(UnsafeUint32ToInt32)
 
 #define VALUE_NODE_LIST(V)                    \
   V(Identity)                                 \
@@ -372,7 +373,7 @@ class ExceptionHandlerInfo;
   V(TruncateUnsafeNumberOrOddballToInt32)     \
   V(TruncateFloat64ToInt32)                   \
   V(TruncateHoleyFloat64ToInt32)              \
-  V(TruncateUint32ToInt32)                    \
+  V(BitcastUint32ToInt32)                     \
   V(BitcastInt32ToUint32)                     \
   V(Int32ToUint8Clamped)                      \
   V(Uint32ToUint8Clamped)                     \
@@ -676,8 +677,10 @@ constexpr bool IsCommutativeNode(Opcode opcode) {
 }
 constexpr bool IsZeroCostNode(Opcode opcode) {
   switch (opcode) {
-    case Opcode::kTruncateUint32ToInt32:
+    case Opcode::kBitcastUint32ToInt32:
     case Opcode::kBitcastInt32ToUint32:
+    case Opcode::kUnsafeUint32ToInt32:
+    case Opcode::kUnsafeInt32ToUint32:
     case Opcode::kUnsafeFloat64ToHoleyFloat64:
     case Opcode::kUnsafeHoleyFloat64ToFloat64:
     case Opcode::kIdentity:
@@ -769,7 +772,7 @@ constexpr bool PreservesTaggedKeyedProperties(Opcode opcode) {
 
 constexpr bool IsTruncatingToInt32(Opcode opcode) {
   switch (opcode) {
-    case Opcode::kTruncateUint32ToInt32:
+    case Opcode::kBitcastUint32ToInt32:
     case Opcode::kTruncateFloat64ToInt32:
     case Opcode::kTruncateHoleyFloat64ToInt32:
     case Opcode::kTruncateCheckedNumberAsSafeIntToInt32:
@@ -1875,8 +1878,6 @@ class EagerDeoptInfo : public DeoptInfo {
   template <typename Function>
   void ForEachInput(Function&& f) const;
 
-  inline void Unwrap();
-
  private:
   DeoptimizeReason reason_ = DeoptimizeReason::kUnknown;
 };
@@ -1931,8 +1932,6 @@ class LazyDeoptInfo : public DeoptInfo {
   void ForEachInput(Function&& f);
   template <typename Function>
   void ForEachInput(Function&& f) const;
-
-  inline void Unwrap();
 
   std::tuple<DeoptFrame*, interpreter::Register, int> GetFrameForCloning() {
     return {&top_frame(), result_location_,
@@ -4426,6 +4425,8 @@ DEFINE_PURE_CONV(UnsafeFloat64ToInt32, Float64, Int32, Number)
 DEFINE_PURE_CONV(UnsafeHoleyFloat64ToInt32, HoleyFloat64, Int32, Number)
 DEFINE_PURE_CONV(UnsafeInt32ToUint32, Int32, Uint32, Number,
                  Range range() const;)
+DEFINE_PURE_CONV(UnsafeUint32ToInt32, Uint32, Int32, Number,
+                 Range range() const;)
 DEFINE_PURE_CONV(UnsafeSmiTagInt32, Int32, TaggedValue, Smi)
 DEFINE_PURE_CONV(UnsafeSmiTagFloat64, Float64, TaggedValue, Smi)
 DEFINE_PURE_CONV(UnsafeSmiTagHoleyFloat64, HoleyFloat64, TaggedValue, Smi)
@@ -4491,11 +4492,25 @@ DEFINE_CHECKED_CONV(CheckedSmiSizedInt32, Int32, Int32, Smi)
     void GenerateCode(MaglevAssembler*, const ProcessingState&); \
   };
 
-DEFINE_TRUNCATE_NODE(TruncateUint32ToInt32, Uint32, OpProperties::Int32())
 DEFINE_TRUNCATE_NODE(TruncateFloat64ToInt32, Float64, OpProperties::Int32())
 DEFINE_TRUNCATE_NODE(TruncateHoleyFloat64ToInt32, HoleyFloat64,
                      OpProperties::Int32())
 #undef DEFINE_TRUNCATE_NODE
+
+// Not a conversion node: reinterprets Uint32 > INT32_MAX as negative Int32.
+class BitcastUint32ToInt32
+    : public FixedInputValueNodeT<1, BitcastUint32ToInt32> {
+ public:
+  explicit BitcastUint32ToInt32(uint64_t bitfield) : Base(bitfield) {}
+
+  static constexpr OpProperties kProperties = OpProperties::Int32();
+  static_assert(!kProperties.is_conversion());
+  DECLARE_UNOP(Uint32)
+
+  Range range() const;
+  void SetValueLocationConstraints();
+  void GenerateCode(MaglevAssembler*, const ProcessingState&);
+};
 
 // Not a conversion node: reinterprets negative Int32 inputs as Uint32.
 class BitcastInt32ToUint32
@@ -10810,161 +10825,164 @@ class CallBuiltin : public VarargsValueNodeT<0, CallBuiltin> {
     return Builtins::CallInterfaceDescriptorFor(builtin_).GetReturnCount();
   }
 
-#define BUILTIN_RETURN_TYPE_MAP(V)                                       \
-  V(DatePrototypeGetMilliseconds, NodeType::kNumber)                     \
-  V(MathRandom, NodeType::kNumber)                                       \
-  V(MathFloor, NodeType::kNumber)                                        \
-  V(MathCeil, NodeType::kNumber)                                         \
-  V(MathRound, NodeType::kNumber)                                        \
-  V(MathTrunc, NodeType::kNumber)                                        \
-  V(MathAbs, NodeType::kNumber)                                          \
-  V(MathExp, NodeType::kNumber)                                          \
-  V(MathAcos, NodeType::kNumber)                                         \
-  V(MathAcosh, NodeType::kNumber)                                        \
-  V(MathAsin, NodeType::kNumber)                                         \
-  V(MathAsinh, NodeType::kNumber)                                        \
-  V(MathAtan, NodeType::kNumber)                                         \
-  V(MathAtanh, NodeType::kNumber)                                        \
-  V(MathCbrt, NodeType::kNumber)                                         \
-  V(MathCos, NodeType::kNumber)                                          \
-  V(MathExpm1, NodeType::kNumber)                                        \
-  V(MathFround, NodeType::kNumber)                                       \
-  V(MathLog, NodeType::kNumber)                                          \
-  V(MathLog1p, NodeType::kNumber)                                        \
-  V(MathLog10, NodeType::kNumber)                                        \
-  V(MathLog2, NodeType::kNumber)                                         \
-  V(MathSin, NodeType::kNumber)                                          \
-  V(MathSqrt, NodeType::kNumber)                                         \
-  V(MathTan, NodeType::kNumber)                                          \
-  V(MathSign, NodeType::kNumber)                                         \
-  V(MathAtan2, NodeType::kNumber)                                        \
-  V(MathPow, NodeType::kNumber)                                          \
-  V(MathMax, NodeType::kNumber)                                          \
-  V(MathMin, NodeType::kNumber)                                          \
-  V(MathHypot, NodeType::kNumber)                                        \
-  V(MathImul, NodeType::kNumber)                                         \
-  V(MathClz32, NodeType::kNumber)                                        \
-  V(NumberConstructor, NodeType::kNumber)                                \
-  V(NumberIsFinite, NodeType::kBoolean)                                  \
-  V(NumberIsInteger, NodeType::kBoolean)                                 \
-  V(NumberIsNaN, NodeType::kBoolean)                                     \
-  V(NumberIsSafeInteger, NodeType::kBoolean)                             \
-  V(NumberParseFloat, NodeType::kNumber)                                 \
-  V(NumberParseInt, NodeType::kNumber)                                   \
-  V(NumberToString, NodeType::kString)                                   \
-  V(SymbolConstructor, NodeType::kSymbol)                                \
-  V(SymbolPrototypeToString, NodeType::kString)                          \
-  V(SymbolPrototypeValueOf, NodeType::kSymbol)                           \
-  V(StringConstructor, NodeType::kString)                                \
-  V(StringPrototypeCharCodeAt, NodeType::kNumber)                        \
-  V(StringCharAt, NodeType::kString)                                     \
-  V(StringPrototypeCodePointAt,                                          \
-    UnionType(NodeType::kNumber, NodeType::kUndefined))                  \
-  V(StringPrototypeConcat, NodeType::kString)                            \
-  V(StringFromCharCode, NodeType::kString)                               \
-  V(StringFromCodePoint, NodeType::kString)                              \
-  V(StringPrototypeIndexOf, NodeType::kSmi)                              \
-  V(StringPrototypeLastIndexOf, NodeType::kSmi)                          \
-  V(StringPrototypeEndsWith, NodeType::kBoolean)                         \
-  V(StringPrototypeIncludes, NodeType::kBoolean)                         \
-  V(StringRaw, NodeType::kString)                                        \
-  V(StringRepeat, NodeType::kString)                                     \
-  V(StringPrototypeSlice, NodeType::kString)                             \
-  V(StringPrototypeStartsWith, NodeType::kBoolean)                       \
-  V(StringPrototypeSubstr, NodeType::kString)                            \
-  V(StringSubstring, NodeType::kString)                                  \
-  V(StringPrototypeToString, NodeType::kString)                          \
-  IF_INTL(V, StringPrototypeToLowerCaseIntl, NodeType::kString)          \
-  IF_INTL(V, StringPrototypeToUpperCaseIntl, NodeType::kString)          \
-  IF_NOT_INTL(V, StringPrototypeToLowerCase, NodeType::kString)          \
-  IF_NOT_INTL(V, StringPrototypeToUpperCase, NodeType::kString)          \
-  V(StringPrototypeTrim, NodeType::kString)                              \
-  V(StringPrototypeTrimEnd, NodeType::kString)                           \
-  V(StringPrototypeTrimStart, NodeType::kString)                         \
-  V(StringPrototypeValueOf, NodeType::kString)                           \
-  V(StringPrototypeIterator, NodeType::kAnyHeapObject)                   \
-  V(StringIteratorPrototypeNext, NodeType::kAnyHeapObject)               \
-  V(ArrayPrototypeEntries, NodeType::kAnyHeapObject)                     \
-  V(ArrayPrototypeKeys, NodeType::kAnyHeapObject)                        \
-  V(ArrayPrototypeValues, NodeType::kAnyHeapObject)                      \
-  V(TypedArrayPrototypeEntries, NodeType::kAnyHeapObject)                \
-  V(TypedArrayPrototypeKeys, NodeType::kAnyHeapObject)                   \
-  V(TypedArrayPrototypeValues, NodeType::kAnyHeapObject)                 \
-  V(ArrayIteratorPrototypeNext, NodeType::kAnyHeapObject)                \
-  V(MapIteratorPrototypeNext, NodeType::kAnyHeapObject)                  \
-  V(SetIteratorPrototypeNext, NodeType::kAnyHeapObject)                  \
-  V(TypedArrayPrototypeToStringTag,                                      \
-    UnionType(NodeType::kInternalizedString, NodeType::kUndefined))      \
-  V(ArrayIsArray, NodeType::kBoolean)                                    \
-  V(ArrayConcat, NodeType::kJSReceiver)                                  \
-  V(ArrayEvery, NodeType::kBoolean)                                      \
-  V(ArrayPrototypeFill, NodeType::kJSReceiver)                           \
-  V(ArrayFilter, NodeType::kJSReceiver)                                  \
-  V(ArrayPrototypeFindIndex, NodeType::kNumber)                          \
-  V(ArrayForEach, NodeType::kUndefined)                                  \
-  V(ArrayIncludes, NodeType::kBoolean)                                   \
-  V(ArrayIndexOf, NodeType::kNumber)                                     \
-  V(ArrayPrototypeJoin, NodeType::kString)                               \
-  V(ArrayPrototypeLastIndexOf, NodeType::kNumber)                        \
-  V(ArrayMap, NodeType::kJSReceiver)                                     \
-  V(ArrayPush, NodeType::kNumber)                                        \
-  V(ArrayPrototypeReverse, NodeType::kJSReceiver)                        \
-  V(ArrayPrototypeSlice, NodeType::kJSReceiver)                          \
-  V(ArraySome, NodeType::kBoolean)                                       \
-  V(ArrayPrototypeSplice, NodeType::kJSReceiver)                         \
-  V(ArrayUnshift, NodeType::kNumber)                                     \
-  V(ArrayBufferIsView, NodeType::kBoolean)                               \
-  V(CloneFastJSArray, NodeType::kJSArray)                                \
-  V(ObjectAssign, NodeType::kJSReceiver)                                 \
-  V(ObjectCreate, NodeType::kAnyHeapObject)                              \
-  V(ObjectIs, NodeType::kBoolean)                                        \
-  V(ObjectHasOwn, NodeType::kBoolean)                                    \
-  V(ObjectPrototypeHasOwnProperty, NodeType::kBoolean)                   \
-  V(ObjectPrototypeIsPrototypeOf, NodeType::kBoolean)                    \
-  V(ObjectToString, NodeType::kString)                                   \
-  V(PromiseAll, NodeType::kJSReceiver)                                   \
-  V(PromisePrototypeThen, NodeType::kJSReceiver)                         \
-  V(PromiseRace, NodeType::kJSReceiver)                                  \
-  V(PromiseReject, NodeType::kJSReceiver)                                \
-  V(PromiseResolveTrampoline, NodeType::kJSReceiver)                     \
-  V(RegExpPrototypeCompile, NodeType::kAnyHeapObject)                    \
-  V(RegExpPrototypeExec, UnionType(NodeType::kJSArray, NodeType::kNull)) \
-  V(RegExpPrototypeTest, NodeType::kBoolean)                             \
-  V(RegExpPrototypeToString, NodeType::kString)                          \
-  V(FunctionPrototypeBind, NodeType::kCallable)                          \
-  V(FunctionPrototypeHasInstance, NodeType::kBoolean)                    \
-  V(GlobalDecodeURI, NodeType::kString)                                  \
-  V(GlobalDecodeURIComponent, NodeType::kString)                         \
-  V(GlobalEncodeURI, NodeType::kString)                                  \
-  V(GlobalEncodeURIComponent, NodeType::kString)                         \
-  V(GlobalEscape, NodeType::kString)                                     \
-  V(GlobalUnescape, NodeType::kString)                                   \
-  V(GlobalIsFinite, NodeType::kBoolean)                                  \
-  V(GlobalIsNaN, NodeType::kBoolean)                                     \
-  V(MapPrototypeClear, NodeType::kUndefined)                             \
-  V(MapPrototypeForEach, NodeType::kUndefined)                           \
-  V(MapPrototypeDelete, NodeType::kBoolean)                              \
-  V(MapPrototypeHas, NodeType::kBoolean)                                 \
-  V(MapPrototypeEntries, NodeType::kAnyHeapObject)                       \
-  V(MapPrototypeKeys, NodeType::kAnyHeapObject)                          \
-  V(MapPrototypeSet, NodeType::kAnyHeapObject)                           \
-  V(MapPrototypeValues, NodeType::kAnyHeapObject)                        \
-  V(SetPrototypeAdd, NodeType::kAnyHeapObject)                           \
-  V(SetPrototypeEntries, NodeType::kAnyHeapObject)                       \
-  V(SetPrototypeValues, NodeType::kAnyHeapObject)                        \
-  V(SetPrototypeClear, NodeType::kUndefined)                             \
-  V(SetPrototypeForEach, NodeType::kUndefined)                           \
-  V(SetPrototypeDelete, NodeType::kBoolean)                              \
-  V(SetPrototypeHas, NodeType::kBoolean)                                 \
-  V(WeakMapPrototypeDelete, NodeType::kBoolean)                          \
-  V(WeakMapPrototypeHas, NodeType::kBoolean)                             \
-  V(WeakMapPrototypeSet, NodeType::kAnyHeapObject)                       \
-  V(WeakSetPrototypeAdd, NodeType::kAnyHeapObject)                       \
-  V(WeakSetPrototypeDelete, NodeType::kBoolean)                          \
+#define BUILTIN_RETURN_TYPE_MAP(V)                                           \
+  V(DatePrototypeGetMilliseconds, NodeType::kNumber)                         \
+  V(MathRandom, NodeType::kNumber)                                           \
+  V(MathFloor, NodeType::kNumber)                                            \
+  V(MathCeil, NodeType::kNumber)                                             \
+  V(MathRound, NodeType::kNumber)                                            \
+  V(MathTrunc, NodeType::kNumber)                                            \
+  V(MathAbs, NodeType::kNumber)                                              \
+  V(MathExp, NodeType::kNumber)                                              \
+  V(MathAcos, NodeType::kNumber)                                             \
+  V(MathAcosh, NodeType::kNumber)                                            \
+  V(MathAsin, NodeType::kNumber)                                             \
+  V(MathAsinh, NodeType::kNumber)                                            \
+  V(MathAtan, NodeType::kNumber)                                             \
+  V(MathAtanh, NodeType::kNumber)                                            \
+  V(MathCbrt, NodeType::kNumber)                                             \
+  V(MathCos, NodeType::kNumber)                                              \
+  V(MathExpm1, NodeType::kNumber)                                            \
+  V(MathFround, NodeType::kNumber)                                           \
+  V(MathLog, NodeType::kNumber)                                              \
+  V(MathLog1p, NodeType::kNumber)                                            \
+  V(MathLog10, NodeType::kNumber)                                            \
+  V(MathLog2, NodeType::kNumber)                                             \
+  V(MathSin, NodeType::kNumber)                                              \
+  V(MathSqrt, NodeType::kNumber)                                             \
+  V(MathTan, NodeType::kNumber)                                              \
+  V(MathSign, NodeType::kNumber)                                             \
+  V(MathAtan2, NodeType::kNumber)                                            \
+  V(MathPow, NodeType::kNumber)                                              \
+  V(MathMax, NodeType::kNumber)                                              \
+  V(MathMin, NodeType::kNumber)                                              \
+  V(MathHypot, NodeType::kNumber)                                            \
+  V(MathImul, NodeType::kNumber)                                             \
+  V(MathClz32, NodeType::kNumber)                                            \
+  V(NumberConstructor, NodeType::kNumber)                                    \
+  V(NumberIsFinite, NodeType::kBoolean)                                      \
+  V(NumberIsInteger, NodeType::kBoolean)                                     \
+  V(NumberIsNaN, NodeType::kBoolean)                                         \
+  V(NumberIsSafeInteger, NodeType::kBoolean)                                 \
+  V(NumberParseFloat, NodeType::kNumber)                                     \
+  V(NumberParseInt, NodeType::kNumber)                                       \
+  V(NumberPrototypeToString, NodeType::kString)                              \
+  V(SymbolConstructor, NodeType::kSymbol)                                    \
+  V(SymbolPrototypeToString, NodeType::kString)                              \
+  V(SymbolPrototypeValueOf, NodeType::kSymbol)                               \
+  V(StringConstructor, NodeType::kString)                                    \
+  V(StringPrototypeCharCodeAt, NodeType::kNumber)                            \
+  V(StringPrototypeCharAt, NodeType::kString)                                \
+  V(StringPrototypeCodePointAt,                                              \
+    UnionType(NodeType::kNumber, NodeType::kUndefined))                      \
+  V(StringPrototypeConcat, NodeType::kString)                                \
+  V(StringFromCharCode, NodeType::kString)                                   \
+  V(StringFromCodePoint, NodeType::kString)                                  \
+  V(StringPrototypeIndexOf, NodeType::kSmi)                                  \
+  V(StringPrototypeLastIndexOf, NodeType::kSmi)                              \
+  V(StringPrototypeEndsWith, NodeType::kBoolean)                             \
+  V(StringPrototypeIncludes, NodeType::kBoolean)                             \
+  V(StringRaw, NodeType::kString)                                            \
+  V(StringPrototypeRepeat, NodeType::kString)                                \
+  V(StringPrototypeSlice, NodeType::kString)                                 \
+  V(StringPrototypeStartsWith, NodeType::kBoolean)                           \
+  V(StringPrototypeSubstr, NodeType::kString)                                \
+  V(StringPrototypeSubstring, NodeType::kString)                             \
+  V(StringPrototypeToString, NodeType::kString)                              \
+  IF_INTL(V, StringPrototypeToLowerCaseIntl, NodeType::kString)              \
+  IF_INTL(V, StringPrototypeToUpperCaseIntl, NodeType::kString)              \
+  IF_NOT_INTL(V, StringPrototypeToLowerCase, NodeType::kString)              \
+  IF_NOT_INTL(V, StringPrototypeToUpperCase, NodeType::kString)              \
+  V(StringPrototypeTrim, NodeType::kString)                                  \
+  V(StringPrototypeTrimEnd, NodeType::kString)                               \
+  V(StringPrototypeTrimStart, NodeType::kString)                             \
+  V(StringPrototypeValueOf, NodeType::kString)                               \
+  V(StringPrototypeIterator, NodeType::kAnyHeapObject)                       \
+  V(StringIteratorPrototypeNext, NodeType::kAnyHeapObject)                   \
+  V(ArrayPrototypeEntries, NodeType::kAnyHeapObject)                         \
+  V(ArrayPrototypeKeys, NodeType::kAnyHeapObject)                            \
+  V(ArrayPrototypeValues, NodeType::kAnyHeapObject)                          \
+  V(TypedArrayPrototypeEntries, NodeType::kAnyHeapObject)                    \
+  V(TypedArrayPrototypeKeys, NodeType::kAnyHeapObject)                       \
+  V(TypedArrayPrototypeValues, NodeType::kAnyHeapObject)                     \
+  V(ArrayIteratorPrototypeNext, NodeType::kAnyHeapObject)                    \
+  V(MapIteratorPrototypeNext, NodeType::kAnyHeapObject)                      \
+  V(SetIteratorPrototypeNext, NodeType::kAnyHeapObject)                      \
+  V(TypedArrayPrototypeToStringTag,                                          \
+    UnionType(NodeType::kInternalizedString, NodeType::kUndefined))          \
+  V(ArrayIsArray, NodeType::kBoolean)                                        \
+  V(ArrayPrototypeConcat, NodeType::kJSReceiver)                             \
+  V(ArrayEvery, NodeType::kBoolean)                                          \
+  V(ArrayPrototypeFill, NodeType::kJSReceiver)                               \
+  V(ArrayFilter, NodeType::kJSReceiver)                                      \
+  V(ArrayPrototypeFindIndex, NodeType::kNumber)                              \
+  V(ArrayForEach, NodeType::kUndefined)                                      \
+  V(ArrayIncludes, NodeType::kBoolean)                                       \
+  V(ArrayIndexOf, NodeType::kNumber)                                         \
+  V(ArrayPrototypeJoin, NodeType::kString)                                   \
+  V(ArrayPrototypeLastIndexOf, NodeType::kNumber)                            \
+  V(ArrayMap, NodeType::kJSReceiver)                                         \
+  V(ArrayPrototypePush, NodeType::kNumber)                                   \
+  V(ArrayPrototypeReverse, NodeType::kJSReceiver)                            \
+  V(ArrayPrototypeSlice, NodeType::kJSReceiver)                              \
+  V(ArraySome, NodeType::kBoolean)                                           \
+  V(ArrayPrototypeSplice, NodeType::kJSReceiver)                             \
+  V(ArrayPrototypeUnshift, NodeType::kNumber)                                \
+  V(ArrayBufferIsView, NodeType::kBoolean)                                   \
+  V(CloneFastJSArray, NodeType::kJSArray)                                    \
+  V(ObjectAssign, NodeType::kJSReceiver)                                     \
+  V(ObjectCreate, NodeType::kAnyHeapObject)                                  \
+  V(ObjectIs, NodeType::kBoolean)                                            \
+  V(ObjectHasOwn, NodeType::kBoolean)                                        \
+  V(ObjectPrototypeHasOwnProperty, NodeType::kBoolean)                       \
+  V(ObjectPrototypeIsPrototypeOf, NodeType::kBoolean)                        \
+  V(ObjectPrototypeToString, NodeType::kString)                              \
+  V(PromiseAll, NodeType::kJSReceiver)                                       \
+  V(PromisePrototypeThen, NodeType::kJSReceiver)                             \
+  V(PromiseRace, NodeType::kJSReceiver)                                      \
+  V(PromiseReject, NodeType::kJSReceiver)                                    \
+  V(PromiseResolveTrampoline, NodeType::kJSReceiver)                         \
+  V(RegExpPrototypeCompile, NodeType::kAnyHeapObject)                        \
+  V(RegExpPrototypeExec, UnionType(NodeType::kJSArray, NodeType::kNull))     \
+  V(RegExpPrototypeExecFast, UnionType(NodeType::kJSArray, NodeType::kNull)) \
+  V(RegExpMatchFast, UnionType(NodeType::kJSArray, NodeType::kNull))         \
+  V(RegExpPrototypeTest, NodeType::kBoolean)                                 \
+  V(RegExpPrototypeTestFast, NodeType::kBoolean)                             \
+  V(RegExpPrototypeToString, NodeType::kString)                              \
+  V(FastFunctionPrototypeBind, NodeType::kCallable)                          \
+  V(FunctionPrototypeHasInstance, NodeType::kBoolean)                        \
+  V(GlobalDecodeURI, NodeType::kString)                                      \
+  V(GlobalDecodeURIComponent, NodeType::kString)                             \
+  V(GlobalEncodeURI, NodeType::kString)                                      \
+  V(GlobalEncodeURIComponent, NodeType::kString)                             \
+  V(GlobalEscape, NodeType::kString)                                         \
+  V(GlobalUnescape, NodeType::kString)                                       \
+  V(GlobalIsFinite, NodeType::kBoolean)                                      \
+  V(GlobalIsNaN, NodeType::kBoolean)                                         \
+  V(MapPrototypeClear, NodeType::kUndefined)                                 \
+  V(MapPrototypeForEach, NodeType::kUndefined)                               \
+  V(MapPrototypeDelete, NodeType::kBoolean)                                  \
+  V(MapPrototypeHas, NodeType::kBoolean)                                     \
+  V(MapPrototypeEntries, NodeType::kAnyHeapObject)                           \
+  V(MapPrototypeKeys, NodeType::kAnyHeapObject)                              \
+  V(MapPrototypeSet, NodeType::kAnyHeapObject)                               \
+  V(MapPrototypeValues, NodeType::kAnyHeapObject)                            \
+  V(SetPrototypeAdd, NodeType::kAnyHeapObject)                               \
+  V(SetPrototypeEntries, NodeType::kAnyHeapObject)                           \
+  V(SetPrototypeValues, NodeType::kAnyHeapObject)                            \
+  V(SetPrototypeClear, NodeType::kUndefined)                                 \
+  V(SetPrototypeForEach, NodeType::kUndefined)                               \
+  V(SetPrototypeDelete, NodeType::kBoolean)                                  \
+  V(SetPrototypeHas, NodeType::kBoolean)                                     \
+  V(WeakMapPrototypeDelete, NodeType::kBoolean)                              \
+  V(WeakMapPrototypeHas, NodeType::kBoolean)                                 \
+  V(WeakMapPrototypeSet, NodeType::kAnyHeapObject)                           \
+  V(WeakSetPrototypeAdd, NodeType::kAnyHeapObject)                           \
+  V(WeakSetPrototypeDelete, NodeType::kBoolean)                              \
   V(WeakSetPrototypeHas, NodeType::kBoolean)
 
-  NodeType type() const {
-    switch (builtin_) {
+  static NodeType TypeForBuiltin(Builtin builtin) {
+    switch (builtin) {
 #define CASE(Name, Type) \
   case Builtin::k##Name: \
     return Type;
@@ -10974,6 +10992,17 @@ class CallBuiltin : public VarargsValueNodeT<0, CallBuiltin> {
         return NodeType::kUnknown;
     }
   }
+
+  static NodeType TypeForJSBuiltinCall(Builtin builtin,
+                                       const ValueNode* new_target) {
+    if (builtin != Builtin::kNoBuiltinId &&
+        new_target->UnwrapAliases()->IsUndefinedValue()) {
+      return TypeForBuiltin(builtin);
+    }
+    return NodeType::kUnknown;
+  }
+
+  NodeType type() const { return TypeForBuiltin(builtin_); }
 
   void VerifyInputs() const;
 #ifdef V8_COMPRESS_POINTERS
@@ -11204,6 +11233,12 @@ class CallKnownJSFunction : public VarargsValueNodeT<4, CallKnownJSFunction> {
   void VerifyInputs() const;
 
   int expected_parameter_count() const { return expected_parameter_count_; }
+  Builtin builtin_id() const { return builtin_id_; }
+
+  NodeType type() const {
+    return CallBuiltin::TypeForJSBuiltinCall(builtin_id_,
+                                             input_node(kNewTargetIndex));
+  }
 
   void RecordUseReprHint(UseRepresentationSet repr_mask) {
     use_repr_hints_.Add(repr_mask);
@@ -11213,6 +11248,7 @@ class CallKnownJSFunction : public VarargsValueNodeT<4, CallKnownJSFunction> {
  private:
   using CanInlineJSToWasmWrapperField = NextBitField<bool, 1>;
 
+  Builtin builtin_id_;
   JSDispatchHandle dispatch_handle_;
   const compiler::SharedFunctionInfoRef shared_function_info_;
   // Cache the expected parameter count so that we can access it in
@@ -11282,6 +11318,11 @@ class CallKnownBuiltin : public VarargsValueNodeT<4, CallKnownBuiltin> {
   }
 
   int expected_parameter_count() const { return expected_parameter_count_; }
+
+  NodeType type() const {
+    return CallBuiltin::TypeForJSBuiltinCall(builtin_id_,
+                                             input_node(kNewTargetIndex));
+  }
 
   int MaxCallStackArgs() const;
   void SetValueLocationConstraints();

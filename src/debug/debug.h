@@ -343,7 +343,7 @@ class V8_EXPORT_PRIVATE Debug {
   void SetBreakOnNextFunctionCall();
   void ClearBreakOnNextFunctionCall();
 
-  void DiscardBaselineCode(Tagged<SharedFunctionInfo> shared);
+  void DiscardBaselineCode(DirectHandle<SharedFunctionInfo> shared);
   void DiscardAllBaselineCode();
 
   void DeoptimizeFunction(DirectHandle<SharedFunctionInfo> shared);
@@ -358,6 +358,8 @@ class V8_EXPORT_PRIVATE Debug {
   bool IsBlackboxed(DirectHandle<SharedFunctionInfo> shared);
   bool ShouldBeSkipped();
   bool ShouldEnterFunction(DirectHandle<SharedFunctionInfo> shared);
+  bool IsTargetStepFrame(int frame_count,
+                         DirectHandle<SharedFunctionInfo> shared);
 
   bool CanBreakAtEntry(DirectHandle<SharedFunctionInfo> shared);
 

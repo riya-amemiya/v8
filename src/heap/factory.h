@@ -687,10 +687,6 @@ class V8_EXPORT_PRIVATE Factory : public FactoryBase<Factory> {
       DirectHandle<FixedArray> array, uint32_t grow_by,
       AllocationType allocation = AllocationType::kYoung);
 
-  Handle<TrustedFixedArray> CopyTrustedFixedArrayAndGrow(
-      DirectHandle<TrustedFixedArray> array, uint32_t grow_by,
-      AllocationType allocation = AllocationType::kTrusted);
-
   DirectHandle<WeakArrayList> NewWeakArrayList(
       uint32_t capacity, AllocationType allocation = AllocationType::kYoung);
 
@@ -866,6 +862,9 @@ class V8_EXPORT_PRIVATE Factory : public FactoryBase<Factory> {
       int length);
   DirectHandle<WasmTypeInfo> NewWasmTypeInfo(
       wasm::CanonicalValueType type, wasm::CanonicalValueType element_type,
+      DirectHandle<Map> opt_parent, int num_supertypes, SharedFlag shared);
+  DirectHandle<WasmTypeInfo> NewWasmStructTypeInfo(
+      wasm::CanonicalValueType type, uint32_t tagged_field_mask,
       DirectHandle<Map> opt_parent, int num_supertypes, SharedFlag shared);
   DirectHandle<WasmInternalFunction> NewWasmInternalFunction(
       DirectHandle<TrustedObject> ref, int function_index,
@@ -1490,6 +1489,12 @@ class V8_EXPORT_PRIVATE Factory : public FactoryBase<Factory> {
       uint32_t capacity, AllocationType allocation = AllocationType::kYoung);
 
 #if V8_ENABLE_WEBASSEMBLY
+  DirectHandle<WasmTypeInfo> NewWasmTypeInfoImpl(wasm::CanonicalValueType type,
+                                                 uint32_t element_type_or_mask,
+                                                 DirectHandle<Map> opt_parent,
+                                                 int num_supertypes,
+                                                 SharedFlag shared);
+
   // The resulting array will be uninitialized, which means GC might fail for
   // reference arrays until initialization. Follow this up with a
   // {DisallowGarbageCollection} scope until initialization.

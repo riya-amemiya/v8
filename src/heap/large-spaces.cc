@@ -181,8 +181,7 @@ void OldLargeObjectSpace::PromoteNewLargeObject(LargePage* page) {
   static_cast<LargeObjectSpace*>(page->owner())->RemovePage(page);
   page->ClearFlagNonExecutable(MemoryChunk::FROM_PAGE);
   AddPage(page, page->GetObject()->SafeSize().value());
-  page->SetOldGenerationPageFlags(
-      heap()->incremental_marking()->marking_mode());
+  page->SetOldGenerationPageFlags(heap()->incremental_marking()->IsMarking());
 }
 
 void LargeObjectSpace::AddPage(LargePage* page, size_t object_size) {
@@ -357,9 +356,6 @@ AllocationResult NewLargeObjectSpace::AllocateRaw(LocalHeap* local_heap,
   Tagged<HeapObject> result = page->GetObject();
   MemoryChunk* chunk = page->Chunk();
   page->SetFlagNonExecutable(MemoryChunk::TO_PAGE);
-  if (v8_flags.minor_ms) {
-    page->ClearLiveness();
-  }
   chunk->InitializationMemoryFence();
   DCHECK(page->is_large());
   DCHECK_EQ(page->owner_identity(), NEW_LO_SPACE);

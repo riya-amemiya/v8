@@ -86,8 +86,6 @@ class ScheduleMinorGCTaskObserver final : public AllocationObserver {
 
   void AddToNewSpace() {
     DCHECK(!was_added_to_space_);
-    DCHECK_IMPLIES(v8_flags.minor_ms,
-                   !heap_->allocator()->new_space_allocator()->IsLabValid());
     heap_->allocator()->new_space_allocator()->AddAllocationObserver(this);
     was_added_to_space_ = true;
   }
@@ -144,7 +142,7 @@ void MinorGCJob::CancelTaskIfScheduled() {
   if (!IsScheduled()) {
     return;
   }
-  // The task may have ran and bailed out already if major incremental marking
+  // The task may have ran and bailed out already if incremental marking
   // was running, in which `TryAbort` will return `kTaskRemoved`.
   heap_->isolate()->cancelable_task_manager()->TryAbort(current_task_id_);
   current_task_id_ = CancelableTaskManager::kInvalidTaskId;
@@ -164,10 +162,15 @@ void MinorGCJob::Task::RunInternal() {
 
   Heap* heap = isolate()->heap();
 
-  if (heap->incremental_marking()->IsMajorMarking()) {
-    // Don't trigger a minor GC while major incremental marking is active.
+  if (heap->incremental_marking()->IsMarking()) {
+    // Don't trigger a minor GC while incremental marking is active.
     return;
   }
+
+  // MinorGCJob only posts non-nestable tasks, so there is no stack.
+  EmbedderStackStateScope scope(heap,
+                                EmbedderStackStateOrigin::kImplicitThroughTask,
+                                StackState::kNoHeapPointers);
 
   // Pass kTask here to signal that this is without a stack.
   heap->CollectGarbageWithRetry(heap->main_thread_local_heap(), NEW_SPACE,

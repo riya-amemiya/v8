@@ -248,10 +248,12 @@ The core modes cover optimized JS callers, tiering and deopt calls, multi-instan
 The facility modes cover worker threads, buffer and table life cycles, module and code GC, exceptions and stacks, and `d8` debugger and profiler hooks.
 Only `module_lifecycle_weight` among the facility modes defaults to 1.
 The other facility mode weights and `tier_debug_chance` default to 0 because they add non-determinism or keep debug state.
-REPRL resets in `d8` do not clear Wasm debug state.
+Older `d8` builds do not clear Wasm debug state during REPRL resets.
 A later `Remove` or `Splice` edit could drop `%WasmLeaveDebugging()` and keep the worker in debug mode.
 REPRL resets also do not remove the isolate listener added by `%EnableCodeLoggingForTesting()`, so `code_logging_chance` defaults to 0.
 The `js-inline` mode (`js_inline_weight` defaults to 0) exercises JS-to-Wasm and Wasm-to-JS inlining, OSR callers, eager deopts, GC roundtrips and well-known imports.
+The `cross-link` mode (`cross_link_weight` defaults to 0) links imports across Wasm modules and top-level JavaScript functions.
+It also tests special callable shapes and evil return values (`evil_import_chance`).
 `WasmJsDrive` stops early when existing modules, Wasm bytes or driver blocks exceed the `max_program_*` tunables.
 REPRL resets also leave `d8.test.FastCAPI` call counters unchanged, so drivers do not read those counters.
 `WasmModuleEdit` has weight 0 by default and applies custom metadata, `stringref`, and subtyping gap edits to one `WasmBytesLiteral` module.
@@ -391,10 +393,10 @@ For each execution, Redline writes the script, sends a command and waits for a s
   More limits are `f.constructor(text)` for a function `f`, `this.valueOf()[name]`, and `Error.prepareStackTrace` with `getThis()`.
   A program that gets a prelude name only in one of these ways does not get the statement of the name.
   The same program always gets the same script, also in the crash steps.
-  `redline exec`, `redline minimize` and `redline mutate` use the tunable. For the same text, they make the same script as a session.
+  `redline exec`, `redline replay`, `redline minimize` and `redline mutate` use the tunable. For the same text, they make the same script as a session.
   The runtime of a runtime-assisted mutator stands in front of its instrumented program. The fallback rules do not apply to the text of this runtime.
   `redline minimize` runs the printed program. There the printed runtime is not this text, so the rules apply to it and the program can get the whole prelude.
-  `redline exec` runs the text of the file. The names in the comment lines at the start of a crash file count, so the file can get more statements than in the session.
+  `redline exec` and `redline replay` run the text of the file. The names in the comment lines at the start of a crash file count, so the file can get more statements than in the session.
   `redline shell` and `redline amplify` do not use the tunable. They put the whole prelude.
   The stats event has the counters `prelude_scripts`, `prelude_statements` and `prelude_whole_<rule>`.
 
@@ -897,9 +899,9 @@ Every Wasm edit from these secondary parsers still passes V8 checking (`CheckFun
 
 ### 14.4 State that can survive a program and avoidance by mutators
 
-**In-process Redline state.** In-process decoding shares V8's `TypeCanonicalizer` across worker threads. `TypingManager` resets it under exclusive `epoch_mutex` only when reaching `type_limit` with `allow_reset` nonzero and zero native modules. Wasm generators and mutators consume only their passed `Random` stream and sort or traverse candidates deterministically so global type state never changes generated outputs.
+**In-process Redline state.** In-process decoding shares V8's `TypeCanonicalizer` across worker threads. `TypingManager` resets it under exclusive `epoch_mutex` only when reaching `type_limit` with `allow_reset` nonzero and zero native modules. Wasm generators and mutators draw only from `Random` and traverse candidates deterministically. Only canonicalizer resets during epoch re-analysis or type-limit refusals depend on global type state.
 
-**In-target state (`d8` REPRL worker).** Redline reuses one target `d8` process across many executions over REPRL and replaces it on crash, timeout, or `max_execs_before_respawn`. Unpatched `d8` builds leak `%SetWasmCompileControls`, `%DisallowWasmCodegen`, and `%WasmEnterDebugging()` across REPRL executions (`RunWasmReprlResetCheck`). Even patched resets leave `%EnableCodeLoggingForTesting()` listeners and `d8.test.FastCAPI` counters alive, and REPRL children keep compilation caches and type tables until respawn.
+**In-target state (`d8` REPRL worker).** Redline reuses one target `d8` process across many executions over REPRL and replaces it on crash, timeout, or `max_execs_before_respawn`. Older or partially patched `d8` builds can leak `%SetWasmCompileControls`, `%DisallowWasmCodegen`, or `%WasmEnterDebugging()` across REPRL executions. Even patched resets leave `%EnableCodeLoggingForTesting()` listeners and `d8.test.FastCAPI` counters alive, and REPRL children keep compilation caches and type tables until respawn.
 
 **How each WebAssembly component avoids leaking state:**
 
@@ -938,3 +940,4 @@ The table lists built-in defaults that stay off in JS and default runs. `presets
 | Pure builtin calls | `wasm.synth.{builtin_call,void_builtin_call}_weight = 0` | Avoids zero-candidate draws in modules without imported `wasm:js-string`, `text-encoder`, or `text-decoder` signatures. |
 | Specialized module edits | `mutators.WasmModuleEdit.{custom_section,stringref,subtype_gap}_weight = 0` | Prevents custom metadata, `kSectionStringRef`, or deep subtype gaps from skewing baseline module edits. |
 | Persistent or noisy `WasmJsDrive` modes | `tier_debug_chance`, `code_logging_chance`, `debugger_profiler_weight`, `worker_threads_weight`, `memory_lifecycle_weight`, `exceptions_stacks_weight`, `js_inline_weight`, and optional `*_chance` probes (`0`) | Avoids persistent isolate state across REPRL executions, `v8.prof` leaks, and worker or profiler noise. `presets/wasm.json` enables the safe subset while keeping `tier_debug_chance`, `code_logging_chance`, and `debugger_profiler_weight` at `0`. |
+| Cross-boundary Wasm linking | `mutators.WasmJsDrive.cross_link_weight` and `generators.WasmModule.seed_imports_from_exports_chance` (`0`) | Keeps baseline JS and default Wasm runs isolated. `presets/wasm.json` enables both. |

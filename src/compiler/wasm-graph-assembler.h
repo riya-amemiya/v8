@@ -10,7 +10,6 @@
 #endif  // !V8_ENABLE_WEBASSEMBLY
 
 #include "src/compiler/graph-assembler.h"
-#include "src/sandbox/trusted-pointer-tag.h"
 #include "src/wasm/wasm-code-manager.h"
 
 namespace v8 {
@@ -28,8 +27,7 @@ class WasmGraphAssembler : public GraphAssembler {
  public:
   WasmGraphAssembler(MachineGraph* mcgraph, Zone* zone)
       : GraphAssembler(mcgraph, zone, BranchSemantics::kMachine),
-        simplified_(zone),
-        common_(zone) {}
+        simplified_(zone) {}
 
   Node* GetBuiltinPointerTarget(Builtin builtin) {
     static_assert(std::is_same_v<Smi, BuiltinPtr>, "BuiltinPtr must be Smi");
@@ -48,13 +46,6 @@ class WasmGraphAssembler : public GraphAssembler {
 
   Node* NumberConstant(double value) {
     return graph()->NewNode(mcgraph()->common()->NumberConstant(value));
-  }
-
-  Node* SmiConstant(Tagged_t value) {
-    Address tagged_value = Internals::IntegralToSmi(static_cast<int>(value));
-    return kTaggedSize == kInt32Size
-               ? Int32Constant(static_cast<int32_t>(tagged_value))
-               : Int64Constant(static_cast<int64_t>(tagged_value));
   }
 
   // Numeric conversions
@@ -82,12 +73,6 @@ class WasmGraphAssembler : public GraphAssembler {
     return LoadFromObject(type, base, IntPtrConstant(offset));
   }
 
-  Node* LoadImmutableProtectedPointerFromObject(Node* object, Node* offset);
-  Node* LoadImmutableProtectedPointerFromObject(Node* object, int offset) {
-    return LoadImmutableProtectedPointerFromObject(object,
-                                                   IntPtrConstant(offset));
-  }
-
   Node* LoadImmutableFromObject(MachineType type, Node* base, Node* offset);
 
   Node* LoadImmutableFromObject(MachineType type, Node* base, int offset) {
@@ -106,22 +91,6 @@ class WasmGraphAssembler : public GraphAssembler {
   Node* InitializeImmutableInObject(ObjectAccess access, Node* base,
                                     Node* offset, Node* value);
 
-  Node* InitializeImmutableInObject(ObjectAccess access, Node* base, int offset,
-                                    Node* value) {
-    return InitializeImmutableInObject(access, base, IntPtrConstant(offset),
-                                       value);
-  }
-
-  Node* BuildDecodeSandboxedExternalPointer(Node* handle,
-                                            ExternalPointerTagRange tag_range,
-                                            Node* isolate_root);
-  Node* BuildLoadExternalPointerFromObject(Node* object, int offset,
-                                           ExternalPointerTagRange tag_range,
-                                           Node* isolate_root);
-
-  Node* LoadTrustedPointerFromObject(Node* object, int offset,
-                                     TrustedPointerTagRange tag);
-
   Node* IsSmi(Node* object);
 
   // Maps and their contents.
@@ -131,12 +100,6 @@ class WasmGraphAssembler : public GraphAssembler {
   Node* LoadInstanceType(Node* map);
 
   Node* LoadWasmTypeInfo(Node* map);
-
-  // Functions, SharedFunctionInfos, FunctionData.
-
-  Node* LoadSharedFunctionInfo(Node* js_function);
-
-  Node* LoadFunctionDataFromJSFunction(Node* js_function);
 
   // WasmGC objects.
 
@@ -152,8 +115,6 @@ class WasmGraphAssembler : public GraphAssembler {
   Node* Null(wasm::ValueType type);
 
   Node* IsNull(Node* object, wasm::ValueType type);
-
-  Node* IsNotNull(Node* object, wasm::ValueType type);
 
   Node* AssertNotNull(Node* object, wasm::ValueType type, TrapId trap_id);
 
@@ -201,7 +162,6 @@ class WasmGraphAssembler : public GraphAssembler {
 
  private:
   SimplifiedOperatorBuilder simplified_;
-  CommonOperatorBuilder common_;
 };
 
 }  // namespace compiler

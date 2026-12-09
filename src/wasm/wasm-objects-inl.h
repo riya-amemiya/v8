@@ -384,14 +384,13 @@ WTI_PROTECTED_POINTER_ACCESSORS(dispatch_tables, ProtectedFixedArray,
 WTI_PROTECTED_POINTER_ACCESSORS(dispatch_table_for_imports,
                                 WasmDispatchTableForImports,
                                 kProtectedDispatchTableForImportsOffset)
-WTI_PROTECTED_POINTER_ACCESSORS(tags_table, TrustedFixedArray,
-                                kProtectedTagsTableOffset)
 #if V8_ENABLE_DRUMBRAKE
 WTI_PROTECTED_POINTER_ACCESSORS(interpreter_handle,
                                 TrustedManaged<wasm::InterpreterHandle>,
                                 kProtectedInterpreterHandleOffset)
 #endif  // V8_ENABLE_DRUMBRAKE
 #undef WTI_PROTECTED_POINTER_ACCESSORS
+WTI_OPTIONAL_TAGGED_ACCESSORS(tags_table, Tagged<FixedArray>, kTagsTableOffset)
 WTI_TAGGED_ACCESSORS(func_refs, Tagged<FixedArray>, kFuncRefsOffset)
 WTI_TAGGED_ACCESSORS(managed_object_maps, Tagged<FixedArray>,
                      kManagedObjectMapsOffset)
@@ -966,11 +965,11 @@ void WasmTypeInfo::set_canonical_type(uint32_t value) {
   canonical_type_ = value;
 }
 
-uint32_t WasmTypeInfo::canonical_element_type() const {
-  return canonical_element_type_;
+uint32_t WasmTypeInfo::element_type_or_tagged_field_mask() const {
+  return element_type_or_tagged_field_mask_;
 }
-void WasmTypeInfo::set_canonical_element_type(uint32_t value) {
-  canonical_element_type_ = value;
+void WasmTypeInfo::set_element_type_or_tagged_field_mask(uint32_t value) {
+  element_type_or_tagged_field_mask_ = value;
 }
 
 int WasmTypeInfo::supertypes_length() const {
@@ -1003,7 +1002,14 @@ wasm::CanonicalTypeIndex WasmTypeInfo::type_index() const {
 }
 
 wasm::CanonicalValueType WasmTypeInfo::element_type() const {
-  return wasm::CanonicalValueType::FromRawBitField(canonical_element_type());
+  DCHECK_EQ(type().ref_type_kind(), wasm::RefTypeKind::kArray);
+  return wasm::CanonicalValueType::FromRawBitField(
+      element_type_or_tagged_field_mask());
+}
+
+uint32_t WasmTypeInfo::struct_tagged_field_mask() const {
+  DCHECK_EQ(type().ref_type_kind(), wasm::RefTypeKind::kStruct);
+  return element_type_or_tagged_field_mask();
 }
 
 // WasmContinuationObject
@@ -1318,8 +1324,34 @@ int WasmStruct::DecodeInstanceSizeFromMap(Tagged<Map> map) {
          (map->WasmByte1() << kObjectAlignmentBits);
 }
 
+// static
+int WasmStruct::MapInstanceSize(int instance_size) {
+  DCHECK_GT(instance_size, 0);
+  DCHECK(IsAligned(instance_size, kTaggedSize));
+  return instance_size <= JSObject::kMaxInstanceSize ? instance_size
+                                                     : kVariableSizeSentinel;
+}
+
 int WasmStruct::GcSafeSize(Tagged<Map> map) {
+  int instance_size = map->instance_size();
+  if (V8_LIKELY(instance_size != kVariableSizeSentinel)) {
+    return instance_size;
+  }
   return DecodeInstanceSizeFromMap(map);
+}
+
+Tagged<WasmTypeInfo> WasmStruct::GcSafeTypeInfo(Tagged<Map> map) {
+  DCHECK(map->instance_type() == WASM_STRUCT_TYPE ||
+         map->instance_type() == WASM_CUSTOM_MAP_TYPE);
+  Tagged<HeapObject> raw = Cast<HeapObject>(map->constructor_or_back_pointer());
+  // The {WasmTypeInfo} might be in the middle of being moved, which is why we
+  // can't read its map for a checked cast. But we can rely on its primitive
+  // fields being intact in the old location.
+  return UncheckedCast<WasmTypeInfo>(raw);
+}
+
+uint32_t WasmStruct::GcSafeTaggedFieldMask(Tagged<Map> map) {
+  return GcSafeTypeInfo(map)->struct_tagged_field_mask();
 }
 
 Address WasmStruct::RawFieldAddress(int raw_offset) {

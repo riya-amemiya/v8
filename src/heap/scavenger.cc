@@ -474,18 +474,27 @@ class ScavengerObjectVisitorBase : public NewSpaceVisitor<ConcreteVisitor> {
   V8_INLINE static constexpr bool UsePrecomputedObjectSize() { return true; }
 
   V8_INLINE void VisitPointers(Tagged<HeapObject> host, ObjectSlot start,
-                               ObjectSlot end) override {
+                               ObjectSlot end) final {
     return VisitPointersImpl(host, start, end);
   }
 
   V8_INLINE void VisitPointers(Tagged<HeapObject> host, MaybeObjectSlot start,
-                               MaybeObjectSlot end) override {
+                               MaybeObjectSlot end) final {
     return VisitPointersImpl(host, start, end);
+  }
+
+  V8_INLINE void VisitPointer(Tagged<HeapObject> host, ObjectSlot p) final {
+    VisitPointersImpl(host, p, p + 1);
+  }
+
+  V8_INLINE void VisitPointer(Tagged<HeapObject> host,
+                              MaybeObjectSlot p) final {
+    VisitPointersImpl(host, p, p + 1);
   }
 
   V8_INLINE void VisitCustomWeakPointers(Tagged<HeapObject> host,
                                          ObjectSlot start,
-                                         ObjectSlot end) override {
+                                         ObjectSlot end) final {
     if (scavenger_->ShouldHandleWeakObjectsWeakly()) {
       DCHECK(IsJSWeakRef(host) || IsWeakCell(host) ||
              IsJSFinalizationRegistry(host));
@@ -495,8 +504,13 @@ class ScavengerObjectVisitorBase : public NewSpaceVisitor<ConcreteVisitor> {
     VisitPointersImpl(host, start, end);
   }
 
+  V8_INLINE void VisitCustomWeakPointer(Tagged<HeapObject> host,
+                                        ObjectSlot p) final {
+    VisitCustomWeakPointers(host, p, p + 1);
+  }
+
   V8_INLINE void VisitExternalPointer(Tagged<HeapObject> host,
-                                      ExternalPointerSlot slot) override {
+                                      ExternalPointerSlot slot) final {
 #ifdef V8_COMPRESS_POINTERS
     DCHECK(!slot.tag_range().IsEmpty());
     DCHECK(!IsSharedExternalPointerType(slot.tag_range()));
@@ -964,30 +978,25 @@ class YoungGenerationConservativeStackVisitor
       : ConservativeStackVisitorBase(isolate, root_visitor), isolate_(isolate) {
     DCHECK_NE(isolate->heap()->ConservativeStackScanningModeForMinorGC(),
               Heap::StackScanMode::kNone);
-    DCHECK(!v8_flags.minor_ms);
-    DCHECK(std::all_of(
-        isolate_->heap()->semi_space_new_space()->to_space().begin(),
-        isolate_->heap()->semi_space_new_space()->to_space().end(),
-        [](const NormalPage* page) {
-          return page->marking_bitmap()->IsClean();
-        }));
-    DCHECK(std::all_of(
-        isolate_->heap()->semi_space_new_space()->from_space().begin(),
-        isolate_->heap()->semi_space_new_space()->from_space().end(),
-        [](const NormalPage* page) {
-          return page->marking_bitmap()->IsClean();
-        }));
+    DCHECK(std::all_of(isolate_->heap()->new_space()->to_space().begin(),
+                       isolate_->heap()->new_space()->to_space().end(),
+                       [](const NormalPage* page) {
+                         return page->marking_bitmap()->IsClean();
+                       }));
+    DCHECK(std::all_of(isolate_->heap()->new_space()->from_space().begin(),
+                       isolate_->heap()->new_space()->from_space().end(),
+                       [](const NormalPage* page) {
+                         return page->marking_bitmap()->IsClean();
+                       }));
   }
 
   ~YoungGenerationConservativeStackVisitor() {
-    DCHECK(std::all_of(
-        isolate_->heap()->semi_space_new_space()->to_space().begin(),
-        isolate_->heap()->semi_space_new_space()->to_space().end(),
-        [](const NormalPage* page) {
-          return page->marking_bitmap()->IsClean();
-        }));
-    for (NormalPage* page :
-         isolate_->heap()->semi_space_new_space()->from_space()) {
+    DCHECK(std::all_of(isolate_->heap()->new_space()->to_space().begin(),
+                       isolate_->heap()->new_space()->to_space().end(),
+                       [](const NormalPage* page) {
+                         return page->marking_bitmap()->IsClean();
+                       }));
+    for (NormalPage* page : isolate_->heap()->new_space()->from_space()) {
       page->marking_bitmap()->Clear<AccessMode::NON_ATOMIC>();
     }
   }
@@ -1091,7 +1100,7 @@ class ObjectPinningVisitorBase : public RootVisitor {
       metadata->set_is_quarantined(true);
       if (v8_flags.scavenger_promote_quarantined_pages &&
           (scavenger_.promote_all_young_objects() ||
-           heap_->semi_space_new_space()->ShouldPageBePromoted(chunk))) {
+           heap_->new_space()->ShouldPageBePromoted(chunk))) {
         metadata->set_will_be_promoted(true);
       }
     }
@@ -1220,7 +1229,7 @@ void PinObjectsPrecise(Heap* heap, Scavenger& scavenger,
   heap->IterateRootsForPrecisePinning(&left_trim_visitor);
 }
 
-void RestorePinnedObjects(SemiSpaceNewSpace& new_space,
+void RestorePinnedObjects(NewSpace& new_space,
                           const PinnedObjects& pinned_objects) {
   // Restore the maps of quarantined objects. We use the iteration over
   // quarantined objects to split them based on pages. This will be used below
@@ -1243,7 +1252,7 @@ void RestorePinnedObjects(SemiSpaceNewSpace& new_space,
   new_space.SetQuarantinedSize(quarantined_objects_size);
 }
 
-void QuarantinePinnedPages(SemiSpaceNewSpace& new_space) {
+void QuarantinePinnedPages(NewSpace& new_space) {
   NormalPage* next_page = new_space.from_space().first_page();
   while (next_page) {
     NormalPage* current_page = next_page;
@@ -1574,10 +1583,7 @@ int NumberOfScavengeTasks(Heap* heap) {
     return 1;
   }
   const int num_scavenge_tasks =
-      static_cast<int>(
-          SemiSpaceNewSpace::From(heap->new_space())->TotalCapacity()) /
-          MB +
-      1;
+      static_cast<int>(heap->new_space()->TotalCapacity()) / MB + 1;
   static int num_cores = V8::GetCurrentPlatform()->NumberOfWorkerThreads() + 1;
   int tasks = std::max(
       1, std::min({num_scavenge_tasks, kMaxScavengerTasks, num_cores}));
@@ -1622,7 +1628,7 @@ void ScavengerCollector::CollectGarbage() {
   DCHECK(!quarantined_page_sweeper_->IsSweeping());
   DCHECK(!heap_->array_buffer_sweeper()->sweeping_in_progress());
 
-  SemiSpaceNewSpace* new_space = SemiSpaceNewSpace::From(heap_->new_space());
+  NewSpace* new_space = heap_->new_space();
   new_space->GarbageCollectionPrologue();
   new_space->SwapSemiSpaces();
 
@@ -1813,7 +1819,7 @@ void ScavengerCollector::CollectGarbage() {
 #ifdef V8_COMPRESS_POINTERS
     // Sweep the external pointer table.
     DCHECK(heap_->concurrent_marking()->IsStopped());
-    DCHECK(!heap_->incremental_marking()->IsMajorMarking());
+    DCHECK(!heap_->incremental_marking()->IsMarking());
     isolate->external_pointer_table().Sweep(
         heap_->young_external_pointer_space(), isolate->counters());
 #endif  // V8_COMPRESS_POINTERS
@@ -2085,7 +2091,7 @@ bool Scavenger::ShouldBePromoted(Address object_address) {
     return v8_flags.scavenger_chaos_mode_threshold >
            static_cast<unsigned int>(rng_->NextInt(100));
   }
-  return heap_->semi_space_new_space()->ShouldBePromoted(object_address);
+  return heap_->new_space()->ShouldBePromoted(object_address);
 }
 
 namespace {

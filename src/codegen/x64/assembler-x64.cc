@@ -38,6 +38,9 @@ bool UseApxCmovcc() {
 bool UseApxCcmp() {
   return v8_flags.enable_apx_f_ccmp && CpuFeatures::IsSupported(APX_F);
 }
+bool UseApxEgpr() {
+  return v8_flags.enable_apx_f_egpr && CpuFeatures::IsSupported(APX_F);
+}
 #endif
 
 #ifdef V8_ENABLE_AVX10_1
@@ -3663,6 +3666,14 @@ void Assembler::vextractf128(XMMRegister dst, YMMRegister src, uint8_t imm8) {
   emit(0x19);
   emit_sse_operand(src, dst);
   emit(imm8);
+}
+
+void Assembler::vzeroupper() {
+  DCHECK(IsEnabled(AVX));
+  EnsureSpace ensure_space(this);
+  emit_vex2_byte0();
+  emit_vex2_byte1(xmm0, xmm0, kL128, kNoPrefix);
+  emit(0x77);
 }
 
 template <typename Reg1, typename Reg2, typename Op>

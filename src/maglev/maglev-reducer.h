@@ -113,6 +113,36 @@ enum class BranchResult {
   kAbort,
 };
 
+// Reduces ToBoolean(x) when {type} is non-empty and consists solely of
+// null/undefined (always falsy) and/or detectable JSReceivers (always truthy),
+// invoking the matching callback and returning true.
+template <typename OnConst, typename OnNotRoot, typename OnNotNullOrUndefined>
+inline bool TryFoldToBooleanForNodeType(
+    NodeType type, OnConst&& on_const, OnNotRoot&& on_not_root,
+    OnNotNullOrUndefined&& on_not_null_or_undefined) {
+  DCHECK(!IsEmptyNodeType(type));
+  if (NodeTypeIsNullOrUndefined(type)) {
+    on_const(false);
+    return true;
+  }
+  if (!NodeTypeIs(type, UnionType(NodeType::kDetectableJSReceiver,
+                                  NodeType::kNullOrUndefined))) {
+    return false;
+  }
+  bool maybe_null = NodeTypeCanBe(type, NodeType::kNull);
+  bool maybe_undefined = NodeTypeCanBe(type, NodeType::kUndefined);
+  if (maybe_null && maybe_undefined) {
+    on_not_null_or_undefined();
+  } else if (maybe_null) {
+    on_not_root(RootIndex::kNullValue);
+  } else if (maybe_undefined) {
+    on_not_root(RootIndex::kUndefinedValue);
+  } else {
+    on_const(true);
+  }
+  return true;
+}
+
 class V8_NODISCARD MaybeReduceResult {
  public:
   enum Kind {
@@ -1355,6 +1385,7 @@ class MaglevReducer {
   V(NumberIsFinite)                            \
   V(NumberIsInteger)                           \
   V(NumberIsNaN)                               \
+  V(NumberIsSafeInteger)                       \
   V(ObjectIs)                                  \
   V(ObjectPrototypeIsPrototypeOf)              \
   V(PromisePrototypeCatch)                     \
@@ -1794,6 +1825,7 @@ class MaglevReducer {
   MaybeReduceResult TryFoldFloat64Min(ValueNode* left, ValueNode* right);
   MaybeReduceResult TryFoldFloat64Max(ValueNode* left, ValueNode* right);
 
+  MaybeReduceResult TryFoldFloat64RoundToFloat32(ValueNode* input);
   MaybeReduceResult TryFoldFloat64Ieee754Unary(
       Float64Ieee754Unary::Ieee754Function ieee_function, ValueNode* input);
   MaybeReduceResult TryFoldFloat64Ieee754Binary(
@@ -1865,6 +1897,12 @@ class MaglevReducer {
     ReduceResult result = RecordType(node, type, old);
     CHECK(result.IsDoneWithoutAbort());
   }
+
+  // Records `type` and an optional stable JSReceiver map on `value` (emitting
+  // AssumeType/AssumeMap for Turbolev), or aborts on a contradiction.
+  ReduceResult RecordTypeAndStableMap(
+      ValueNode* value, NodeType type,
+      compiler::OptionalMapRef stable_field_map);
 
   bool IsEmptyNodeType(NodeType type) {
     return v8::internal::maglev::IsEmptyNodeType(type);

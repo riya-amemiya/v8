@@ -617,7 +617,7 @@ V8_OBJECT class V8_EXPORT_PRIVATE WasmTrustedInstanceData
   DECL_PROTECTED_POINTER_ACCESSORS(dispatch_table0, WasmDispatchTable)
   DECL_PROTECTED_POINTER_ACCESSORS(dispatch_tables, ProtectedFixedArray)
   inline Tagged<WasmDispatchTable> dispatch_table(uint32_t i) const;
-  DECL_PROTECTED_POINTER_ACCESSORS(tags_table, TrustedFixedArray)
+  DECL_OPTIONAL_ACCESSORS(tags_table, Tagged<FixedArray>)
   DECL_ACCESSORS(func_refs, Tagged<FixedArray>)
   DECL_ACCESSORS(managed_object_maps, Tagged<FixedArray>)
   DECL_ACCESSORS(feedback_vectors, Tagged<FixedArray>)
@@ -693,7 +693,7 @@ V8_OBJECT class V8_EXPORT_PRIVATE WasmTrustedInstanceData
   IF_WASM_DRUMBRAKE(V, kProtectedInterpreterHandleOffset, kTaggedSize)    \
   V(kTablesOffset, kTaggedSize)                                           \
   V(kProtectedDispatchTablesOffset, kTaggedSize)                          \
-  V(kProtectedTagsTableOffset, kTaggedSize)                               \
+  V(kTagsTableOffset, kTaggedSize)                                        \
   V(kFuncRefsOffset, kTaggedSize)                                         \
   V(kManagedObjectMapsOffset, kTaggedSize)                                \
   V(kFeedbackVectorsOffset, kTaggedSize)                                  \
@@ -727,6 +727,7 @@ V8_OBJECT class V8_EXPORT_PRIVATE WasmTrustedInstanceData
   V(kImportedMutableGlobalsBuffersOffset, "imported_mutable_globals_buffers") \
   V(kImportedMutableGlobalsOffsetsOffset, "imported_mutable_globals_offsets") \
   V(kTablesOffset, "tables")                                                  \
+  V(kTagsTableOffset, "tags_table")                                           \
   V(kFuncRefsOffset, "func_refs")                                             \
   V(kManagedObjectMapsOffset, "managed_object_maps")                          \
   V(kFeedbackVectorsOffset, "feedback_vectors")                               \
@@ -741,7 +742,6 @@ V8_OBJECT class V8_EXPORT_PRIVATE WasmTrustedInstanceData
   V(kProtectedDispatchTable0Offset, "dispatch_table0")                         \
   V(kProtectedDispatchTablesOffset, "dispatch_tables")                         \
   V(kProtectedDispatchTableForImportsOffset, "dispatch_table_for_imports")     \
-  V(kProtectedTagsTableOffset, "tags_table")                                   \
   IF_WASM_DRUMBRAKE(V, kProtectedInterpreterHandleOffset,                      \
                     "interpreter_handle")                                      \
   V(kProtectedManagedNativeModuleOffset, "managed_native_module")
@@ -1669,8 +1669,8 @@ class WasmScript : public AllStatic {
   // Return an empty handle if no breakpoint is hit at that location, or a
   // FixedArray with all hit breakpoint objects.
   static MaybeDirectHandle<FixedArray> CheckBreakPoints(
-      Isolate*, DirectHandle<Script>, int position,
-      StackFrameId stack_frame_id);
+      Isolate*, DirectHandle<Script>, int position, StackFrameId stack_frame_id,
+      bool* has_break_points = nullptr);
 
  private:
   // Helper functions that update the breakpoint info list.
@@ -1707,8 +1707,8 @@ V8_OBJECT class WasmTypeInfo : public HeapObject {
   inline uint32_t canonical_type() const;
   inline void set_canonical_type(uint32_t value);
 
-  inline uint32_t canonical_element_type() const;
-  inline void set_canonical_element_type(uint32_t value);
+  inline uint32_t element_type_or_tagged_field_mask() const;
+  inline void set_element_type_or_tagged_field_mask(uint32_t value);
 
   inline int supertypes_length() const;
   inline void set_supertypes_length(int value);
@@ -1720,6 +1720,16 @@ V8_OBJECT class WasmTypeInfo : public HeapObject {
   inline wasm::CanonicalValueType type() const;
   inline wasm::CanonicalTypeIndex type_index() const;
   inline wasm::CanonicalValueType element_type() const;  // Only for WasmArrays.
+  // Only for WasmStruct / WasmCustomMap.
+  inline uint32_t struct_tagged_field_mask() const;
+
+  // For WasmStruct / WasmCustomMap maps, {element_type_or_tagged_field_mask_}
+  // encodes a 31-bit bitmask of tagged-sized payload slots (offset = slot *
+  // kTaggedSize after kHeaderSize) holding references so GC scanning avoids
+  // off-heap TypeCanonicalizer::LookupStruct. Bit 31 marks overflow (a tagged
+  // field at slot >= 31).
+  static constexpr uint32_t kMaxFastStructTaggedSlots = 31;
+  static constexpr uint32_t kStructTaggedFieldMaskOverflow = 1u << 31;
 
   DECL_PRINTER(WasmTypeInfo)
   DECL_VERIFIER(WasmTypeInfo)
@@ -1733,7 +1743,7 @@ V8_OBJECT class WasmTypeInfo : public HeapObject {
   static const int kHeaderSize;
 
   uint32_t canonical_type_;
-  uint32_t canonical_element_type_;
+  uint32_t element_type_or_tagged_field_mask_;
   V8_TQ_CONST TaggedMember<Smi> supertypes_length_;
   V8_TQ_TAIL_LENGTH(supertypes_length);
   FLEXIBLE_ARRAY_MEMBER(TaggedMember<Object>, supertypes);
@@ -1772,12 +1782,20 @@ V8_OBJECT class WasmStruct : public WasmObject {
 
  public:
   static const wasm::CanonicalStructType* GcSafeType(Tagged<Map> map);
+  static inline Tagged<WasmTypeInfo> GcSafeTypeInfo(Tagged<Map> map);
+  static inline uint32_t GcSafeTaggedFieldMask(Tagged<Map> map);
+  static uint32_t ComputeTaggedFieldMask(const wasm::CanonicalStructType* type,
+                                         InstanceType instance_type);
   static inline int Size(const wasm::StructType* type);
   static inline int Size(const wasm::CanonicalStructType* type);
   static inline int GcSafeSize(Tagged<Map> map);
   static inline void EncodeInstanceSizeInMap(int instance_size,
                                              Tagged<Map> map);
   static inline int DecodeInstanceSizeFromMap(Tagged<Map> map);
+  // Returns {instance_size} when it fits directly in
+  // {Map::instance_size_in_words_} (<= JSObject::kMaxInstanceSize, i.e., 255
+  // words), or {kVariableSizeSentinel} otherwise.
+  static inline int MapInstanceSize(int instance_size);
 
   // Useful for both WasmStruct and WasmCustomMap; {type} distinguishes.
   static inline int FieldOffset(const wasm::StructType* type, int field_index);

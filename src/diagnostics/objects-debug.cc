@@ -533,7 +533,7 @@ void VerifyJSObjectElements(Isolate* isolate, Tagged<JSObject> object) {
   CHECK(!IsByteArray(object->elements()));
 
   if (object->HasDoubleElements()) {
-    if (object->elements()->ulength().value() > 0) {
+    if (object->elements()->length().value() > 0) {
       CHECK(IsFixedDoubleArray(object->elements()));
     }
     return;
@@ -545,7 +545,7 @@ void VerifyJSObjectElements(Isolate* isolate, Tagged<JSObject> object) {
   }
 
   Tagged<FixedArray> elements = Cast<FixedArray>(object->elements());
-  uint32_t elements_len = elements->ulength().value();
+  const uint32_t elements_len = elements->length().value();
   if (object->HasSmiElements()) {
     // We might have a partially initialized backing store, in which case we
     // allow the hole + smi values.
@@ -675,7 +675,7 @@ void JSObject::JSObjectVerify(Isolate* isolate) {
       Tagged<FixedArray> keys = enum_cache->keys();
       Tagged<FixedArray> indices = enum_cache->indices();
       CHECK_LE(static_cast<uint32_t>(map()->EnumLength()),
-               keys->ulength().value());
+               keys->length().value());
       CHECK_IMPLIES(indices != ReadOnlyRoots(isolate).empty_fixed_array(),
                     keys->length() == indices->length());
     }
@@ -854,6 +854,15 @@ void Map::MapVerify(Isolate* isolate) {
       CHECK_EQ(immediate_supertype_map(),
                wasm_type_info()->supertypes(subtyping_depth));
     }
+    if (instance_type() == WASM_STRUCT_TYPE ||
+        instance_type() == WASM_CUSTOM_MAP_TYPE) {
+      CHECK_EQ(instance_size(),
+               WasmStruct::MapInstanceSize(
+                   WasmStruct::DecodeInstanceSizeFromMap(this)));
+      CHECK_EQ(WasmStruct::GcSafeTaggedFieldMask(this),
+               WasmStruct::ComputeTaggedFieldMask(WasmStruct::GcSafeType(this),
+                                                  instance_type()));
+    }
     // For the time being, installing prototypes requires the "js interop" flag,
     // not just "custom descriptors".
     CHECK_IMPLIES(!IsNull(prototype()), v8_flags.wasm_js_interop);
@@ -934,7 +943,7 @@ void FixedArrayBase::FixedArrayBaseVerify(Isolate* isolate) {
 void FixedArray::FixedArrayVerify(Isolate* isolate) {
   CHECK_LE(length_, FixedArray::kMaxLength);
 
-  uint32_t len = ulength().value();
+  const uint32_t len = length().value();
   for (uint32_t i = 0; i < len; ++i) {
     Object::VerifyPointer(isolate, get(i));
   }
@@ -949,7 +958,7 @@ void TrustedFixedArray::TrustedFixedArrayVerify(Isolate* isolate) {
   TrustedObjectVerify(isolate);
   CHECK_LE(length_, TrustedFixedArray::kMaxLength);
 
-  uint32_t len = ulength().value();
+  const uint32_t len = length().value();
   for (uint32_t i = 0; i < len; ++i) {
     Object::VerifyPointer(isolate, get(i));
   }
@@ -960,7 +969,7 @@ void ProtectedFixedArray::ProtectedFixedArrayVerify(Isolate* isolate) {
 
   CHECK_LE(length_, ProtectedFixedArray::kMaxLength);
 
-  uint32_t len = ulength().value();
+  const uint32_t len = length().value();
   for (uint32_t i = 0; i < len; ++i) {
     Tagged<Object> element = get(i);
     CHECK(IsSmi(element) || IsTrustedObject(element));
@@ -1002,7 +1011,7 @@ void FeedbackCell::FeedbackCellVerify(Isolate* isolate) {
 void ClosureFeedbackCellArray::ClosureFeedbackCellArrayVerify(
     Isolate* isolate) {
   CHECK_LE(length_, kMaxCapacity);
-  uint32_t len = ulength().value();
+  const uint32_t len = length().value();
   for (uint32_t i = 0; i < len; ++i) {
     Object::VerifyPointer(isolate, get(i));
   }
@@ -1028,7 +1037,7 @@ void FeedbackVector::FeedbackVectorVerify(Isolate* isolate) {
 
 void WeakFixedArray::WeakFixedArrayVerify(Isolate* isolate) {
   CHECK_LE(length_, kMaxCapacity);
-  uint32_t len = ulength().value();
+  const uint32_t len = length().value();
   for (uint32_t i = 0; i < len; ++i) {
     Object::VerifyMaybeObjectPointer(isolate, get(i));
   }
@@ -1037,7 +1046,7 @@ void WeakFixedArray::WeakFixedArrayVerify(Isolate* isolate) {
 void WeakHomomorphicFixedArray::WeakHomomorphicFixedArrayVerify(
     Isolate* isolate) {
   CHECK_LE(length_, kMaxCapacity);
-  uint32_t len = ulength().value();
+  const uint32_t len = length().value();
   for (uint32_t i = 0; i < len; ++i) {
     Object::VerifyMaybeObjectPointer(isolate, get(i));
   }
@@ -1045,7 +1054,7 @@ void WeakHomomorphicFixedArray::WeakHomomorphicFixedArrayVerify(
 
 void TrustedWeakFixedArray::TrustedWeakFixedArrayVerify(Isolate* isolate) {
   CHECK_LE(length_, kMaxCapacity);
-  uint32_t len = ulength().value();
+  const uint32_t len = length().value();
   for (uint32_t i = 0; i < len; ++i) {
     Object::VerifyMaybeObjectPointer(isolate, get(i));
   }
@@ -1054,7 +1063,7 @@ void TrustedWeakFixedArray::TrustedWeakFixedArrayVerify(Isolate* isolate) {
 void ProtectedWeakFixedArray::ProtectedWeakFixedArrayVerify(Isolate* isolate) {
   TrustedObjectVerify(isolate);
   CHECK_LE(length_, kMaxCapacity);
-  uint32_t len = ulength().value();
+  const uint32_t len = length().value();
   for (uint32_t i = 0; i < len; ++i) {
     Tagged<UnionOf<MaybeWeak<TrustedObject>, Smi>> p = get(i);
     Tagged<HeapObject> heap_object;
@@ -1085,7 +1094,7 @@ void ScriptContextTable::ScriptContextTableVerify(Isolate* isolate) {
 
 void ArrayList::ArrayListVerify(Isolate* isolate) {
   CHECK_LE(capacity_, kMaxCapacity);
-  const uint32_t len = ulength().value();
+  const uint32_t len = length().value();
   const uint32_t cap = capacity().value();
   CHECK_LE(len, cap);
   CHECK_IMPLIES(cap == 0, this == ReadOnlyRoots(isolate).empty_array_list());
@@ -1200,7 +1209,7 @@ void TrustedByteArray::TrustedByteArrayVerify(Isolate* isolate) {
 }
 
 void FixedDoubleArray::FixedDoubleArrayVerify(Isolate* isolate) {
-  uint32_t len = ulength().value();
+  const uint32_t len = length().value();
   for (uint32_t i = 0; i < len; ++i) {
     if (!is_the_hole(i)
 #ifdef V8_ENABLE_UNDEFINED_DOUBLE
@@ -1361,7 +1370,7 @@ void DescriptorArray::DescriptorArrayVerify(Isolate* isolate) {
 void TransitionArray::TransitionArrayVerify(Isolate* isolate) {
   WeakFixedArrayVerify(isolate);
   CHECK_LE(static_cast<uint32_t>(LengthFor(number_of_transitions())),
-           ulength().value());
+           length().value());
 
   ReadOnlyRoots roots(isolate);
   Tagged<Map> owner;
@@ -1435,8 +1444,8 @@ void SloppyArgumentsElementsVerify(Isolate* isolate,
   bool is_fast = kind == FAST_SLOPPY_ARGUMENTS_ELEMENTS;
   Tagged<Context> context_object = elements->context();
   Tagged<FixedArray> arg_elements = elements->arguments();
-  const uint32_t elements_len = elements->ulength().value();
-  const uint32_t arg_elements_len = arg_elements->ulength().value();
+  const uint32_t elements_len = elements->length().value();
+  const uint32_t arg_elements_len = arg_elements->length().value();
   if (arg_elements_len == 0) {
     CHECK(arg_elements == ReadOnlyRoots(isolate).empty_fixed_array());
     return;
@@ -1855,7 +1864,7 @@ void JSGlobalProxy::JSGlobalProxyVerify(Isolate* isolate) {
   CHECK(Is<JSGlobalProxy>(this));
   CHECK(map()->is_access_check_needed());
   // Make sure that this object has no properties, elements.
-  CHECK_EQ(0, Cast<FixedArray>(elements())->ulength().value());
+  CHECK_EQ(0, Cast<FixedArray>(elements())->length().value());
 }
 
 void JSGlobalObject::JSGlobalObjectVerify(Isolate* isolate) {
@@ -1863,7 +1872,7 @@ void JSGlobalObject::JSGlobalObjectVerify(Isolate* isolate) {
   CHECK(IsJSGlobalObject(self));
   // Do not check the dummy global object for the builtins.
   if (global_dictionary(kAcquireLoad)->NumberOfElements() == 0 &&
-      elements()->ulength().value() == 0) {
+      elements()->length().value() == 0) {
     return;
   }
   Cast<JSObject>(self)->JSObjectVerify(isolate);
@@ -2105,7 +2114,7 @@ void JSArray::JSArrayVerify(Isolate* isolate) {
   if (!self->ElementsAreSafeToExamine()) return;
   if (IsUndefined(elements())) return;
   CHECK(IsFixedArray(elements()) || IsFixedDoubleArray(elements()));
-  uint32_t elements_len = elements()->ulength().value();
+  const uint32_t elements_len = elements()->length().value();
   if (elements_len == 0) {
     CHECK_EQ(elements(), ReadOnlyRoots(isolate).empty_fixed_array());
   }
@@ -3087,7 +3096,7 @@ void ModuleRequest::ModuleRequestVerify(Isolate* isolate) {
   CHECK(Is<ModuleRequest>(this));
   Object::VerifyPointer(isolate, specifier());
   Object::VerifyPointer(isolate, import_attributes());
-  uint32_t import_attributes_len = import_attributes()->ulength().value();
+  const uint32_t import_attributes_len = import_attributes()->length().value();
   CHECK_EQ(0, import_attributes_len % ModuleRequest::kAttributeEntrySize);
 
   for (uint32_t i = 0; i < import_attributes_len;
@@ -3140,7 +3149,7 @@ void SourceTextModule::SourceTextModuleVerify(Isolate* isolate) {
 }
 
 void SyntheticModule::SyntheticModuleVerify(Isolate* isolate) {
-  uint32_t export_names_len = export_names()->ulength().value();
+  const uint32_t export_names_len = export_names()->length().value();
   for (uint32_t i = 0; i < export_names_len; i++) {
     CHECK(IsString(export_names()->get(i)));
   }
@@ -3288,7 +3297,7 @@ void WasmTrustedInstanceData::WasmTrustedInstanceDataVerify(Isolate* isolate) {
     VerifyProtectedPointerField(isolate, offset);
   }
 
-  uint32_t num_dispatch_tables = dispatch_tables()->ulength().value();
+  const uint32_t num_dispatch_tables = dispatch_tables()->length().value();
   for (uint32_t i = 0; i < num_dispatch_tables; ++i) {
     Tagged<Object> table = dispatch_tables()->get(i);
     if (table == Smi::zero()) continue;
@@ -3301,13 +3310,13 @@ void WasmTrustedInstanceData::WasmTrustedInstanceDataVerify(Isolate* isolate) {
   // BackingStore kept alive in shared_memory_backing_stores.
   const wasm::WasmModule* mod = module();
   uint32_t num_memories = static_cast<uint32_t>(mod->memories.size());
-  CHECK_EQ(num_memories, memory_objects()->ulength().value());
+  CHECK_EQ(num_memories, memory_objects()->length().value());
   CHECK_EQ(2 * num_memories, memory_bases_and_sizes()->length().value());
   bool has_shared_memory = std::any_of(
       mod->memories.begin(), mod->memories.end(),
       [](const wasm::WasmMemory& mem) { return mem.is_shared.value(); });
   CHECK_EQ(has_shared_memory ? num_memories : 0,
-           shared_memory_backing_stores()->ulength().value());
+           shared_memory_backing_stores()->length().value());
   for (uint32_t i = 0; i < num_memories; ++i) {
     Address size_or_address = memory_bases_and_sizes()->get(2 * i + 1);
     // For non-shared memories, or shared memories that have not been attached
@@ -3346,9 +3355,9 @@ void WasmDispatchTable::WasmDispatchTableVerify(Isolate* isolate) {
   // Check invariants of the "uses" list (which are specific to
   // WasmDispatchTable, not inherent to any ProtectedWeakFixedArray).
   Tagged<ProtectedWeakFixedArray> uses = protected_uses();
-  if (uses->ulength().value() > 0) {
+  const uint32_t capacity = uses->length().value();
+  if (capacity > 0) {
     CHECK(IsSmi(uses->get(0)));
-    uint32_t capacity = uses->ulength().value();
     CHECK(capacity & 1);  // Capacity is odd: reserved slot + 2*num_entries.
     int used_length = Cast<Smi>(uses->get(0)).value();
     CHECK_GE(used_length, 0);
@@ -3754,7 +3763,7 @@ void ForInEnumeratorHolder::ForInEnumeratorHolderVerify(Isolate* isolate) {
   CHECK_GE(Smi::ToInt(elements_length()), 0);
   CHECK_GE(Smi::ToInt(cache_length()), Smi::ToInt(elements_length()));
   CHECK_LE(Smi::ToInt(cache_length()) - Smi::ToInt(elements_length()),
-           static_cast<int>(named_keys()->ulength().value()));
+           static_cast<int>(named_keys()->length().value()));
 }
 
 void AliasedArgumentsEntry::AliasedArgumentsEntryVerify(Isolate* isolate) {
@@ -3901,7 +3910,7 @@ void Script::ScriptVerify(Isolate* isolate) {
 #else   // V8_ENABLE_WEBASSEMBLY
   CHECK(CanHaveLineEnds());
 #endif  // V8_ENABLE_WEBASSEMBLY
-  uint32_t infos_len = infos()->ulength().value();
+  const uint32_t infos_len = infos()->length().value();
   for (uint32_t i = 0; i < infos_len; ++i) {
     Tagged<MaybeObject> maybe_object = infos()->get(i);
     Tagged<HeapObject> heap_object;
@@ -3915,7 +3924,7 @@ void Script::ScriptVerify(Isolate* isolate) {
 void NormalizedMapCache::NormalizedMapCacheVerify(Isolate* isolate) {
   Cast<WeakFixedArray>(this)->WeakFixedArrayVerify(isolate);
   if (v8_flags.enable_slow_asserts) {
-    uint32_t len = ulength().value();
+    const uint32_t len = length().value();
     for (uint32_t i = 0; i < len; i++) {
       Tagged<MaybeObject> e = WeakFixedArray::get(i);
       Tagged<HeapObject> heap_object;
@@ -4033,7 +4042,7 @@ void SloppyArgumentsElements::SloppyArgumentsElementsVerify(Isolate* isolate) {
     Object::VerifyPointer(isolate, o);
     CHECK(IsFixedArray(o));
   }
-  uint32_t len = ulength().value();
+  const uint32_t len = length().value();
   for (uint32_t i = 0; i < len; ++i) {
     auto o = mapped_entries(i, kRelaxedLoad);
     CHECK(IsSmi(o) || IsTheHole(o));
@@ -4125,7 +4134,7 @@ void JSObject::IncrementSpillStatistics(Isolate* isolate,
       info->number_of_objects_with_fast_elements_++;
       int holes = 0;
       Tagged<FixedArray> e = Cast<FixedArray>(elements());
-      uint32_t len = e->ulength().value();
+      const uint32_t len = e->length().value();
       for (uint32_t i = 0; i < len; i++) {
         if (IsTheHole(e->get(i))) holes++;
       }
@@ -4143,7 +4152,7 @@ void JSObject::IncrementSpillStatistics(Isolate* isolate,
         info->number_of_objects_with_fast_elements_++;
         Tagged<FixedArrayBase> e = Cast<FixedArrayBase>(elements());
         info->number_of_fast_used_elements_ +=
-            static_cast<int>(e->ulength().value());
+            static_cast<int>(e->length().value());
         break;
       }
     case DICTIONARY_ELEMENTS:

@@ -1350,23 +1350,35 @@ void InstructionSelector::VisitLoadLane(OpIndex node) {
 
 void InstructionSelector::VisitStoreLane(OpIndex node) {
   const Simd128LaneMemoryOp& store = Cast<Simd128LaneMemoryOp>(node);
-  InstructionCode opcode = kArm64StoreLane;
-  opcode |= LaneSizeField::encode(
-      LaneSizeFromBits(static_cast<uint8_t>(store.lane_size() * kBitsPerByte)));
+  InstructionCode opcode = 0;
   if (store.kind.with_trap_handler) {
     opcode |= AccessModeField::encode(kMemoryAccessTrapping);
   }
 
-  Arm64OperandGenerator g(this);
-  InstructionOperand addr = EmitAddBeforeLoadOrStore(this, node, &opcode);
-  InstructionOperand inputs[4] = {
-      g.UseRegister(store.value()),
-      g.UseImmediate(store.lane),
-      addr,
-      g.TempImmediate(0),
-  };
+  constexpr std::pair<ArchOpcode, ImmediateMode> kLaneStores[] = {
+      {kArm64StrVb, kLoadStoreImm8},
+      {kArm64StrVh, kLoadStoreImm16},
+      {kArm64StrVs, kLoadStoreImm32},
+      {kArm64StrVd, kLoadStoreImm64}};
+  const auto [store_opcode, immediate_mode] =
+      kLaneStores[static_cast<uint8_t>(store.lane_kind)];
 
-  Emit(opcode, 0, nullptr, 4, inputs);
+  Arm64OperandGenerator g(this);
+  if (store.lane == 0 && g.CanBeImmediate(store.index(), immediate_mode)) {
+    // Emit Str{B,H,S,D}.
+    opcode |= store_opcode;
+    opcode |= AddressingModeField::encode(kMode_MRI);
+    Emit(opcode, g.NoOutput(), g.UseRegister(store.value()),
+         g.UseRegister(store.base()), g.UseImmediate(store.index()));
+  } else {
+    // Emit st1.
+    opcode |= kArm64StoreLane;
+    opcode |= LaneSizeField::encode(LaneSizeFromBits(
+        static_cast<uint8_t>(store.lane_size() * kBitsPerByte)));
+    InstructionOperand addr = EmitAddBeforeLoadOrStore(this, node, &opcode);
+    Emit(opcode, g.NoOutput(), g.UseRegister(store.value()),
+         g.UseImmediate(store.lane), addr, g.TempImmediate(0));
+  }
 }
 
 void InstructionSelector::VisitLoadTransform(OpIndex node) {
@@ -3319,15 +3331,16 @@ void InstructionSelector::VisitFloat64Ieee754Unop(OpIndex node,
 
 void InstructionSelector::EmitMoveParamToFPR(OpIndex node, int index) {}
 
-void InstructionSelector::EmitDecompressTaggedParam(
-    OpIndex node, InstructionOperand temp_op) {
+void InstructionSelector::EmitDecompressTaggedValue(OpIndex node,
+                                                    InstructionOperand src_op) {
   Arm64OperandGenerator g(this);
   InstructionOperand result_op = g.DefineAsRegister(node);
+  MachineRepresentation rep =
+      sequence()->GetRepresentation(GetVirtualRegister(node));
+  DCHECK(IsAnyTagged(rep) || IsAnyCompressed(rep));
   InstructionCode opcode =
-      Cast<ParameterOp>(node).rep == RegisterRepresentation::Compressed()
-          ? kArm64Mov32
-          : kArm64LdrDecompressTagged;
-  Emit(opcode, 1, &result_op, 1, &temp_op);
+      IsAnyCompressed(rep) ? kArm64Mov32 : kArm64LdrDecompressTagged;
+  Emit(opcode, 1, &result_op, 1, &src_op);
 }
 
 void InstructionSelector::EmitMoveFPRToParam(InstructionOperand* op,
@@ -3429,21 +3442,7 @@ void InstructionSelector::EmitPrepareResults(
   Arm64OperandGenerator g(this);
 
   for (PushParameter output : *results) {
-#if V8_ENABLE_WEBASSEMBLY && V8_ENABLE_SANDBOX
-    if (!output.location.IsCallerFrameSlot()) {
-      if (!output.op.IsInvalid()) {
-        DCHECK(output.node.valid());
-        InstructionOperand result_op = g.DefineAsRegister(output.node);
-        InstructionCode opcode = output.needs_decompression
-                                     ? kArm64LdrDecompressTagged
-                                     : kArm64Mov32;
-        Emit(opcode, 1, &result_op, 1, &output.op);
-      }
-      continue;
-    }
-#else
     if (!output.location.IsCallerFrameSlot()) continue;
-#endif  // V8_ENABLE_WEBASSEMBLY && V8_ENABLE_SANDBOX
     // Skip any alignment holes in nodes.
     if (output.node.valid()) {
       DCHECK(!call_descriptor->IsCFunctionCall());
@@ -3465,11 +3464,7 @@ void InstructionSelector::EmitPrepareResults(
         InstructionOperand temp = g.TempRegister();
         MarkAsRepresentation(MachineRepresentation::kTagged, temp);
         Emit(kArm64Peek, temp, g.UseImmediate(reverse_slot));
-        InstructionOperand result_op = g.DefineAsRegister(output.node);
-        InstructionCode opcode = output.needs_decompression
-                                     ? kArm64LdrDecompressTagged
-                                     : kArm64Mov32;
-        Emit(opcode, 1, &result_op, 1, &temp);
+        EmitDecompressTaggedValue(output.node, temp);
         continue;
       }
 #endif  // V8_ENABLE_WEBASSEMBLY && V8_ENABLE_SANDBOX

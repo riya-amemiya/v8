@@ -214,6 +214,23 @@ void CodeStubAssembler::IncrementCallCount(
                           SKIP_WRITE_BARRIER, kTaggedSize);
 }
 
+void CodeStubAssembler::UndoInvocationCountForResume(
+    TNode<FeedbackVector> feedback_vector) {
+  Comment("undo invocation count for resume");
+  constexpr int kOffset = offsetof(FeedbackVector, invocation_count_);
+  TNode<Uint32T> count = LoadObjectField<Uint32T>(feedback_vector, kOffset);
+  // Never go below one, since the prologue might not have counted this
+  // resume, for example after the count was reset or when entering through
+  // optimized code that deopted before the resume. The prologue increment
+  // wraps, so compare unsigned like debug coverage reads it.
+  Label done(this);
+  GotoIfNot(Uint32GreaterThan(count, Uint32Constant(1)), &done);
+  StoreObjectFieldNoWriteBarrier(feedback_vector, kOffset,
+                                 Uint32Sub(count, Uint32Constant(1)));
+  Goto(&done);
+  BIND(&done);
+}
+
 void CodeStubAssembler::FastCheck(TNode<BoolT> condition) {
   Label ok(this), not_ok(this, Label::kDeferred);
   Branch(condition, &ok, &not_ok);
@@ -1625,6 +1642,7 @@ TNode<HeapObject> CodeStubAssembler::AllocateRaw(TNode<IntPtrT> size_in_bytes,
                                                  AllocationFlags flags,
                                                  TNode<RawPtrT> top_address,
                                                  TNode<RawPtrT> limit_address) {
+  CSA_DCHECK(this, WordIsAligned(size_in_bytes, kTaggedSize));
   Label if_out_of_memory(this, Label::kDeferred);
 
   // TODO(jgruber,jkummerow): Extract the slow paths (= probably everything
@@ -1637,10 +1655,11 @@ TNode<HeapObject> CodeStubAssembler::AllocateRaw(TNode<IntPtrT> size_in_bytes,
   bool size_in_bytes_is_constant = false;
   if (TryToIntPtrConstant(size_in_bytes, &size_in_bytes_constant)) {
     size_in_bytes_is_constant = true;
-    CHECK(Internals::IsValidSmi(size_in_bytes_constant));
+    CHECK(Internals::IsValidSmi(size_in_bytes_constant / kTaggedSize));
     CHECK_GT(size_in_bytes_constant, 0);
   } else {
-    GotoIfNot(IsValidPositiveSmi(size_in_bytes), &if_out_of_memory);
+    GotoIfNot(UintPtrLessThanOrEqual(size_in_bytes, IntPtrConstant(kMaxInt)),
+              &if_out_of_memory);
   }
 
   TNode<RawPtrT> top = Load<RawPtrT>(top_address);
@@ -1658,9 +1677,9 @@ TNode<HeapObject> CodeStubAssembler::AllocateRaw(TNode<IntPtrT> size_in_bytes,
 
     TNode<Smi> runtime_flags = SmiConstant(
         Smi::FromInt(needs_double_alignment ? kDoubleAligned : kTaggedAligned));
-    result =
-        CallRuntime(Runtime::kAllocateInYoungGeneration, NoContextConstant(),
-                    SmiTag(size_in_bytes), runtime_flags);
+    result = CallRuntime(
+        Runtime::kAllocateInYoungGeneration, NoContextConstant(),
+        SmiTag(WordShr(size_in_bytes, kTaggedSizeLog2)), runtime_flags);
     Goto(&out);
 
     BIND(&next);
@@ -1690,13 +1709,13 @@ TNode<HeapObject> CodeStubAssembler::AllocateRaw(TNode<IntPtrT> size_in_bytes,
     TNode<Smi> runtime_flags = SmiConstant(
         Smi::FromInt(needs_double_alignment ? kDoubleAligned : kTaggedAligned));
     if (flags & AllocationFlag::kOld) {
-      result =
-          CallRuntime(Runtime::kAllocateInOldGeneration, NoContextConstant(),
-                      SmiTag(size_in_bytes), runtime_flags);
+      result = CallRuntime(
+          Runtime::kAllocateInOldGeneration, NoContextConstant(),
+          SmiTag(WordShr(size_in_bytes, kTaggedSizeLog2)), runtime_flags);
     } else {
-      result =
-          CallRuntime(Runtime::kAllocateInYoungGeneration, NoContextConstant(),
-                      SmiTag(size_in_bytes), runtime_flags);
+      result = CallRuntime(
+          Runtime::kAllocateInYoungGeneration, NoContextConstant(),
+          SmiTag(WordShr(size_in_bytes, kTaggedSizeLog2)), runtime_flags);
     }
     Goto(&out);
   }
@@ -18719,11 +18738,11 @@ TNode<HeapObject> CodeStubAssembler::GetSuperConstructor(
 }
 
 void CodeStubAssembler::FindNonDefaultConstructor(
-    TNode<JSFunction> this_function, TVariable<Object>& constructor,
+    TNode<Object> super_constructor, TVariable<Object>& constructor,
     Label* found_default_base_ctor, Label* found_something_else) {
   Label loop(this, &constructor);
 
-  constructor = GetSuperConstructor(this_function);
+  constructor = super_constructor;
 
   // Disable the optimization if the debugger is active, so that we can still
   // put breakpoints into default constructors.

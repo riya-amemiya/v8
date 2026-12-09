@@ -140,6 +140,37 @@ TEST_F(RegisterAllocatorTest, CombineFPAliasingSimd128InactiveDouble) {
   EXPECT_FALSE(use->InputAt(0)->InterferesWith(d2));
 }
 
+TEST_F(RegisterAllocatorTest, CombineFPAliasingActiveSpillableUsesMinPos) {
+  if (kFPAliasing != AliasingKind::kCombine) return;
+  // Two double registers give four float32 registers (s0..s3) under combine
+  // aliasing: d0 aliases s0 and s1, and d1 aliases s2 and s3.
+  SetNumRegs(2, 2);
+
+  StartBlock();
+  // Active spillable float32 ranges aliasing d0: s0 (visited first in
+  // active_live_ranges()) is used soon, and s1 (visited second) much later.
+  auto s0 = EmitOI(FPReg(0, kFloat32));
+  auto s1 = EmitOI(FPReg(1, kFloat32));
+  // Active spillable double value in d1, used after s0 but before s1.
+  auto d1 = EmitOI(FPReg(1, kFloat64));
+
+  // All FP registers are occupied when allocating `val` (kFloat64).
+  // AllocateBlockedReg evicts the register whose next beneficial use is
+  // furthest away. Because d0's earliest use (s0) is before d1's, it should
+  // evict d1 rather than letting s1's later use overwrite s0's.
+  auto val = EmitOI(FPReg(kNoValue, kFloat64));
+  Instruction* use_val = EmitI(Reg(val));
+  EmitI(Reg(s0));
+  EmitI(Reg(d1));
+  EmitI(Reg(s1));
+  EndBlock(Last());
+
+  Allocate();
+
+  AllocatedOperand expected_d1(LocationOperand::REGISTER, kFloat64, 1);
+  EXPECT_EQ(expected_d1, *use_val->InputAt(0));
+}
+
 TEST_F(RegisterAllocatorTest, CanAllocateFPRegisters) {
   StartBlock();
   TestOperand inputs[] = {
@@ -889,6 +920,93 @@ TEST_F(RegisterAllocatorTest, OversubscribedRegistersAtInstructionStart) {
   EndBlock(Last());
 
   ASSERT_DEATH_IF_SUPPORTED(Allocate(), kOversubscribedDeathRegex);
+}
+
+TEST_F(RegisterAllocatorTest, SpillTailWhenBlockedAtInstructionStart) {
+  SetNumRegs(3, 3);
+
+  StartBlock();  // B0
+  auto v_range = EmitOI(Reg(0));
+  auto v_act = EmitOI(Reg(1));
+  auto v_curr = EmitOI(Reg(2));
+  EndBlock(Branch(Imm(), 1, 2));
+
+  StartBlock();  // B1
+  EmitOOI(Reg(1), Reg(2), Reg(v_range), Reg(v_act), DeoptArg(v_act),
+          Reg(v_curr));
+  EmitI(Reg(v_curr), DeoptArg(v_act));
+  EndBlock(Last());
+
+  StartBlock();  // B2
+  EmitI(Reg(v_range), Reg(v_curr));
+  EndBlock(Last());
+
+  Allocate();
+}
+
+TEST_F(RegisterAllocatorTest, DeferredFixedConflictSplitsAtPrevGap) {
+  SetNumRegs(2, 1);
+
+  StartBlock();  // B0
+  auto v0 = EmitOI(Reg(0));
+  auto v1 = EmitOI(Reg(1));
+  EndBlock(Branch(Imm(), 1, 2));
+
+  StartBlock(true);  // B1 (deferred)
+  EmitNop();
+  EmitOI(Reg(1), Reg(v0), Reg(v1));
+  EmitI(Reg(v1));
+  EndBlock(Last());
+
+  StartBlock();  // B2 (non-deferred)
+  EmitI(Reg(v0, 0), Reg(v1, 1));
+  Return(Imm());
+  EndBlock(Last());
+
+  Allocate();
+}
+
+TEST_F(RegisterAllocatorTest,
+       OversubscribedUsedAtEndBlockedAtInstructionStart) {
+  SetNumRegs(2, 1);
+
+  StartBlock();
+  auto v0 = EmitOI(Reg(0));
+  auto v1 = EmitOI(Reg(1));
+  EmitOOI(Reg(0), Reg(1), Reg(v0), Reg(v1), UniqueReg(v1));
+  EmitI(Reg(v1));
+  EndBlock(Last());
+
+  ASSERT_DEATH_IF_SUPPORTED(Allocate(), kOversubscribedDeathRegex);
+}
+
+TEST_F(RegisterAllocatorTest,
+       PickRegisterTieBreakAvoidsImmediatelyBlockedHint) {
+  SetNumRegs(2, 1);
+
+  StartBlock();  // B0
+  EndBlock(Branch(Imm(), 1, 2));
+
+  StartBlock();  // B1
+  auto v_a = EmitOI(Reg(1));
+  EndBlock(Jump(2));  // succ: B3
+
+  StartBlock();  // B2
+  auto v_b = EmitOI(Reg(1));
+  EndBlock(Jump(1));  // succ: B3
+
+  StartBlock();  // B3
+  auto v_curr = Phi(v_a, v_b);
+  auto v_spill = EmitOI(Reg(0));
+  // Fixed output Reg(1) splits v_curr at Gap::END with bundle hint r1,
+  // while r1 is blocked at Instruction::START (4*k + 2) and r0 holds spillable
+  // v_spill ending at 4*k + 3 (same instruction index). Tie-breaking must
+  // override the r1 hint and spill v_spill in r0 instead of oversubscribing.
+  EmitOI(Reg(1), UniqueReg(v_curr), DeoptArg(v_spill));
+  Return(Imm());
+  EndBlock(Last());
+
+  Allocate();
 }
 
 }  // namespace

@@ -172,13 +172,8 @@ class V8_EXPORT_PRIVATE GCTracer {
       SCAVENGER = 0,
       MARK_COMPACTOR = 1,
       INCREMENTAL_MARK_COMPACTOR = 2,
-      MINOR_MARK_SWEEPER = 3,
-      INCREMENTAL_MINOR_MARK_SWEEPER = 4,
-      START = 5,
+      START = 3,
     };
-
-    // Returns true if the event corresponds to a young generation GC.
-    V8_INLINE static constexpr bool IsYoungGenerationEvent(Type type);
 
     // The state diagram for a GC cycle:
     //   (NOT_RUNNING) -----(StartCycle)----->
@@ -563,8 +558,8 @@ class V8_EXPORT_PRIVATE GCTracer {
 
   CollectionEpoch epoch_ = 0;
 
-  // Incremental marking speed for major GCs. Marking for minor GCs is ignored.
-  double recorded_major_incremental_marking_speed_ = 0.0;
+  // Incremental marking speed.
+  double recorded_incremental_marking_speed_ = 0.0;
 
   std::optional<base::TimeDelta> average_time_to_incremental_marking_task_;
 
@@ -666,7 +661,6 @@ class V8_EXPORT_PRIVATE GCTracer {
 
   FRIEND_TEST(GCTracerTest, AllocationThroughput);
   FRIEND_TEST(GCTracerTest, BackgroundScavengerScope);
-  FRIEND_TEST(GCTracerTest, BackgroundMinorMSScope);
   FRIEND_TEST(GCTracerTest, BackgroundMajorMCScope);
   FRIEND_TEST(GCTracerTest, CyclePriorities);
   FRIEND_TEST(GCTracerTest, EmbedderAllocationThroughput);

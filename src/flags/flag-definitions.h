@@ -1082,11 +1082,6 @@ DEFINE_BOOL(
 DEFINE_INT(page_promotion_threshold, 70,
            "min percentage of live bytes on a page to enable fast evacuation "
            "in full GCs")
-DEFINE_INT(minor_ms_page_promotion_max_lab_threshold, 30,
-           "max percentage of labs out of a page to still be considered for "
-           "page promotion")
-DEFINE_UINT(minor_ms_max_page_age, 4,
-            "max age for a page after which it is force promoted to old space")
 
 DEFINE_DEVELOPER_FLAG(trace_page_promotions, "trace page promotion decisions")
 DEFINE_DEVELOPER_FLAG(trace_resize_large_object,
@@ -1757,17 +1752,19 @@ DEFINE_EXPERIMENTAL_FEATURE(turboshaft_typed_optimizations,
                             "performs optimizations based on type information")
 #if V8_TARGET_ARCH_ARM64
 DEFINE_BOOL(wasm_simd_opt, true, "enable optimizations for Webassembly SIMD")
-DEFINE_EXPERIMENTAL_FEATURE(future_wasm_simd_opt,
-                            "enable extra optimizations for Webassembly SIMD")
+DEFINE_BOOL(wasm_deep_shuffle_opt, false,
+            "enable WebAssembly SIMD shuffle-of-shuffle and pass-thru opts")
 DEFINE_EXPERIMENTAL_FEATURE(wasm_deinterleave_loads,
                             "enable deinterleaving loads for Webassembly SIMD")
-DEFINE_IMPLICATION(future_wasm_simd_opt, wasm_simd_opt)
-DEFINE_IMPLICATION(wasm_deinterleave_loads, wasm_simd_opt)
+DEFINE_NEG_NEG_IMPLICATION(wasm_simd_opt, wasm_deep_shuffle_opt)
+DEFINE_NEG_NEG_IMPLICATION(wasm_simd_opt, wasm_deinterleave_loads)
+DEFINE_WEAK_IMPLICATION(future, wasm_deep_shuffle_opt)
 #else
 DEFINE_BOOL_READONLY(wasm_simd_opt, false,
                      "enable optimizations for Webassembly SIMD")
-DEFINE_BOOL_READONLY(future_wasm_simd_opt, false,
-                     "enable extra optimizations for Webassembly SIMD")
+DEFINE_BOOL_READONLY(
+    wasm_deep_shuffle_opt, false,
+    "enable WebAssembly SIMD shuffle-of-shuffle and pass-thru opts")
 DEFINE_BOOL_READONLY(wasm_deinterleave_loads, false,
                      "enable deinterleaving loads for Webassembly SIMD")
 #endif  // V8_TARGET_ARCH_ARM64
@@ -2201,8 +2198,9 @@ DEFINE_EXPERIMENTAL_FEATURE(
 DEFINE_IMPLICATION(wasm_js_interop, wasm_custom_descriptors)
 DEFINE_BOOL(wasm_custom_descriptors_permitted, true,
             "Emergency off-switch for Custom Descriptors Origin Trial")
-DEFINE_EXPERIMENTAL_FEATURE(wasm_merged_descriptors,
-                            "merge Custom Descriptor into v8::internal::Map")
+DEFINE_BOOL(wasm_merged_descriptors, false,
+            "merge Custom Descriptor into v8::internal::Map")
+DEFINE_WEAK_IMPLICATION(future, wasm_merged_descriptors)
 
 DEFINE_DEBUG_BOOL(
     wasm_opt, true,
@@ -2337,6 +2335,11 @@ DEFINE_DEBUG_BOOL(trace_wasm_instances, false,
 // Flags for WASM SIMD256 revectorize
 #ifdef V8_ENABLE_WASM_SIMD256_REVEC
 DEFINE_DEVELOPER_FLAG(trace_wasm_revectorize, "trace wasm revectorize")
+#else
+// If the revectorization build flag is enabled, we define the flag in
+// feature-flags.h instead of here to follow the regular launch process format.
+DEFINE_BOOL_READONLY(wasm_revectorize, false,
+                     "enable 128 to 256 bit SIMD re-vectorization for Wasm")
 #endif  // V8_ENABLE_WASM_SIMD256_REVEC
 
 #if V8_TARGET_ARCH_ARM64 || V8_TARGET_ARCH_X64 || V8_TARGET_ARCH_RISCV64 || \
@@ -2650,13 +2653,6 @@ DEFINE_BOOL(parallel_gc_clearing, true,
             "use parallel threads to clear weak refs in the atomic pause.")
 DEFINE_BOOL(detect_ineffective_gcs_near_heap_limit, true,
             "trigger out-of-memory failure to avoid GC storm near heap limit")
-DEFINE_BOOL(
-    enforce_global_heap_limit, false,
-    "Enforce global size by causing an out-of-memory failure above heap limit")
-// Since the maximum v8_limit is 4Gb, this aligns with
-// ArrayBuffer::kMaxByteLength.
-DEFINE_INT(maximum_global_heap_limit_factor, 8,
-           "Ratio from v8 to global maximum heap size")
 DEFINE_FLOAT(
     ineffective_gc_size_threshold, 0.95,
     "Threshold on heap size to trigger out-of-memory failure near heap limit.")
@@ -2806,6 +2802,7 @@ DEFINE_INT(compaction_target_fragmentation_percent_for_reduce_memory, 20,
 DEFINE_INT(compaction_target_fragmentation_percent_for_optimize_memory, 20,
            "Target fragmentation % during compaction for GCs when "
            "ShouldOptimizeForMemoryUsage() = true")
+DEFINE_BOOL(shortcut_strings, true, "Shortcut Strings during GC")
 DEFINE_BOOL(shortcut_strings_with_stack, true,
             "Shortcut Strings during GC with stack")
 DEFINE_BOOL(stress_compaction, false,
@@ -2972,9 +2969,12 @@ DEFINE_BOOL(enable_apx_f_cmovcc, false,
             "enable use of APX cmovcc for x64 conditional move patterns")
 DEFINE_BOOL(enable_apx_f_ccmp, false,
             "enable use of APX ccmp/ctest for x64 conditional compare patterns")
+DEFINE_BOOL(enable_apx_f_egpr, false,
+            "enable use of APX extended general-purpose registers (r16-r31)")
 DEFINE_IMPLICATION(enable_apx_f_setzucc, enable_apx_f)
 DEFINE_IMPLICATION(enable_apx_f_cmovcc, enable_apx_f)
 DEFINE_IMPLICATION(enable_apx_f_ccmp, enable_apx_f)
+DEFINE_IMPLICATION(enable_apx_f_egpr, enable_apx_f)
 #endif
 #ifdef V8_ENABLE_AVX10_1
 DEFINE_BOOL(enable_avx10_1, false,
@@ -3842,16 +3842,6 @@ DEFINE_BOOL(text_is_readable, true,
             "Whether the .text section of binary can be read")
 DEFINE_NEG_NEG_IMPLICATION(text_is_readable, partial_constant_pool)
 
-//
-// Minor mark sweep collector flags.
-//
-DEFINE_BOOL_READONLY(minor_ms, false,
-                     "DEPRECATED. perform young generation mark sweep GCs")
-
-DEFINE_BOOL(concurrent_minor_ms_marking, true,
-            "perform young generation marking concurrently")
-DEFINE_NEG_NEG_IMPLICATION(concurrent_marking, concurrent_minor_ms_marking)
-
 #ifdef V8_ENABLE_BLACK_ALLOCATED_PAGES
 #define V8_ENABLE_BLACK_ALLOCATED_PAGES_BOOL true
 #else
@@ -3860,10 +3850,6 @@ DEFINE_NEG_NEG_IMPLICATION(concurrent_marking, concurrent_minor_ms_marking)
 DEFINE_BOOL_READONLY(
     black_allocated_pages, V8_ENABLE_BLACK_ALLOCATED_PAGES_BOOL,
     "allocate non-young objects during incremental marking on separate pages")
-
-DEFINE_SIZE_T(minor_ms_min_lab_size_kb, 0,
-              "override for the minimum lab size in KB to be used for new "
-              "space allocations with minor ms. ")
 
 DEFINE_BOOL(
     handle_weak_ref_weakly_in_minor_gc, true,
@@ -3909,13 +3895,14 @@ DEFINE_UNSAFE_FLAG(multi_mapped_mock_allocator,
 #define FLAG FLAG_READONLY
 #endif
 
-DEFINE_BOOL(gdbjit, false, "enable GDBJIT interface")
-DEFINE_BOOL(gdbjit_full, false, "enable GDBJIT interface for all code objects")
-DEFINE_BOOL(gdbjit_dump, false, "dump elf objects with debug info to disk")
+DEFINE_DEVELOPER_FLAG(gdbjit, "enable GDBJIT interface")
+DEFINE_DEVELOPER_FLAG(gdbjit_full,
+                      "enable GDBJIT interface for all code objects")
+DEFINE_DEVELOPER_FLAG(gdbjit_dump, "dump elf objects with debug info to disk")
 #ifdef ENABLE_GDB_JIT_INTERFACE
-DEFINE_BOOL(maglev_gdbjit, false, "enable GDBJIT line info for Maglev graph")
+DEFINE_DEVELOPER_FLAG(maglev_gdbjit, "enable GDBJIT line info for Maglev graph")
 #endif
-DEFINE_BOOL(torque_dwarf, false, "enable DWARF line info for Torque files")
+DEFINE_DEVELOPER_FLAG(torque_dwarf, "enable DWARF line info for Torque files")
 DEFINE_STRING(gdbjit_dump_filter, "",
               "dump only objects containing this substring")
 

@@ -211,11 +211,12 @@ class RecomputeKnownNodeAspectsProcessor {
 
   template <IsNodeT NodeT>
   ProcessResult Process(NodeT* node, const ProcessingState& state) {
+    if (IsDead(node)) return ProcessResult::kContinue;
     current_node_ = node;
+    MarkPossibleSideEffect(node);
     if constexpr (NodeT::kProperties.can_throw()) {
       ProcessThrowingNode(node);
     }
-    MarkPossibleSideEffect(node);
     return ProcessNode(node);
   }
 
@@ -423,6 +424,7 @@ class RecomputeKnownNodeAspectsProcessor {
                       truncated_int32_to_number, NumberOrOddball)
   PROCESS_UNSAFE_CONV(UnsafeFloat64ToInt32, int32, Number)
   PROCESS_UNSAFE_CONV(UnsafeHoleyFloat64ToInt32, int32, Number)
+  PROCESS_UNSAFE_CONV(UnsafeUint32ToInt32, int32, Number)
   PROCESS_UNSAFE_CONV(ChangeIntPtrToFloat64, float64, Number)
   PROCESS_UNSAFE_CONV(UnsafeNumberToFloat64, float64, Number)
   // Note: NumberOrOddball->Float64 conversions (such as

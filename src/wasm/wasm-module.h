@@ -643,6 +643,11 @@ struct FunctionTypeFeedback {
   // updated (which is guaranteed to happen before the next tierup trigger).
   bool needs_reprocessing_after_deopt : 1 = false;
 
+  // The maximum number of outgoing argument stack slots pushed by any call
+  // in Liftoff. Used by Turboshaft's deopt stack check so resuming in Liftoff
+  // mid-function still has room for outgoing call arguments.
+  uint16_t liftoff_max_pushed_argument_slots = 0;
+
   static constexpr uint32_t kCallRef = 0xFFFFFFFF;
   static constexpr uint32_t kCallIndirect = kCallRef - 1;
   static_assert(kV8MaxWasmTotalFunctions < kCallIndirect);
@@ -664,6 +669,10 @@ struct TypeFeedbackStorage {
   // - PGO deserializer: writes everything, currently not locked, relies on
   //   being called before multi-threading enters the picture.
   // - Deoptimizer: sets needs_reprocessing_after_deopt.
+  // Lock order: `WasmEngine::mutex_` -> `compilation_hints_mutex` ->
+  // `type_feedback.mutex` -> `NativeModule::allocation_mutex_`. Never destroy a
+  // `WasmCodeRefScope` while holding this mutex (its destructor may acquire
+  // `WasmEngine::mutex_`).
   mutable base::Mutex mutex;
 
   WellKnownImportsList well_known_imports;

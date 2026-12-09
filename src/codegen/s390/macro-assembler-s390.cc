@@ -505,7 +505,8 @@ void MacroAssembler::Move(DoubleRegister dst, DoubleRegister src) {
 }
 
 void MacroAssembler::Move(Register dst, const MemOperand& src) {
-  LoadU64(dst, src);
+  // TODO: Use a scratch register scope here once ported to s390x.
+  LoadU64(dst, src, r1);
 }
 
 // Wrapper around Assembler::mvc (SS-a format)
@@ -800,10 +801,19 @@ void MacroAssembler::LoadTaggedFieldWithoutDecompressing(
 void MacroAssembler::SmiUntag(Register dst, const MemOperand& src) {
   if (SmiValuesAre31Bits()) {
     LoadS32(dst, src);
+    SmiUntag(dst);
   } else {
-    LoadU64(dst, src);
+    // We can directly get the untagged value by loading the upper half on
+    // big endian. For little endian, such as in the case of the simulator,
+    // we will need to shift the offset to +4 to get the upper half.
+    DCHECK_EQ(kSmiShift, 32);
+#ifdef V8_TARGET_BIG_ENDIAN
+    LoadS32(dst, src);
+#else
+    LoadS32(dst, MemOperand(src.getIndexRegister(), src.getBaseRegister(),
+                            src.offset() + (kSmiShift / kBitsPerByte)));
+#endif
   }
-  SmiUntag(dst);
 }
 
 void MacroAssembler::SmiUntagField(Register dst, const MemOperand& src) {

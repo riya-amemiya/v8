@@ -528,14 +528,11 @@ class TurboshaftGraphBuildingInterface
     __ Goto(loop);
     __ Bind(loop);
 
-    bool can_be_innermost = false;  // unused
     BitVector* assigned = WasmDecoder<ValidationTag>::AnalyzeLoopAssignment(
-        decoder, decoder->pc(), decoder->num_locals(), decoder->zone(),
-        &can_be_innermost);
+        decoder, decoder->pc(), decoder->num_locals(), decoder->zone());
     block->assigned = assigned;
 
-    for (uint32_t i = 0; i < decoder->num_locals(); i++) {
-      if (!assigned->Contains(i)) continue;
+    for (int i : *assigned) {
       OpIndex phi = __ PendingLoopPhi(
           ssa_env_[i], RepresentationFor(decoder->local_type(i)));
       ssa_env_[i] = phi;
@@ -858,8 +855,6 @@ class TurboshaftGraphBuildingInterface
           }
           for (auto it = block->assigned->begin(); it != block->assigned->end();
                ++it, ++to) {
-            // The last bit represents the instance cache.
-            if (*it == static_cast<int>(ssa_env_.size())) break;
             PendingLoopPhiOp& pending_phi = to->Cast<PendingLoopPhiOp>();
             OpIndex replaced = __ output_graph().Index(*to);
             __ output_graph().Replace<compiler::turboshaft::PhiOp>(
@@ -2245,14 +2240,18 @@ class TurboshaftGraphBuildingInterface
       case WKI::kConfigureAllPrototypes:
         return false;
 
-      // JS String Builtins proposal.
+      // JS String Builtins proposal (and UTF-8 extension).
+      // Record per-function feature usage so Pipeline::GenerateWasmCode enables
+      // WasmGC optimizations (e.g. loop peeling and WasmGCOptimizePhase).
       case WKI::kStringCast:
       case WKI::kStringCastShared:
         result = ExternRefToString(args[0]);
+        decoder->detected_->add_imported_strings();
         break;
       case WKI::kStringTest:
       case WKI::kStringTestShared:
         result = IsExternRefString(args[0]);
+        decoder->detected_->add_imported_strings();
         break;
       case WKI::kStringCharCodeAt:
       case WKI::kStringCharCodeAtShared: {
@@ -2260,6 +2259,7 @@ class TurboshaftGraphBuildingInterface
         V<String> view = __ StringAsWtf16(string);
         // TODO(14108): Annotate `view`'s type.
         result = GetCodeUnitImpl(decoder, view, args[1].get<Word32>());
+        decoder->detected_->add_imported_strings();
         break;
       }
       case WKI::kStringCodePointAt:
@@ -2268,6 +2268,7 @@ class TurboshaftGraphBuildingInterface
         V<String> view = __ StringAsWtf16(string);
         // TODO(14108): Annotate `view`'s type.
         result = StringCodePointAt(decoder, view, args[1].get<Word32>());
+        decoder->detected_->add_imported_strings();
         break;
       }
       case WKI::kStringCompare:
@@ -2277,6 +2278,7 @@ class TurboshaftGraphBuildingInterface
         result = __ UntagSmi(CallBuiltinThroughJumptable<
                              BuiltinCallDescriptor::WasmStringCompare>(
             decoder, {a_string, b_string}));
+        decoder->detected_->add_imported_strings();
         break;
       }
       case WKI::kStringConcat: {
@@ -2288,6 +2290,7 @@ class TurboshaftGraphBuildingInterface
             decoder, V<Context>::Cast(native_context),
             {head_string, tail_string}, check_for_exception);
         result = __ AnnotateWasmType(result_value, kWasmRefExternString);
+        decoder->detected_->add_imported_strings();
         break;
       }
       case WKI::kStringConcatShared: {
@@ -2297,6 +2300,7 @@ class TurboshaftGraphBuildingInterface
             BuiltinCallDescriptor::WasmStringAdd_NoMapCheck_Shared>(
             decoder, {head_string, tail_string}, check_for_exception);
         result = __ AnnotateWasmType(result_value, kWasmRefSharedExternString);
+        decoder->detected_->add_imported_strings();
         break;
       }
       case WKI::kStringEquals:
@@ -2306,8 +2310,9 @@ class TurboshaftGraphBuildingInterface
         static constexpr bool kNullSucceeds = true;
         V<String> a_string = ExternRefToString(args[0], kNullSucceeds);
         V<String> b_string = ExternRefToString(args[1], kNullSucceeds);
-        result = StringEqImpl(decoder, a_string, b_string, kWasmExternRef,
-                              kWasmExternRef);
+        result = StringEqImpl(decoder, a_string, b_string, args[0].type,
+                              args[1].type);
+        decoder->detected_->add_imported_strings();
         break;
       }
       case WKI::kStringFromCharCode: {
@@ -2316,6 +2321,7 @@ class TurboshaftGraphBuildingInterface
             BuiltinCallDescriptor::WasmStringFromCodePoint>(
             decoder, {capped, __ SmiConstant(Smi::FromInt(0)) /* shared */});
         result = __ AnnotateWasmType(result_value, kWasmRefExternString);
+        decoder->detected_->add_imported_strings();
         break;
       }
       case WKI::kStringFromCharCodeShared: {
@@ -2324,6 +2330,7 @@ class TurboshaftGraphBuildingInterface
             BuiltinCallDescriptor::WasmStringFromCodePoint>(
             decoder, {capped, __ SmiConstant(Smi::FromInt(1)) /* shared */});
         result = __ AnnotateWasmType(result_value, kWasmRefSharedExternString);
+        decoder->detected_->add_imported_strings();
         break;
       }
       case WKI::kStringFromCodePoint: {
@@ -2332,6 +2339,7 @@ class TurboshaftGraphBuildingInterface
             decoder, {args[0].get<Word32>(),
                       __ SmiConstant(Smi::FromInt(0)) /* shared */});
         result = __ AnnotateWasmType(result_value, kWasmRefExternString);
+        decoder->detected_->add_imported_strings();
         break;
       }
       case WKI::kStringFromCodePointShared: {
@@ -2340,6 +2348,7 @@ class TurboshaftGraphBuildingInterface
             decoder,
             {args[0].op, __ SmiConstant(Smi::FromInt(1)) /* shared */});
         result = __ AnnotateWasmType(result_value, kWasmRefSharedExternString);
+        decoder->detected_->add_imported_strings();
         break;
       }
       case WKI::kStringFromWtf16Array: {
@@ -2349,6 +2358,7 @@ class TurboshaftGraphBuildingInterface
             decoder, {NullCheck<WasmArray>(args[0]), args[1].op, args[2].op,
                       __ SmiConstant(Smi::FromInt(config))});
         result = __ AnnotateWasmType(result_value, kWasmRefExternString);
+        decoder->detected_->add_imported_strings();
         break;
       }
       case WKI::kStringFromWtf16ArrayShared: {
@@ -2358,6 +2368,7 @@ class TurboshaftGraphBuildingInterface
             decoder, {NullCheck<WasmArray>(args[0]), args[1].op, args[2].op,
                       __ SmiConstant(Smi::FromInt(config))});
         result = __ AnnotateWasmType(result_value, kWasmRefSharedExternString);
+        decoder->detected_->add_imported_strings();
         break;
       }
       case WKI::kStringFromUtf8Array:
@@ -2368,6 +2379,7 @@ class TurboshaftGraphBuildingInterface
         result =
             StringNewWtf8ArrayImpl(decoder, unibrow::Utf8Variant::kLossyUtf8,
                                    args[0], args[1], args[2], result_type);
+        decoder->detected_->add_imported_strings_utf8();
         break;
       }
       case WKI::kStringIntoUtf8Array:
@@ -2376,6 +2388,7 @@ class TurboshaftGraphBuildingInterface
         result = StringEncodeWtf8ArrayImpl(
             decoder, unibrow::Utf8Variant::kLossyUtf8, string,
             NullCheck<WasmArray>(args[1]), args[2].get<Word32>());
+        decoder->detected_->add_imported_strings_utf8();
         break;
       }
       case WKI::kStringToUtf8Array:
@@ -2387,6 +2400,7 @@ class TurboshaftGraphBuildingInterface
             BuiltinCallDescriptor::WasmStringToUtf8Array>(
             decoder, {string, shared_value});
         result = __ AnnotateWasmType(result_value, returns[0].type);
+        decoder->detected_->add_imported_strings_utf8();
         break;
       }
       case WKI::kStringLength:
@@ -2394,6 +2408,7 @@ class TurboshaftGraphBuildingInterface
         V<Object> string = ExternRefToString(args[0]);
         result = __ template LoadField<Word32>(
             string, compiler::AccessBuilder::ForStringLength());
+        decoder->detected_->add_imported_strings();
         break;
       }
       case WKI::kStringMeasureUtf8:
@@ -2401,6 +2416,7 @@ class TurboshaftGraphBuildingInterface
         V<String> string = ExternRefToString(args[0]);
         result = StringMeasureWtf8Impl(
             decoder, unibrow::Utf8Variant::kLossyUtf8, string);
+        decoder->detected_->add_imported_strings_utf8();
         break;
       }
       case WKI::kStringSubstring: {
@@ -2412,6 +2428,7 @@ class TurboshaftGraphBuildingInterface
             BuiltinCallDescriptor::WasmStringViewWtf16Slice>(
             decoder, {view, args[1].op, args[2].op});
         result = __ AnnotateWasmType(result_value, kWasmRefExternString);
+        decoder->detected_->add_imported_strings();
         break;
       }
       case WKI::kStringSubstringShared: {
@@ -2421,6 +2438,7 @@ class TurboshaftGraphBuildingInterface
             BuiltinCallDescriptor::WasmStringSliceShared>(
             decoder, {string, args[1].op, args[2].op});
         result = __ AnnotateWasmType(result_value, kWasmRefSharedExternString);
+        decoder->detected_->add_imported_strings();
         break;
       }
       case WKI::kStringToWtf16Array:
@@ -2429,6 +2447,7 @@ class TurboshaftGraphBuildingInterface
         result = CallBuiltinThroughJumptable<
             BuiltinCallDescriptor::WasmStringEncodeWtf16Array>(
             decoder, {string, NullCheck<WasmArray>(args[1]), args[2].op});
+        decoder->detected_->add_imported_strings();
         break;
       }
 
@@ -3834,12 +3853,11 @@ class TurboshaftGraphBuildingInterface
     V<FixedArray> values_array = EncodeExceptionArray(decoder, imm, arg_values);
 
     // TODO(14616): Support shared tags.
-    V<TrustedFixedArray> instance_tags =
-        LOAD_IMMUTABLE_PROTECTED_INSTANCE_FIELD(
-            instance_cache_.trusted_instance_data(), TagsTable,
-            TrustedFixedArray);
+    V<FixedArray> instance_tags = LOAD_IMMUTABLE_INSTANCE_FIELD(
+        instance_cache_.trusted_instance_data(), TagsTable,
+        MemoryRepresentation::TaggedPointer());
     auto tag = V<WasmExceptionTag>::Cast(
-        __ LoadTrustedFixedArrayElement(instance_tags, imm.index));
+        __ LoadFixedArrayElement(instance_tags, imm.index));
 
     CallBuiltinThroughJumptable<BuiltinCallDescriptor::WasmThrow>(
         decoder, {tag, values_array, instance_cache_.trusted_instance_data()},
@@ -3873,12 +3891,11 @@ class TurboshaftGraphBuildingInterface
         CallBuiltinThroughJumptable<BuiltinCallDescriptor::WasmGetOwnProperty>(
             decoder, {block->exception, tag_symbol}));
     // TODO(14616): Support shared tags.
-    V<TrustedFixedArray> instance_tags =
-        LOAD_IMMUTABLE_PROTECTED_INSTANCE_FIELD(
-            instance_cache_.trusted_instance_data(), TagsTable,
-            TrustedFixedArray);
+    V<FixedArray> instance_tags = LOAD_IMMUTABLE_INSTANCE_FIELD(
+        instance_cache_.trusted_instance_data(), TagsTable,
+        MemoryRepresentation::TaggedPointer());
     auto expected_tag = V<WasmExceptionTag>::Cast(
-        __ LoadTrustedFixedArrayElement(instance_tags, imm.index));
+        __ LoadFixedArrayElement(instance_tags, imm.index));
     TSBlock* if_no_catch = NewBlockWithPhis(decoder, nullptr);
     SetupControlFlowEdge(decoder, if_no_catch);
 
@@ -4009,13 +4026,11 @@ class TurboshaftGraphBuildingInterface
         CallBuiltinThroughJumptable<BuiltinCallDescriptor::WasmGetOwnProperty>(
             decoder, {block->exception, tag_symbol}));
     // TODO(14616): Support shared tags.
-    V<TrustedFixedArray> instance_tags =
-        LOAD_IMMUTABLE_PROTECTED_INSTANCE_FIELD(
-            instance_cache_.trusted_instance_data(), TagsTable,
-            TrustedFixedArray);
-    auto expected_tag =
-        V<WasmExceptionTag>::Cast(__ LoadTrustedFixedArrayElement(
-            instance_tags, catch_case.maybe_tag.tag_imm.index));
+    V<FixedArray> instance_tags = LOAD_IMMUTABLE_INSTANCE_FIELD(
+        instance_cache_.trusted_instance_data(), TagsTable,
+        MemoryRepresentation::TaggedPointer());
+    auto expected_tag = V<WasmExceptionTag>::Cast(__ LoadFixedArrayElement(
+        instance_tags, catch_case.maybe_tag.tag_imm.index));
     TSBlock* if_no_catch = NewBlockWithPhis(decoder, nullptr);
     SetupControlFlowEdge(decoder, if_no_catch);
 
@@ -4333,12 +4348,11 @@ class TurboshaftGraphBuildingInterface
     auto [stack, asm_handlers] =
         PrepareResume(decoder, handlers, cont_ref, cont_imm);
     V<FixedArray> array = EncodeExceptionArray(decoder, exc_imm, args);
-    V<TrustedFixedArray> instance_tags =
-        LOAD_IMMUTABLE_PROTECTED_INSTANCE_FIELD(
-            instance_cache_.trusted_instance_data(), TagsTable,
-            TrustedFixedArray);
+    V<FixedArray> instance_tags = LOAD_IMMUTABLE_INSTANCE_FIELD(
+        instance_cache_.trusted_instance_data(), TagsTable,
+        MemoryRepresentation::TaggedPointer());
     V<WasmExceptionTag> tag = V<WasmExceptionTag>::Cast(
-        __ LoadTrustedFixedArrayElement(instance_tags, exc_imm.index));
+        __ LoadFixedArrayElement(instance_tags, exc_imm.index));
     current_resume_handlers_ = asm_handlers;
     asm_.set_effect_handlers_for_next_call(asm_handlers);
     V<WordPtr> result_buffer =
@@ -7000,9 +7014,9 @@ class TurboshaftGraphBuildingInterface
     }
     auto* function_info = zone->New<compiler::FrameStateFunctionInfo>(
         compiler::FrameStateType::kLiftoffFunction,
-        static_cast<uint16_t>(param_count), 0, static_cast<int>(local_count),
-        IndirectHandle<SharedFunctionInfo>(), kNullMaybeHandle,
-        liftoff_frame_size, func_index_);
+        static_cast<uint16_t>(param_count), liftoff_max_pushed_argument_slots_,
+        static_cast<int>(local_count), IndirectHandle<SharedFunctionInfo>(),
+        kNullMaybeHandle, liftoff_frame_size, func_index_);
     auto* frame_state_info = zone->New<compiler::FrameStateInfo>(
         BytecodeOffset(decoder->pc_offset()),
         compiler::OutputFrameStateCombine::Ignore(), function_info);
@@ -7100,6 +7114,8 @@ class TurboshaftGraphBuildingInterface
     }
     CHECK_NE(function_feedback_iter, feedback.feedback_for_function.end());
     liftoff_frame_size_ = function_feedback_iter->second.liftoff_frame_size;
+    liftoff_max_pushed_argument_slots_ =
+        function_feedback_iter->second.liftoff_max_pushed_argument_slots;
     // The liftoff frame size is strictly required. If it is not properly set,
     // calling the function embedding the deopt node will always fail on the
     // stack check.
@@ -9607,6 +9623,7 @@ class TurboshaftGraphBuildingInterface
   int no_liftoff_inlining_budget_ = 0;
   uint32_t liftoff_frame_size_ =
       FunctionTypeFeedback::kUninitializedLiftoffFrameSize;
+  uint16_t liftoff_max_pushed_argument_slots_ = 0;
 
   /* Used for inlining modes */
   // Contains real parameters for this inlined function, including the instance.

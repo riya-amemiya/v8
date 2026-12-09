@@ -255,14 +255,14 @@ class CTypeInfo {
 
   enum class Flags : uint8_t {
     kNone = 0,
-    kAllowSharedBit V8_DEPRECATE_SOON(
+    kAllowSharedBit V8_DEPRECATED(
         "ArrayBuffers and TypedArrays are not supported directly anymore.") =
         1 << 0,  // Must be an ArrayBuffer or TypedArray
-    kEnforceRangeBit V8_DEPRECATE_SOON(
+    kEnforceRangeBit V8_DEPRECATED(
         "Range checks should be done by the API function.") =
         1 << 1,          // T must be integral
     kClampBit = 1 << 2,  // T must be integral
-    kIsRestrictedBit V8_DEPRECATE_SOON(
+    kIsRestrictedBit V8_DEPRECATED(
         "Restricted float checks should be done by the API function.") =
         1 << 3,  // T must be float or double
   };
@@ -477,7 +477,7 @@ struct FastApiCallbackOptions {
   /**
    * The `data` passed to the FunctionTemplate constructor as `v8::Data`.
    */
-  V8_DEPRECATE_SOON("Use data instead")
+  V8_DEPRECATED("Use data instead")
   V8_INLINE v8::Local<v8::Data> DataV2() const { return data; }
 };
 

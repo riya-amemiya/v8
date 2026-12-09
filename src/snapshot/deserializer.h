@@ -331,8 +331,11 @@ class Deserializer : public SerializerDeserializer {
   base::Vector<const uint8_t> trusted_payload_;
   const size_t payload_length_;
   std::vector<EncodedExternalReference> external_references_;
+  uint32_t next_trusted_external_ref_ = 0;
   std::vector<JSDispatchHandle> trusted_dispatch_handles_;
   std::vector<IndirectHandle<HeapObject>> untrusted_back_refs_;
+  DirectHandleVector<HeapObject> untrusted_roots_;
+  uint32_t next_untrusted_root_ = 0;
   struct TrustedExportRef {
     uint32_t index;
     IndirectHandle<HeapObject> object;

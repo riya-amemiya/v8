@@ -136,32 +136,10 @@ class WriteBarrierCodeStubAssembler : public CodeStubAssembler {
   TNode<BoolT> IsLocalMarking() {
     TNode<ExternalReference> is_marking_addr = ExternalConstant(
         ExternalReference::heap_is_marking_flag_address(this->isolate()));
-    return Word32NotEqual(
-        Word32And(Load<Uint8T>(is_marking_addr),
-                  Int32Constant(static_cast<uint8_t>(
-                      IsolateMarkingFlag::kLocalMajorMarking |
-                      IsolateMarkingFlag::kLocalMinorMarking))),
-        Int32Constant(0));
-  }
-
-  TNode<BoolT> IsMajorMarking() {
-    TNode<ExternalReference> is_marking_addr = ExternalConstant(
-        ExternalReference::heap_is_marking_flag_address(this->isolate()));
-    return Word32NotEqual(
-        Word32And(Load<Uint8T>(is_marking_addr),
-                  Int32Constant(static_cast<uint8_t>(
-                      IsolateMarkingFlag::kLocalMajorMarking))),
-        Int32Constant(0));
-  }
-
-  TNode<BoolT> IsMinorMarking() {
-    TNode<ExternalReference> is_marking_addr = ExternalConstant(
-        ExternalReference::heap_is_marking_flag_address(this->isolate()));
-    return Word32NotEqual(
-        Word32And(Load<Uint8T>(is_marking_addr),
-                  Int32Constant(static_cast<uint8_t>(
-                      IsolateMarkingFlag::kLocalMinorMarking))),
-        Int32Constant(0));
+    return Word32NotEqual(Word32And(Load<Uint8T>(is_marking_addr),
+                                    Int32Constant(static_cast<uint8_t>(
+                                        IsolateMarkingFlag::kLocalMarking))),
+                          Int32Constant(0));
   }
 
   TNode<BoolT> IsSharedMarking() {
@@ -303,7 +281,7 @@ class WriteBarrierCodeStubAssembler : public CodeStubAssembler {
     CSA_DCHECK(this, IsMarking());
 
     Label next(this);
-    GotoIfNot(IsMajorMarking(), &next);
+    GotoIfNot(IsLocalMarking(), &next);
 
     // For this barrier, the slot contains an index into a pointer table and not
     // directly a pointer to a HeapObject. Further, the slot address is tagged
@@ -493,32 +471,7 @@ class WriteBarrierCodeStubAssembler : public CodeStubAssembler {
     return value;
   }
 
-  void IncrementalWriteBarrierMinor(TNode<IntPtrT> slot, TNode<IntPtrT> value,
-                                    SaveFPRegsMode fp_mode, Label* next) {
-    Label check_is_unmarked(this, Label::kDeferred);
-
-    InYoungGeneration(value, &check_is_unmarked, next);
-
-    BIND(&check_is_unmarked);
-
-    GotoIfNot(IsUnmarked(value), next);
-
-    {
-      TNode<ExternalReference> function = ExternalConstant(
-          ExternalReference::write_barrier_marking_from_code_function());
-      TNode<IntPtrT> object = BitcastTaggedToWord(
-          UncheckedParameter<Object>(WriteBarrierDescriptor::kObject));
-      CallCFunctionWithCallerSavedRegisters(
-          function, MachineTypeOf<Int32T>::value, fp_mode,
-          std::make_pair(MachineTypeOf<ExternalReference>::value,
-                         IsolateAddress()),
-          std::make_pair(MachineTypeOf<IntPtrT>::value, object),
-          std::make_pair(MachineTypeOf<IntPtrT>::value, slot));
-      Goto(next);
-    }
-  }
-
-  void IncrementalWriteBarrierMajor(TNode<IntPtrT> slot, TNode<IntPtrT> value,
+  void IncrementalWriteBarrierLocal(TNode<IntPtrT> slot, TNode<IntPtrT> value,
                                     SaveFPRegsMode fp_mode, Label* next) {
     Label marking_cpp_slow_path(this);
 
@@ -629,18 +582,6 @@ class WriteBarrierCodeStubAssembler : public CodeStubAssembler {
 
       Goto(next);
     }
-  }
-
-  void IncrementalWriteBarrierLocal(TNode<IntPtrT> slot, TNode<IntPtrT> value,
-                                    SaveFPRegsMode fp_mode, Label* next) {
-    Label is_minor(this), is_major(this);
-    Branch(IsMinorMarking(), &is_minor, &is_major);
-
-    BIND(&is_minor);
-    IncrementalWriteBarrierMinor(slot, value, fp_mode, next);
-
-    BIND(&is_major);
-    IncrementalWriteBarrierMajor(slot, value, fp_mode, next);
   }
 
   void GenerateRecordWrite(SaveFPRegsMode fp_mode) {
@@ -1546,39 +1487,51 @@ TF_BUILTIN(NewHeapNumber, CodeStubAssembler) {
 
 TF_BUILTIN(AllocateInYoungGeneration, CodeStubAssembler) {
   auto requested_size = UncheckedParameter<IntPtrT>(Descriptor::kRequestedSize);
-  CSA_CHECK(this, IsValidPositiveSmi(requested_size));
+  CSA_DCHECK(this, WordIsAligned(requested_size, kTaggedSize));
+  CSA_CHECK(this,
+            UintPtrLessThanOrEqual(requested_size, IntPtrConstant(kMaxInt)));
 
   TNode<Smi> allocation_flags = SmiConstant(Smi::FromInt(kTaggedAligned));
   TailCallRuntime(Runtime::kAllocateInYoungGeneration, NoContextConstant(),
-                  SmiFromIntPtr(requested_size), allocation_flags);
+                  SmiFromIntPtr(WordShr(requested_size, kTaggedSizeLog2)),
+                  allocation_flags);
 }
 
 TF_BUILTIN(AllocateInOldGeneration, CodeStubAssembler) {
   auto requested_size = UncheckedParameter<IntPtrT>(Descriptor::kRequestedSize);
-  CSA_CHECK(this, IsValidPositiveSmi(requested_size));
+  CSA_DCHECK(this, WordIsAligned(requested_size, kTaggedSize));
+  CSA_CHECK(this,
+            UintPtrLessThanOrEqual(requested_size, IntPtrConstant(kMaxInt)));
 
   TNode<Smi> runtime_flags = SmiConstant(Smi::FromInt(kTaggedAligned));
   TailCallRuntime(Runtime::kAllocateInOldGeneration, NoContextConstant(),
-                  SmiFromIntPtr(requested_size), runtime_flags);
+                  SmiFromIntPtr(WordShr(requested_size, kTaggedSizeLog2)),
+                  runtime_flags);
 }
 
 #if V8_ENABLE_WEBASSEMBLY
 TF_BUILTIN(WasmAllocateInYoungGeneration, CodeStubAssembler) {
   auto requested_size = UncheckedParameter<IntPtrT>(Descriptor::kRequestedSize);
-  CSA_CHECK(this, IsValidPositiveSmi(requested_size));
+  CSA_DCHECK(this, WordIsAligned(requested_size, kTaggedSize));
+  CSA_CHECK(this,
+            UintPtrLessThanOrEqual(requested_size, IntPtrConstant(kMaxInt)));
 
   TNode<Smi> allocation_flags = SmiConstant(Smi::FromInt(kTaggedAligned));
   TailCallRuntime(Runtime::kAllocateInYoungGeneration, NoContextConstant(),
-                  SmiFromIntPtr(requested_size), allocation_flags);
+                  SmiFromIntPtr(WordShr(requested_size, kTaggedSizeLog2)),
+                  allocation_flags);
 }
 
 TF_BUILTIN(WasmAllocateInOldGeneration, CodeStubAssembler) {
   auto requested_size = UncheckedParameter<IntPtrT>(Descriptor::kRequestedSize);
-  CSA_CHECK(this, IsValidPositiveSmi(requested_size));
+  CSA_DCHECK(this, WordIsAligned(requested_size, kTaggedSize));
+  CSA_CHECK(this,
+            UintPtrLessThanOrEqual(requested_size, IntPtrConstant(kMaxInt)));
 
   TNode<Smi> runtime_flags = SmiConstant(Smi::FromInt(kTaggedAligned));
   TailCallRuntime(Runtime::kAllocateInOldGeneration, NoContextConstant(),
-                  SmiFromIntPtr(requested_size), runtime_flags);
+                  SmiFromIntPtr(WordShr(requested_size, kTaggedSizeLog2)),
+                  runtime_flags);
 }
 
 TF_BUILTIN(WasmAllocateInSharedHeap, CodeStubAssembler) {
@@ -1842,7 +1795,7 @@ TF_BUILTIN(CreateDataProperty, CodeStubAssembler) {
 }
 
 TF_BUILTIN(FindNonDefaultConstructorOrConstruct, CodeStubAssembler) {
-  auto this_function = Parameter<JSFunction>(Descriptor::kThisFunction);
+  auto super_constructor = Parameter<Object>(Descriptor::kSuperConstructor);
   auto new_target = Parameter<JSReceiver>(Descriptor::kNewTarget);
   auto context = Parameter<Context>(Descriptor::kContext);
 
@@ -1850,7 +1803,7 @@ TF_BUILTIN(FindNonDefaultConstructorOrConstruct, CodeStubAssembler) {
   Label found_default_base_ctor(this, &constructor),
       found_something_else(this, &constructor);
 
-  FindNonDefaultConstructor(this_function, constructor,
+  FindNonDefaultConstructor(super_constructor, constructor,
                             &found_default_base_ctor, &found_something_else);
 
   BIND(&found_default_base_ctor);

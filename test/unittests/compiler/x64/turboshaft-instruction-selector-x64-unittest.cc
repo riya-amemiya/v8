@@ -2681,7 +2681,7 @@ TEST_F(TurboshaftInstructionSelectorTest, CcmpBranchCascadeIneligible) {
     Block *t = m.NewBlock(), *b = m.NewBlock(), *f = m.NewBlock();
     m.Branch(m.Word32Equal(x, m.Int32Constant(1)), t, b);
     m.Bind(b);
-    m.Store(MachineRepresentation::kWord32, mem, m.Int32Constant(0), x,
+    m.Store(MachineRepresentation::kWord32, mem, m.IntPtrConstant(0), x,
             WriteBarrierKind::kNoWriteBarrier);
     m.Branch(m.Word32Equal(x, m.Int32Constant(2)), t, f);
     m.Bind(t);
@@ -3935,6 +3935,107 @@ TEST_F(TurboshaftInstructionSelectorTest, S256SelectAVX10_1) {
 #endif  // V8_ENABLE_SIMD256
 #endif  // V8_ENABLE_AVX10_1
 
+TEST_F(TurboshaftInstructionSelectorTest, SimdBinopStackSlotOperand) {
+  auto check = [&]<typename SimdType>(MachineType machine_type,
+                                      ArchOpcode expected_opcode, bool flipped,
+                                      bool use_avx, auto emit_binop) {
+    // Distinct inputs: RHS may be allocated to a stack slot (with NONE policy
+    // so registers remain preferred) under AVX, or under Legacy SSE when
+    // 16-byte stack alignment is enabled.
+    {
+      StreamBuilder m(this, machine_type, machine_type, machine_type);
+      V<SimdType> lhs = m.Parameter<SimdType>(0);
+      V<SimdType> rhs = m.Parameter<SimdType>(1);
+      m.Return(emit_binop(m, lhs, rhs));
+      Stream s = use_avx ? m.Build(AVX) : m.Build();
+      ASSERT_EQ(1U, s.size());
+      EXPECT_EQ(expected_opcode, s[0]->arch_opcode());
+      ASSERT_EQ(2U, s[0]->InputCount());
+      const auto* output = UnallocatedOperand::cast(s[0]->Output());
+      if (use_avx) {
+        EXPECT_TRUE(output->HasRegisterPolicy());
+      } else {
+        EXPECT_TRUE(output->HasSameAsInputPolicy());
+        EXPECT_EQ(0, output->input_index());
+      }
+      const auto* in0 = UnallocatedOperand::cast(s[0]->InputAt(0));
+      const auto* in1 = UnallocatedOperand::cast(s[0]->InputAt(1));
+      EXPECT_TRUE(in0->HasRegisterPolicy());
+      const bool allow_slot = use_avx || V8_X64_16BYTE_STACK_ALIGNMENT_BOOL;
+      EXPECT_EQ(!allow_slot, in1->HasRegisterPolicy());
+      if (allow_slot) {
+        EXPECT_EQ(UnallocatedOperand::NONE, in1->extended_policy());
+        EXPECT_TRUE(in1->IsUsedAtStart());
+      }
+      EXPECT_EQ(s.ToVreg(flipped ? rhs : lhs), s.ToVreg(in0));
+      EXPECT_EQ(s.ToVreg(flipped ? lhs : rhs), s.ToVreg(in1));
+    }
+    // Repeated input stays in a single register.
+    {
+      StreamBuilder m(this, machine_type, machine_type);
+      V<SimdType> x = m.Parameter<SimdType>(0);
+      m.Return(emit_binop(m, x, x));
+      Stream s = use_avx ? m.Build(AVX) : m.Build();
+      ASSERT_EQ(1U, s.size());
+      EXPECT_EQ(expected_opcode, s[0]->arch_opcode());
+      ASSERT_EQ(2U, s[0]->InputCount());
+      EXPECT_TRUE(
+          UnallocatedOperand::cast(s[0]->InputAt(0))->HasRegisterPolicy());
+      EXPECT_TRUE(
+          UnallocatedOperand::cast(s[0]->InputAt(1))->HasRegisterPolicy());
+      EXPECT_EQ(s.ToVreg(s[0]->InputAt(0)), s.ToVreg(s[0]->InputAt(1)));
+    }
+  };
+
+  const struct {
+    Simd128BinopOp::Kind kind;
+    ArchOpcode expected_opcode;
+    bool flipped;
+  } kSimd128Cases[] = {
+      {Simd128BinopOp::Kind::kI32x4Add, kX64IAdd, false},
+      {Simd128BinopOp::Kind::kF32x4Add, kX64FAdd, false},
+      {Simd128BinopOp::Kind::kS128AndNot, kX64SAndNot, true},
+      {Simd128BinopOp::Kind::kF32x4Pmin, kX64Minps, true},
+      {Simd128BinopOp::Kind::kF32x4RelaxedMin, kX64Minps, false},
+      {Simd128BinopOp::Kind::kI32x4DotI16x8S, kX64I32x4DotI16x8S, false},
+      {Simd128BinopOp::Kind::kI16x8SConvertI32x4, kX64I16x8SConvertI32x4,
+       false},
+  };
+  for (const auto& tc : kSimd128Cases) {
+    for (bool use_avx : {false, true}) {
+      check.operator()<Simd128>(
+          MachineType::Simd128(), tc.expected_opcode, tc.flipped, use_avx,
+          [&](StreamBuilder& m, V<Simd128> lhs, V<Simd128> rhs) {
+            return m.Simd128Binop(lhs, rhs, tc.kind);
+          });
+    }
+  }
+
+#ifdef V8_ENABLE_SIMD256
+  const struct {
+    Simd256BinopOp::Kind kind;
+    ArchOpcode expected_opcode;
+    bool flipped;
+  } kSimd256Cases[] = {
+      {Simd256BinopOp::Kind::kI32x8Add, kX64IAdd, false},
+      {Simd256BinopOp::Kind::kF32x8Add, kX64FAdd, false},
+      {Simd256BinopOp::Kind::kS256AndNot, kX64SAndNot, true},
+      {Simd256BinopOp::Kind::kF32x8Pmin, kX64F32x8Pmin, true},
+      {Simd256BinopOp::Kind::kI32x8DotI16x16S, kX64I32x8DotI16x16S, false},
+      {Simd256BinopOp::Kind::kI16x16SConvertI32x8, kX64I16x16SConvertI32x8,
+       false},
+  };
+  for (const auto& tc : kSimd256Cases) {
+    check.operator()<Simd256>(
+        MachineType::Simd256(), tc.expected_opcode, tc.flipped,
+        /*use_avx=*/true,
+        [&](StreamBuilder& m, V<Simd256> lhs, V<Simd256> rhs) {
+          return m.Simd256Binop(lhs, rhs, tc.kind);
+        });
+  }
+#endif  // V8_ENABLE_SIMD256
+}
+
 TEST_F(TurboshaftInstructionSelectorTest,
        WasmIsolateFieldUsesRootRelativeAddressing) {
   wasm::ValueType kTypes[] = {wasm::kWasmI64};
@@ -3948,6 +4049,70 @@ TEST_F(TurboshaftInstructionSelectorTest,
   EXPECT_EQ(kX64Movq, s[0]->arch_opcode());
   EXPECT_EQ(kMode_Root, s[0]->addressing_mode());
 }
+
+#if V8_ENABLE_SANDBOX
+TEST_F(TurboshaftInstructionSelectorTest,
+       WasmTaggedReturnDecompressionAndCallBufferReuse) {
+  // 4 tagged returns (2 in GP registers, 2 in caller frame stack slots).
+  constexpr wasm::ValueType kMultiRetTypes[] = {
+      wasm::kWasmExternRef, wasm::kWasmExternRef, wasm::kWasmExternRef,
+      wasm::kWasmExternRef};
+  wasm::FunctionSig multi_ret_sig(4, 0, kMultiRetTypes);
+  constexpr wasm::ValueType kI32RetTypes[] = {wasm::kWasmI32};
+  wasm::FunctionSig i32_ret_sig(1, 0, kI32RetTypes);
+
+  StreamBuilder m(this, GetWasmCallDescriptor(zone(), &multi_ret_sig));
+  OpIndex instance = m.Parameter(0);
+  OpIndex callee = m.RelocatableWasmBuiltinCallTarget(Builtin::kWasmTrap);
+
+  const TSCallDescriptor* multi_desc =
+      TSCallDescriptor::Create(GetWasmCallDescriptor(zone(), &multi_ret_sig),
+                               CanThrow{true}, LazyDeoptOnThrow{false}, zone());
+  const TSCallDescriptor* i32_desc =
+      TSCallDescriptor::Create(GetWasmCallDescriptor(zone(), &i32_ret_sig),
+                               CanThrow{true}, LazyDeoptOnThrow{false}, zone());
+
+  // Earlier call in the same block returning i32. Because InstructionSelector
+  // visits operations bottom-up, this call is selected *after* `call1`,
+  // ensuring CallBuffer::InitializeFor clears `outputs_to_decompress`.
+  m.Call(callee, {instance}, i32_desc);
+
+  // Later call: mixed Tagged() and Compressed() projections across register
+  // and stack return slots (simulating DecompressionOptimization marking
+  // projections 1 and 3 as Compressed).
+  OpIndex call1 = m.Call(callee, {instance}, multi_desc);
+  OpIndex r0 = m.Projection(call1, 0);
+  OpIndex r1 = m.Projection(call1, 1);
+  OpIndex r2 = m.Projection(call1, 2);
+  OpIndex r3 = m.Projection(call1, 3);
+  m.output_graph().Get(r1).Cast<ProjectionOp>().rep =
+      RegisterRepresentation::Compressed();
+  m.output_graph().Get(r3).Cast<ProjectionOp>().rep =
+      RegisterRepresentation::Compressed();
+
+  m.Return(m.Word32Constant(0), base::VectorOf({r0, r1, r2, r3}));
+  Stream s = m.Build(kAllExceptNopInstructions);
+
+  // Expected order:
+  //   earlier i32 call (kArchCallWasmFunction) -- no stale decompression ops
+  //   call1 (kArchCallWasmFunction)
+  //   r0 decompress (kX64MovqDecompressTagged)
+  //   r1 zero-extend (kX64Movl)
+  //   r2 peek + decompress (kX64Peek, kX64MovqDecompressTagged)
+  //   r3 peek + zero-extend (kX64Peek, kX64Movl)
+  //   return (kArchRet)
+  ASSERT_EQ(9U, s.size());
+  EXPECT_EQ(kArchCallWasmFunction, s[0]->arch_opcode());
+  EXPECT_EQ(kArchCallWasmFunction, s[1]->arch_opcode());
+  EXPECT_EQ(kX64MovqDecompressTagged, s[2]->arch_opcode());
+  EXPECT_EQ(kX64Movl, s[3]->arch_opcode());
+  EXPECT_EQ(kX64Peek, s[4]->arch_opcode());
+  EXPECT_EQ(kX64MovqDecompressTagged, s[5]->arch_opcode());
+  EXPECT_EQ(kX64Peek, s[6]->arch_opcode());
+  EXPECT_EQ(kX64Movl, s[7]->arch_opcode());
+  EXPECT_EQ(kArchRet, s[8]->arch_opcode());
+}
+#endif  // V8_ENABLE_SANDBOX
 
 #endif  // V8_ENABLE_WEBASSEMBLY
 

@@ -4433,14 +4433,16 @@ Reduction JSCallReducer::ReduceCallWasmFunction(
 
   // Keep the instance data (and thus the NativeModule) alive via a GC root.
   broker()->CanonicalPersistentHandle(instance_data);
+  Handle<WasmInternalFunction> internal_function =
+      broker()->CanonicalPersistentHandle(function_data->internal());
 
   // TODO(mliedtke): We should be able to remove module, signature, native
   // module and function index from the SharedFunctionInfoRef. However, for some
   // reason I may dereference the SharedFunctionInfoRef here but not in
   // JSInliningHeuristic later on.
-  const Operator* op =
-      javascript()->CallWasm(native_module, wasm_function_index, shared,
-                             p.feedback(), instance_data->break_on_entry());
+  const Operator* op = javascript()->CallWasm(
+      native_module, wasm_function_index, shared, p.feedback(),
+      instance_data->break_on_entry(), internal_function);
 
   size_t actual_arity = n.ArgumentCount();
   DCHECK(JSCallNode::kFeedbackVectorIsLastInput);
@@ -6013,33 +6015,54 @@ Reduction JSCallReducer::ReduceJSConstruct(Node* node) {
     OptionalHeapObjectRef feedback_target = feedback.AsCall().target();
     if (feedback_target.has_value() && feedback_target->IsAllocationSite()) {
       // The feedback is an AllocationSite, which means we have called the
-      // Array function and collected transition feedback for the resulting
-      // arrays.  This has to be kept in sync with the implementation in
-      // Ignition.
+      // Array function with new.target equal to Array and collected transition
+      // feedback for the resulting arrays. Keep in sync with
+      // CollectConstructFeedback in ic-callable.tq.
+      JSFunctionRef array_function_ref =
+          native_context().array_function(broker());
+      HeapObjectMatcher mtarget(target);
+      HeapObjectMatcher mnew_target(new_target);
+      auto could_be_array = [&](const HeapObjectMatcher& m) {
+        return !m.HasResolvedValue() ||
+               m.Ref(broker()).equals(array_function_ref);
+      };
+      if (could_be_array(mtarget) && could_be_array(mnew_target)) {
+        Node* array_function =
+            jsgraph()->ConstantNoHole(array_function_ref, broker());
 
-      Node* array_function = jsgraph()->ConstantNoHole(
-          native_context().array_function(broker()), broker());
+        // Check that the {target} and {new_target} are still the
+        // {array_function}.
+        if (!mtarget.HasResolvedValue()) {
+          Node* check = graph()->NewNode(simplified()->ReferenceEqual(), target,
+                                         array_function);
+          effect = graph()->NewNode(
+              simplified()->CheckIf(DeoptimizeReason::kWrongCallTarget), check,
+              effect, control);
+        }
+        if (new_target != target && !mnew_target.HasResolvedValue()) {
+          Node* check = graph()->NewNode(simplified()->ReferenceEqual(),
+                                         new_target, array_function);
+          effect = graph()->NewNode(
+              simplified()->CheckIf(DeoptimizeReason::kWrongCallTarget), check,
+              effect, control);
+        }
 
-      // Check that the {target} is still the {array_function}.
-      Node* check = graph()->NewNode(simplified()->ReferenceEqual(), target,
-                                     array_function);
-      effect = graph()->NewNode(
-          simplified()->CheckIf(DeoptimizeReason::kWrongCallTarget), check,
-          effect, control);
-
-      // Turn the {node} into a {JSCreateArray} call.
-      NodeProperties::ReplaceEffectInput(node, effect);
-      // TODO(jgruber): What we really want to check here is the layout of
-      // CreateArray, not JSConstructNode. Coincidentally, the NewTargetIndex
-      // also 1 there.
-      static_assert(JSConstructNode::NewTargetIndex() == 1);
-      node->ReplaceInput(JSConstructNode::NewTargetIndex(), array_function);
-      node->RemoveInput(n.FeedbackVectorIndex());
-      NodeProperties::ChangeOp(
-          node,
-          javascript()->CreateArray(arity, feedback_target->AsAllocationSite(),
-                                    FeedbackSource()));
-      return Changed(node);
+        // Turn the {node} into a {JSCreateArray} call.
+        NodeProperties::ReplaceEffectInput(node, effect);
+        // TODO(jgruber): What we really want to check here is the layout of
+        // CreateArray, not JSConstructNode. Coincidentally, TargetIndex and
+        // NewTargetIndex are 0 and 1 in both.
+        static_assert(JSConstructNode::TargetIndex() == 0);
+        static_assert(JSConstructNode::NewTargetIndex() == 1);
+        node->ReplaceInput(JSConstructNode::TargetIndex(), array_function);
+        node->ReplaceInput(JSConstructNode::NewTargetIndex(), array_function);
+        node->RemoveInput(n.FeedbackVectorIndex());
+        NodeProperties::ChangeOp(
+            node,
+            javascript()->CreateArray(
+                arity, feedback_target->AsAllocationSite(), FeedbackSource()));
+        return Changed(node);
+      }
     } else if (feedback_target.has_value() &&
                !HeapObjectMatcher(new_target).HasResolvedValue() &&
                feedback_target->map(broker()).is_constructor()) {

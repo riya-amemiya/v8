@@ -506,6 +506,11 @@ class DebugInfoImpl {
     WasmCode* new_code = RecompileLiftoffWithBreakpoints(
         func_index, base::VectorOf(breakpoints), dead_breakpoints);
     UpdateReturnAddress(frame, new_code, kAfterBreakpoint);
+    auto it = per_isolate_data_.find(frame->isolate());
+    if (it != per_isolate_data_.end() &&
+        it->second.stepping_frame == frame->id()) {
+      it->second.stepping_frame = NO_ID;
+    }
   }
 
   void ClearStepping(Isolate* isolate) {
@@ -516,11 +521,7 @@ class DebugInfoImpl {
 
   bool IsStepping(WasmFrame* frame) {
     Isolate* isolate = frame->isolate();
-    if (isolate->debug()->last_step_action() == StepInto ||
-        isolate->debug()->break_on_next_function_call() ||
-        isolate->debug()->scheduled_break_on_function_call()) {
-      return true;
-    }
+    if (isolate->debug()->last_step_action() == StepInto) return true;
     if (isolate->debug()->last_step_action() == StepNone) return false;
     base::MutexGuard guard(&mutex_);
     auto it = per_isolate_data_.find(isolate);
@@ -1478,7 +1479,8 @@ bool CheckBreakPoint(Isolate* isolate, DirectHandle<BreakPoint> break_point,
 // static
 MaybeDirectHandle<FixedArray> WasmScript::CheckBreakPoints(
     Isolate* isolate, DirectHandle<Script> script, int position,
-    StackFrameId frame_id) {
+    StackFrameId frame_id, bool* has_break_points) {
+  if (has_break_points != nullptr) *has_break_points = false;
   if (!script->has_wasm_breakpoint_infos()) return {};
 
   DirectHandle<FixedArray> breakpoint_infos(script->wasm_breakpoint_infos(),
@@ -1496,14 +1498,13 @@ MaybeDirectHandle<FixedArray> WasmScript::CheckBreakPoints(
 
   DirectHandle<Object> break_points(breakpoint_info->break_points(), isolate);
   if (!IsFixedArray(*break_points)) {
-    if (!CheckBreakPoint(isolate, Cast<BreakPoint>(break_points), frame_id)) {
-      // A breakpoint that doesn't break mutes traps. (Rule enables the
-      // "Never Pause Here" feature.)
-      isolate->debug()->SetMutedWasmLocation(script, position);
+    DirectHandle<BreakPoint> break_point = Cast<BreakPoint>(break_points);
+    if (has_break_points != nullptr) {
+      *has_break_points = break_point->id() != Debug::kInstrumentationId;
+    }
+    if (!CheckBreakPoint(isolate, break_point, frame_id)) {
       return {};
     }
-    // If breakpoint does fire, clear any prior muting behavior.
-    isolate->debug()->ClearMutedLocation();
     DirectHandle<FixedArray> break_points_hit =
         isolate->factory()->NewFixedArray(1);
     break_points_hit->set(0, *break_points);
@@ -1518,6 +1519,9 @@ MaybeDirectHandle<FixedArray> WasmScript::CheckBreakPoints(
   for (uint32_t i = 0; i < array_len; ++i) {
     DirectHandle<BreakPoint> break_point(Cast<BreakPoint>(array->get(i)),
                                          isolate);
+    if (has_break_points != nullptr) {
+      *has_break_points |= break_point->id() != Debug::kInstrumentationId;
+    }
     if (CheckBreakPoint(isolate, break_point, frame_id)) {
       break_points_hit->set(break_points_hit_count++, *break_point);
     }

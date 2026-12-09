@@ -2358,7 +2358,7 @@ class V8_EXPORT_PRIVATE CodeStubAssembler
                                         Label* if_bailout);
   TNode<Object> GetConstructor(TNode<Map> map);
 
-  void FindNonDefaultConstructor(TNode<JSFunction> this_function,
+  void FindNonDefaultConstructor(TNode<Object> super_constructor,
                                  TVariable<Object>& constructor,
                                  Label* found_default_base_ctor,
                                  Label* found_something_else);
@@ -2480,6 +2480,12 @@ class V8_EXPORT_PRIVATE CodeStubAssembler
   // The call count is located at feedback_vector[slot_id + 1].
   void IncrementCallCount(TNode<FeedbackVector> feedback_vector,
                           TNode<UintPtrT> slot_id);
+
+  // Resuming a generator reenters its function through the unoptimized
+  // prologue, which counts the resume as another invocation. This undoes
+  // that, so that call frequencies inside resumable functions are relative
+  // to actual calls.
+  void UndoInvocationCountForResume(TNode<FeedbackVector> feedback_vector);
 
   // Specify DestroySource{true} if {from_array} is being supplanted by
   // {to_array}. This offers a slight performance benefit by simply copying the

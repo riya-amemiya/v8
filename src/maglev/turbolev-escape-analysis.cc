@@ -1929,7 +1929,8 @@ class Elider {
 
   // We constant-fold BranchIfReferenceEqual if either its left or right input
   // is an elided object.
-  ProcessResult Process(BranchIfReferenceEqual* node, const ProcessingState&) {
+  ProcessResult Process(BranchIfReferenceEqual* node,
+                        const ProcessingState& state) {
     InlinedAllocation* left_alloc =
         data_.TryGetCandidateInlinedAllocation(node->LeftInput().node());
     InlinedAllocation* right_alloc =
@@ -1939,20 +1940,10 @@ class Elider {
       return ProcessResult::kContinue;
     }
 
-    // TODO(dmercadier): when folding this branch, we should also mark the
-    // non-taken side as Unreachable (eg, by calling RemovePredecessorFollowing
-    // and set_may_have_unreachable_blocks).
-    BasicBlock* target;
-    if (left_alloc && right_alloc) {
-      // Both left and right inputs were elided, checking if they are the same
-      // object or not.
-      target = left_alloc == right_alloc ? node->if_true() : node->if_false();
-    } else {
-      // Only one input was elided ==> they can't be the same object.
-      target = node->if_false();
-    }
-    node->OverwriteWith<Jump>();
-    node->Cast<Jump>()->set_target(target);
+    // If both inputs were elided, check whether they are the same allocation;
+    // if only one was elided, they cannot be the same object.
+    bool if_true = left_alloc && right_alloc && left_alloc == right_alloc;
+    data_.graph->FoldBranch(state.block(), if_true);
     return ProcessResult::kRevisit;
   }
 
@@ -2032,19 +2023,6 @@ class FieldValuesRestorer {
 void EscapeAnalysis::ElideCandidates() {
   TRACE("\n\nEscapeAnalysis::ElideCandidates");
 
-  // This phase will update some deopt frames, thus rendering the recorded deopt
-  // frames in the graph stale. We thus clear them now.
-  // Note that we don't repopulate eager_deopt_top_frames_ and
-  // lazy_deopt_top_frames_ in the graph since the Turbolev pipeline with this
-  // escape analysis will never read this again. In particular,
-  // UnwrapDeoptFrames (which is the main place where those frames are read)
-  // doesn't handle recursive (and mutually recursive) objects, and adding
-  // support for this would add a significant cost with no obvious benefits, so
-  // we just avoid calling UnwrapDeoptFrames.
-  // TODO(dmercadier): handle recursive VirtualObjects in UnwrapDeoptFrames and
-  // start recording DeoptFrames when we create them.
-  data_.graph->ClearRecordedFrames();
-
   // The order of the processors in the following GraphMultiProcessor is
   // important:
   //
@@ -2061,6 +2039,10 @@ void EscapeAnalysis::ElideCandidates() {
   GraphMultiProcessor<FieldValuesRestorer, Elider, DeoptFrameUpdater> processor(
       FieldValuesRestorer{data_}, Elider{data_}, DeoptFrameUpdater{data_});
   processor.ProcessGraph(data_.graph);
+
+  if (data_.graph->may_have_unreachable_blocks()) {
+    data_.graph->RemoveUnreachableBlocks();
+  }
 }
 
 namespace {

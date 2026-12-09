@@ -2040,9 +2040,8 @@ void CallableTask::BriefPrintDetails(std::ostream& os) {
   os << " callable=" << Brief(callable());
 }
 
-int HeapObject::SizeFromMap(Tagged<Map> map) const {
-  int instance_size = map->instance_size();
-  if (instance_size != kVariableSizeSentinel) return instance_size;
+int HeapObject::SizeFromMapSlow(Tagged<Map> map) const {
+  DCHECK_EQ(map->instance_size(), kVariableSizeSentinel);
   // Only inline the most frequent cases.
   InstanceType instance_type = map->instance_type();
   if (instance_type == MAP_TYPE) {
@@ -2167,11 +2166,11 @@ int HeapObject::SizeFromMap(Tagged<Map> map) const {
         UncheckedCast<WasmTypeInfo>(this)->supertypes_length());
   }
   if (instance_type == WASM_STRUCT_TYPE) {
-    return WasmStruct::GcSafeSize(map);
+    return WasmStruct::DecodeInstanceSizeFromMap(map);
   }
   if (instance_type == WASM_CUSTOM_MAP_TYPE) {
     // Not a typo: WasmCustomMap reuses some WasmStruct infrastructure.
-    return WasmStruct::GcSafeSize(map);
+    return WasmStruct::DecodeInstanceSizeFromMap(map);
   }
   if (instance_type == WASM_ARRAY_TYPE) {
     return WasmArray::SizeFor(map, UncheckedCast<WasmArray>(this)->length());
@@ -2208,14 +2207,6 @@ int HeapObject::SizeFromMap(Tagged<Map> map) const {
         UncheckedCast<TurboshaftFloat64SetType>(this)->set_size());
   }
   UNREACHABLE();
-}
-
-SafeHeapObjectSize HeapObject::SafeSizeFromMap(Tagged<Map> map) const {
-  const int unsafe_size = SizeFromMap(map);
-  // The uint32_t cast may convert a negative number into any index within 4G.
-  // Subsequently converting this size to other unsigned sizes is safe as
-  // there's just extensions with zeros.
-  return SafeHeapObjectSize(static_cast<uint32_t>(unsafe_size));
 }
 
 bool HeapObject::NeedsRehashing() const {
@@ -3013,7 +3004,7 @@ template <class T>
 int AppendUniqueCallbacks(Isolate* isolate, DirectHandle<ArrayList> callbacks,
                           DirectHandle<typename T::Array> array,
                           int valid_descriptors) {
-  uint32_t nof_callbacks = callbacks->ulength().value();
+  const uint32_t nof_callbacks = callbacks->length().value();
 
   // Fill in new callback descriptors.  Process the callbacks from
   // back to front so that the last callback with a given name takes
@@ -3058,8 +3049,8 @@ int AccessorInfo::AppendUnique(Isolate* isolate,
                                int valid_descriptors) {
   auto callbacks = Cast<ArrayList>(descriptors);
   DCHECK_GE(
-      array->ulength().value(),
-      callbacks->ulength().value() + static_cast<uint32_t>(valid_descriptors));
+      array->length().value(),
+      callbacks->length().value() + static_cast<uint32_t>(valid_descriptors));
   return AppendUniqueCallbacks<FixedArrayAppender>(isolate, callbacks, array,
                                                    valid_descriptors);
 }
@@ -4440,8 +4431,8 @@ void WriteChunkListToFlat(Tagged<FixedArray> chunk_list_head,
   while (true) {
     Tagged<Object> maybe_next_chunk = chunk->get(0);
     bool is_last_chunk = IsUndefined(maybe_next_chunk);
-    uint32_t chunk_len = chunk->ulength().value();
-    uint32_t length = is_last_chunk ? last_chunk_length : chunk_len;
+    const uint32_t chunk_len = chunk->length().value();
+    const uint32_t length = is_last_chunk ? last_chunk_length : chunk_len;
     CHECK_GT(length, 0);
     CHECK_LE(length, chunk_len);
 
@@ -4470,7 +4461,7 @@ void WriteChunkListToFlat(Tagged<FixedArray> chunk_list_head,
           // Repeat is only possible when the previous element is not special.
           DCHECK_GE(i, 1);
           DCHECK(IsString(last_element));
-          DCHECK_IMPLIES(i == 1, prev_chunk->get(prev_chunk->ulength().value() -
+          DCHECK_IMPLIES(i == 1, prev_chunk->get(prev_chunk->length().value() -
                                                  1) == last_element);
           DCHECK_IMPLIES(i > 1, chunk->get(i - 1) == last_element);
         }
@@ -4685,7 +4676,7 @@ Maybe<bool> JSProxy::SetPrototype(Isolate* isolate, DirectHandle<JSProxy> proxy,
 
 bool JSArray::SetLengthWouldNormalize(uint32_t new_length) {
   if (!HasFastElements()) return false;
-  uint32_t capacity = elements()->ulength().value();
+  const uint32_t capacity = elements()->length().value();
   uint32_t new_capacity;
   return JSArray::SetLengthWouldNormalize(Isolate::Current()->heap(),
                                           new_length) &&
@@ -5166,7 +5157,7 @@ void HashTable<Derived, Shape>::IteratePrefix(ObjectVisitor* v) {
 template <typename Derived, typename Shape>
 void HashTable<Derived, Shape>::IterateElements(ObjectVisitor* v) {
   BodyDescriptorBase::IteratePointers(
-      this, kElementsStartOffset, SizeFor(static_cast<int>(ulength().value())),
+      this, kElementsStartOffset, SizeFor(static_cast<int>(length().value())),
       v);
 }
 
@@ -5579,7 +5570,7 @@ int BaseNameDictionary<Derived, Shape>::NextEnumerationIndex(
     // If not, we generate new indices for the properties.
     DirectHandle<FixedArray> iteration_order =
         IterationIndices(isolate, dictionary);
-    uint32_t length = iteration_order->ulength().value();
+    const uint32_t length = iteration_order->length().value();
     DCHECK_LE(length, dictionary->NumberOfElements());
 
     // Iterate over the dictionary using the enumeration order and update
@@ -5845,7 +5836,7 @@ void NumberDictionary::CopyValuesTo(Tagged<FixedArray> elements) {
       elements->set(pos++, this->ValueAt(i), *mode);
     }
   }
-  DCHECK_EQ(pos, elements->ulength().value());
+  DCHECK_EQ(pos, elements->length().value());
 }
 
 template <typename Derived, typename Shape>
@@ -5915,7 +5906,7 @@ template <typename Derived, typename Shape>
 void ObjectHashTableBase<Derived, Shape>::FillEntriesWithHoles(
     DirectHandle<Derived> table) {
   auto roots = GetReadOnlyRoots();
-  uint32_t length = table->ulength().value();
+  const uint32_t length = table->length().value();
   for (uint32_t i = Derived::EntryToIndex(InternalIndex(0)); i < length; i++) {
     table->set_the_hole(roots, i);
   }

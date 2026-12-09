@@ -53,21 +53,6 @@ Instruction* GetLastInstruction(InstructionSequence* code,
 
 }  // namespace
 
-using DelayedInsertionMapKey = std::pair<ParallelMove*, InstructionOperand>;
-
-struct DelayedInsertionMapCompare {
-  bool operator()(const DelayedInsertionMapKey& a,
-                  const DelayedInsertionMapKey& b) const {
-    if (a.first == b.first) {
-      return a.second.Compare(b.second);
-    }
-    return a.first < b.first;
-  }
-};
-
-using DelayedInsertionMap = ZoneMap<DelayedInsertionMapKey, InstructionOperand,
-                                    DelayedInsertionMapCompare>;
-
 UsePosition::UsePosition(LifetimePosition pos, InstructionOperand* operand,
                          void* hint, UsePositionHintType hint_type)
     : operand_(operand), hint_(hint), pos_(pos), flags_(0) {
@@ -169,7 +154,8 @@ LiveRange::LiveRange(int relative_id, MachineRepresentation rep,
       positions_span_(),
       top_level_(top_level),
       next_(nullptr),
-      current_interval_(intervals_.begin()) {
+      current_interval_(intervals_.begin()),
+      unhandled_queue_index_(kNotInUnhandledQueue) {
   DCHECK(AllocatedOperand::IsSupportedRepresentation(rep));
   bits_ = AssignedRegisterField::encode(kUnassignedRegister) |
           RepresentationField::encode(rep) |
@@ -213,11 +199,16 @@ void LiveRange::VerifyIntervals() const {
 
 void LiveRange::set_assigned_register(int reg) {
   DCHECK(!HasRegisterAssigned() && !spilled());
+  DCHECK_NE(reg, kUnassignedRegister);
+  DCHECK(!IsInUnhandledQueue());
   bits_ = AssignedRegisterField::update(bits_, reg);
+  next_start_ = LifetimePosition::Invalid();
 }
 
 void LiveRange::AttachToNext(Zone* zone) {
   DCHECK_NOT_NULL(next_);
+  DCHECK(!IsInUnhandledQueue());
+  DCHECK(!next_->IsInUnhandledQueue());
 
   // Update cache for `TopLevelLiveRange::GetChildCovers()`.
   auto& children = TopLevel()->children_;
@@ -243,15 +234,18 @@ void LiveRange::AttachToNext(Zone* zone) {
 
 void LiveRange::Unspill() {
   DCHECK(spilled());
+  DCHECK(!HasRegisterAssigned());
+  DCHECK(!IsInUnhandledQueue());
   set_spilled(false);
-  bits_ = AssignedRegisterField::update(bits_, kUnassignedRegister);
 }
 
 void LiveRange::Spill() {
   DCHECK(!spilled());
   DCHECK(!TopLevel()->HasNoSpillType());
+  DCHECK(!IsInUnhandledQueue());
   set_spilled(true);
   bits_ = AssignedRegisterField::update(bits_, kUnassignedRegister);
+  unhandled_queue_index_ = kNotInUnhandledQueue;
 }
 
 RegisterKind LiveRange::kind() const {
@@ -391,6 +385,7 @@ void LiveRange::AdvanceLastProcessedMarker(
 LiveRange* LiveRange::SplitAt(LifetimePosition position, Zone* zone) {
   CHECK_LT(Start(), position);
   CHECK_GT(End(), position);
+  DCHECK(!IsInUnhandledQueue());
 
   int new_id = TopLevel()->GetNextChildId();
   LiveRange* result =
@@ -593,6 +588,7 @@ LifetimePosition LiveRange::NextEndAfter(LifetimePosition position) {
 }
 
 LifetimePosition LiveRange::NextStartAfter(LifetimePosition position) {
+  DCHECK(HasRegisterAssigned());
   // NOTE: A binary search was measured to be slower, e.g., on the binary from
   // https://crbug.com/v8/9529.
   UseIntervalVector::iterator interval =
@@ -1545,10 +1541,11 @@ void ConstraintBuilder::MeetRegisterConstraintsForLastInstructionInBlock(
     int output_vreg = output->virtual_register();
     TopLevelLiveRange* range = data()->GetLiveRangeFor(output_vreg);
     bool assigned = false;
+    DCHECK_IMPLIES(last_instruction->IsCall(), output->HasFixedPolicy());
     if (output->HasFixedPolicy()) {
       AllocateFixed(output, false, true);
       // This value is produced on the stack, we never need to spill it.
-      if (output->IsStackSlot()) {
+      if (output->IsAnyStackSlot()) {
         DCHECK(LocationOperand::cast(output)->index() <
                data()->frame()->GetSpillSlotCount());
         range->SetSpillOperand(LocationOperand::cast(output));
@@ -1603,6 +1600,7 @@ void ConstraintBuilder::MeetConstraintsAfter(int instr_index) {
     TopLevelLiveRange* range =
         data()->GetLiveRangeFor(first_output->virtual_register());
     bool assigned = false;
+    DCHECK_IMPLIES(first->IsCall(), first_output->HasFixedPolicy());
     if (first_output->HasFixedPolicy()) {
       int output_vreg = first_output->virtual_register();
       UnallocatedOperand output_copy(UnallocatedOperand::REGISTER_OR_SLOT,
@@ -1615,7 +1613,7 @@ void ConstraintBuilder::MeetConstraintsAfter(int instr_index) {
       AllocateFixed(first_output, false, true);
 
       // This value is produced on the stack, we never need to spill it.
-      if (first_output->IsStackSlot()) {
+      if (first_output->IsAnyStackSlot()) {
         DCHECK(LocationOperand::cast(first_output)->index() <
                data()->frame()->GetTotalFrameSlotCount());
         // InitializeCallBuffer keeps stack returns off the call's outputs;
@@ -2875,38 +2873,96 @@ const char* RegisterAllocator::RegisterName(int register_code,
   return RegisterName(register_code, RegisterKindFor(rep));
 }
 
-size_t LinearScanAllocator::UnhandledLiveRangeQueue::erase(LiveRange* range) {
-  size_t idx = FindIndexInHeap(0, range);
-  if (idx < buffer_.size()) {
-    // Overwrite `idx` with its parent, that with its parent, etc. Each slot
-    // receives a higher-priority element, so this stays a heap with the root
-    // duplicated in one child, and `pop()` removes the extra root.
-    while (idx > 0) {
-      size_t parent = (idx - 1) / 2;
-      buffer_[idx] = buffer_[parent];
-      idx = parent;
-    }
-    pop();
-    SLOW_DCHECK(std::is_heap(buffer_.begin(), buffer_.end(), compare_));
-    return 1;
+void LinearScanAllocator::UnhandledLiveRangeQueue::SiftUp(size_t hole,
+                                                          LiveRange* value,
+                                                          size_t root) {
+  DCHECK_LT(hole, buffer_.size());
+  LiveRange** data = buffer_.data();
+  while (hole > root) {
+    size_t parent = (hole - 1) / 2;
+    DCHECK_GE(parent, root);
+    LiveRange* parent_range = data[parent];
+    if (!value->ShouldBeAllocatedBefore(parent_range)) break;
+    data[hole] = parent_range;
+    parent_range->set_unhandled_queue_index(static_cast<uint32_t>(hole));
+    hole = parent;
   }
-  return 0;
+  data[hole] = value;
+  value->set_unhandled_queue_index(static_cast<uint32_t>(hole));
+  DCHECK_IMPLIES(hole > 0,
+                 !value->ShouldBeAllocatedBefore(data[(hole - 1) / 2]));
+  DCHECK_IMPLIES(2 * hole + 1 < buffer_.size(),
+                 !data[2 * hole + 1]->ShouldBeAllocatedBefore(value));
+  DCHECK_IMPLIES(2 * hole + 2 < buffer_.size(),
+                 !data[2 * hole + 2]->ShouldBeAllocatedBefore(value));
 }
 
-size_t LinearScanAllocator::UnhandledLiveRangeQueue::FindIndexInHeap(
-    size_t i, LiveRange* target) const {
-  if (i >= buffer_.size()) return buffer_.size();
+void LinearScanAllocator::UnhandledLiveRangeQueue::SiftDown(size_t root,
+                                                            LiveRange* value) {
+  LiveRange** data = buffer_.data();
+  size_t size = buffer_.size();
+  size_t hole = root;
+  // Floyd's bottom-up sift-down: sift the hole to a leaf using 1 comparison
+  // per level, then sift `value` back up.
+  while (true) {
+    size_t right = 2 * hole + 2;
+    if (right >= size) break;
+    size_t child = right - 1;
+    LiveRange* child_range = data[child];
+    LiveRange* right_range = data[right];
+    if (right_range->ShouldBeAllocatedBefore(child_range)) {
+      child = right;
+      child_range = right_range;
+    }
+    data[hole] = child_range;
+    child_range->set_unhandled_queue_index(static_cast<uint32_t>(hole));
+    hole = child;
+  }
+  size_t left = 2 * hole + 1;
+  if (left < size) {
+    LiveRange* left_range = data[left];
+    data[hole] = left_range;
+    left_range->set_unhandled_queue_index(static_cast<uint32_t>(hole));
+    hole = left;
+  }
+  SiftUp(hole, value, root);
+}
 
-  if (buffer_[i] == target) return i;
+void LinearScanAllocator::UnhandledLiveRangeQueue::insert(LiveRange* range) {
+  DCHECK(!range->HasRegisterAssigned());
+  DCHECK(!range->spilled());
+  DCHECK(!range->IsInUnhandledQueue());
+  size_t idx = buffer_.size();
+  CHECK_LT(idx, LiveRange::kNotInUnhandledQueue);
+  buffer_.push_back(range);
+  SiftUp(idx, range);
+}
 
-  // If target should be allocated before buffer_[i] (i.e. target->start_ <
-  // buffer_[i]->start_), then target cannot be buffer_[i] or any of its
-  // descendants in this heap.
-  if (compare_(buffer_[i], target)) return buffer_.size();
+void LinearScanAllocator::UnhandledLiveRangeQueue::pop() {
+  DCHECK(!empty());
+  DCHECK_EQ(buffer_[0]->unhandled_queue_index(), 0u);
+  buffer_[0]->set_unhandled_queue_index(LiveRange::kNotInUnhandledQueue);
+  LiveRange* last = buffer_.back();
+  buffer_.pop_back();
+  if (!buffer_.empty()) {
+    SiftDown(0, last);
+  }
+}
 
-  size_t left = FindIndexInHeap(2 * i + 1, target);
-  if (left < buffer_.size()) return left;
-  return FindIndexInHeap(2 * i + 2, target);
+void LinearScanAllocator::UnhandledLiveRangeQueue::erase(LiveRange* range) {
+  uint32_t idx = range->unhandled_queue_index();
+  CHECK_LT(idx, buffer_.size());
+  CHECK_EQ(buffer_[idx], range);
+  range->set_unhandled_queue_index(LiveRange::kNotInUnhandledQueue);
+  LiveRange* last = buffer_.back();
+  buffer_.pop_back();
+  if (idx < buffer_.size()) {
+    if (idx > 0 && last->ShouldBeAllocatedBefore(buffer_[(idx - 1) / 2])) {
+      SiftUp(idx, last);
+    } else {
+      SiftDown(idx, last);
+    }
+  }
 }
 
 LinearScanAllocator::LinearScanAllocator(RegisterAllocationData* data,
@@ -2951,9 +3007,7 @@ void LinearScanAllocator::MaybeUndoPreviousSplit(LiveRange* range) {
 
     // Remove the range from unhandled, as attaching it will change its
     // state and hence ordering in the unhandled set.
-    auto removed_cnt = unhandled_live_ranges().erase(to_remove);
-    DCHECK_EQ(removed_cnt, 1);
-    USE(removed_cnt);
+    unhandled_live_ranges().erase(to_remove);
 
     range->AttachToNext(allocation_zone());
   } else if (range->next() != nullptr) {
@@ -3131,9 +3185,7 @@ void LinearScanAllocator::ReloadLiveRanges(
           // Assign the preassigned register if we know. Otherwise, nothing to
           // do as already in unhandeled.
           if (reg != kUnassignedRegister) {
-            auto erased_cnt = unhandled_live_ranges().erase(to_resurrect);
-            DCHECK_EQ(erased_cnt, 1);
-            USE(erased_cnt);
+            unhandled_live_ranges().erase(to_resurrect);
             // We know that there is no conflict with active ranges, so just
             // assign the register to the range.
             to_resurrect = AssignRegisterOnReload(to_resurrect, reg);
@@ -3418,14 +3470,15 @@ void LinearScanAllocator::UpdateDeferredFixedRanges(InstructionBlock* block) {
           // inactive range.
           return;
         }
-        // They overlap. So we need to split active and reschedule it
-        // for allocation.
+        // They overlap. Split at the preceding gap position and reschedule for
+        // allocation so any connecting move coincides with the split start.
         TRACE(
             "Resolving conflict of %d with deferred fixed for register %s\n",
             other->TopLevel()->vreg(),
             RegisterName(other->assigned_register(), other->representation()));
+        LifetimePosition split_pos = next_start.RoundDownToGap();
         LiveRange* split_off =
-            other->SplitAt(next_start, data()->allocation_zone());
+            other->SplitAt(split_pos, data()->allocation_zone());
         // Try to get the same register after the deferred block.
         split_off->set_controlflow_hint(other->assigned_register());
         DCHECK_NE(split_off, other);
@@ -4121,7 +4174,8 @@ bool LinearScanAllocator::TryAllocatePreferredReg(
 
 int LinearScanAllocator::PickRegisterThatIsAvailableLongest(
     LiveRange* current, int hint_reg,
-    base::Vector<const LifetimePosition> free_until_pos) {
+    base::Vector<const LifetimePosition> free_until_pos,
+    base::Vector<const LifetimePosition> block_pos) {
   int num_regs = 0;  // used only for the call to GetFPRegisterSet.
   int num_codes = num_allocatable_registers();
   const int* codes = allocatable_register_codes();
@@ -4136,31 +4190,46 @@ int LinearScanAllocator::PickRegisterThatIsAvailableLongest(
   }
 
   DCHECK_GE(free_until_pos.length(), num_codes);
+  DCHECK_IMPLIES(!block_pos.empty(), block_pos.length() >= num_codes);
 
-  // Find the register which stays free for the longest time. Check for
-  // the hinted register first, as we might want to use that one. Only
-  // count full instructions for free ranges, as an instruction's internal
-  // positions do not help but might shadow a hinted register. This is
-  // typically the case for function calls, where all registered are
-  // cloberred after the call except for the argument registers, which are
-  // set before the call. Hence, the argument registers always get ignored,
-  // as their available time is shorter.
+  auto is_better = [&](int code, int best) {
+    // 1. Prefer the register that stays free for more full instructions.
+    // Ignore sub-instruction positions so hinted call-argument registers
+    // (blocked before a call) still tie with call-clobbered registers.
+    int candidate_free = free_until_pos[code].ToInstructionIndex();
+    int best_free = free_until_pos[best].ToInstructionIndex();
+    if (candidate_free != best_free) return candidate_free > best_free;
+
+    // 2. On an instruction-index tie, avoid registers hard-blocked before the
+    // next gap (which force an immediate tail-spill or oversubscription), even
+    // if hinted. Between two immediately blocked registers, prefer the later
+    // block_pos (e.g. 4*k + 2 over sentinel 0). Registers usable past the next
+    // gap stay tied so call-argument hints still win in step 3.
+    if (!block_pos.empty()) {
+      bool candidate_blocked =
+          block_pos[code].RoundDownToGap() <= current->Start();
+      bool best_blocked = block_pos[best].RoundDownToGap() <= current->Start();
+      if (candidate_blocked != best_blocked) return !candidate_blocked;
+      if (candidate_blocked && block_pos[code] != block_pos[best]) {
+        return block_pos[code] > block_pos[best];
+      }
+    }
+
+    // 3. Keep the hinted register on remaining ties (since reg starts at
+    // hint_reg). Otherwise prefer the first register with no fixed uses to
+    // avoid blocking later hints (and pick byte-addressable registers first on
+    // ia32).
+    if (best == hint_reg) return false;
+    return data()->HasFixedUse(rep, best) && !data()->HasFixedUse(rep, code);
+  };
+
   int reg = (hint_reg == kUnassignedRegister) ? codes[0] : hint_reg;
-  int current_free = free_until_pos[reg].ToInstructionIndex();
   for (int i = 0; i < num_codes; ++i) {
     int code = codes[i];
-    // Prefer registers that have no fixed uses to avoid blocking later hints.
-    // We use the first register that has no fixed uses to ensure we use
-    // byte addressable registers in ia32 first.
-    int candidate_free = free_until_pos[code].ToInstructionIndex();
-    TRACE("Register %s in free until %d\n",
-          RegisterName(code, current->representation()), candidate_free);
-    if ((candidate_free > current_free) ||
-        (candidate_free == current_free && reg != hint_reg &&
-         (data()->HasFixedUse(current->representation(), reg) &&
-          !data()->HasFixedUse(current->representation(), code)))) {
+    TRACE("Register %s in free until %d\n", RegisterName(code, rep),
+          free_until_pos[code].ToInstructionIndex());
+    if (is_better(code, reg)) {
       reg = code;
-      current_free = candidate_free;
     }
   }
 
@@ -4260,7 +4329,7 @@ void LinearScanAllocator::AllocateBlockedReg(LiveRange* current) {
               LifetimePosition::GapFromInstructionIndex(0);
         } else {
           use_pos[aliased_reg] =
-              std::min(block_pos[aliased_reg],
+              std::min(use_pos[aliased_reg],
                        range->NextLifetimePositionRegisterIsBeneficial(
                            current->Start()));
         }
@@ -4320,7 +4389,8 @@ void LinearScanAllocator::AllocateBlockedReg(LiveRange* current) {
   current->RegisterFromControlFlow(&hint_reg) ||
       register_use->HintRegister(&hint_reg) ||
       current->RegisterFromBundle(&hint_reg);
-  int reg = PickRegisterThatIsAvailableLongest(current, hint_reg, use_pos);
+  int reg =
+      PickRegisterThatIsAvailableLongest(current, hint_reg, use_pos, block_pos);
 
   if (use_pos[reg] < register_use->pos()) {
     // If there is a gap position before the next register use, we can
@@ -4345,27 +4415,53 @@ void LinearScanAllocator::AllocateBlockedReg(LiveRange* current) {
                               .NextFullStart());
   }
 
-  // We couldn't spill until the next register use. Split before the register
-  // is blocked, if applicable.
+  // We couldn't spill until the next register use. Split at a gap position
+  // before the register becomes blocked, if applicable, so any connecting move
+  // for the unspilled tail coincides with the start of that tail rather than
+  // clobbering a USED_AT_START input in the preceding gap.
   if (block_pos[reg] < new_end) {
-    // Register becomes blocked before the current range end. Split before that
-    // position.
-    new_end = block_pos[reg].Start();
+    new_end = block_pos[reg].RoundDownToGap();
   }
 
-  // Reaching new_end <= current->Start() means block_pos[reg].Start() clamped
-  // new_end, so even the best register is already blocked at current->Start()
-  // (use_pos[reg] <= block_pos[reg] <= current->Start().End()). Any range with
-  // a gap before register_use->pos() therefore satisfied use_pos[reg] <
-  // register_use->pos() and spilled above, leaving only oversubscription here.
-  CHECK_WITH_MSG(
-      new_end > current->Start(),
-      "Register oversubscription: instruction requires more registers than "
-      "available");
+  if (new_end <= current->Start()) {
+    // Shifting block_pos[reg] to the preceding gap clamped new_end to or before
+    // current->Start() (and any range with a gap before register_use->pos()
+    // already spilled and returned above).
+    //
+    // The one valid case without a gap is when current->Start() is at Gap::END
+    // (4*k + 1), reg only becomes blocked at Instruction::START (4*k + 2, e.g.
+    // fixed outputs or call clobbers), current only needs reg at 4*k + 2
+    // (USED_AT_START), and current's value can already be spilled before
+    // instruction k. Keep reg on [current->Start(), block_pos[reg]) and spill
+    // the tail starting at block_pos[reg]; because ConnectRanges skips spilled
+    // ranges, no connecting move is emitted at 4*k + 1.
+    bool can_spill_tail = current->TopLevel()->HasSpillOperand() ||
+                          current->TopLevel()->spill_start_index() <=
+                              current->Start().ToInstructionIndex();
+    CHECK_WITH_MSG(
+        block_pos[reg] > current->Start() &&
+            register_use->pos() <= block_pos[reg] && can_spill_tail,
+        "Register oversubscription: instruction requires more registers than "
+        "available");
 
-  // Split at the new end if we found one.
-  if (new_end != current->End()) {
+    LiveRange* tail = SplitRangeAt(current, block_pos[reg]);
+    CHECK_NE(tail, current);
+    DCHECK_EQ(tail->Start(), block_pos[reg]);
+    UsePosition* next_reg_use = tail->NextRegisterPosition(tail->Start());
+    if (next_reg_use == nullptr) {
+      Spill(tail);
+    } else {
+      CHECK_WITH_MSG(
+          LifetimePosition::ExistsGapPositionBetween(tail->Start(),
+                                                     next_reg_use->pos()),
+          "Register oversubscription: instruction requires more registers than "
+          "available");
+      SpillBetween(tail, tail->Start(), next_reg_use->pos());
+    }
+  } else if (new_end != current->End()) {
+    // Split at the new end if we found one.
     LiveRange* tail = SplitBetween(current, current->Start(), new_end);
+    CHECK_NE(tail, current);
     AddToUnhandled(tail);
   }
 
@@ -4544,7 +4640,6 @@ void LinearScanAllocator::SpillBetweenUntil(LiveRange* range,
     // If end is an actual use (which it typically is) we have to split
     // so that there is a gap before so that we have space for moving the
     // value into its position.
-    // However, if we have no choice, split right where asked.
     LifetimePosition third_part_end =
         std::max(split_start, end.PrevStart().End());
     // Instead of spliting right after or even before the block boundary,
@@ -4552,6 +4647,11 @@ void LinearScanAllocator::SpillBetweenUntil(LiveRange* range,
     if (data()->IsBlockBoundary(end.Start())) {
       third_part_end = std::max(split_start, end.Start());
     }
+    // Callers pass either an instruction use (where PrevStart().End() is
+    // Gap::END) or a block boundary (handled above). Whenever split_start is
+    // not a gap, callers check ExistsGapPositionBetween so the gap before end
+    // wins std::max.
+    CHECK(third_part_end.IsGapPosition());
 
     LiveRange* third_part =
         SplitBetween(second_part, split_start, third_part_end);
@@ -4938,15 +5038,14 @@ void LiveRangeConnector::ResolveControlFlow(const InstructionBlock* block,
   data()->AddGapMove(gap_index, position, pred_op, cur_op);
 }
 
-void LiveRangeConnector::ConnectRanges(Zone* local_zone) {
-  DelayedInsertionMap delayed_insertion_map(local_zone);
+void LiveRangeConnector::ConnectRanges() {
   const size_t live_ranges_size = data()->live_ranges().size();
   for (TopLevelLiveRange* top_range : data()->live_ranges()) {
     CHECK_EQ(live_ranges_size,
              data()->live_ranges().size());  // TODO(neis): crbug.com/831822
     DCHECK_NOT_NULL(top_range);
     LiveRange* first_range = top_range;
-    for (LiveRange *second_range = first_range->next(); second_range != nullptr;
+    for (LiveRange* second_range = first_range->next(); second_range != nullptr;
          first_range = second_range, second_range = second_range->next()) {
       LifetimePosition pos = second_range->Start();
       // Add gap move if the two live ranges touch and there is no block
@@ -4957,62 +5056,18 @@ void LiveRangeConnector::ConnectRanges(Zone* local_zone) {
           !CanEagerlyResolveControlFlow(GetInstructionBlock(code(), pos))) {
         continue;
       }
+      CHECK(pos.IsGapPosition());
       InstructionOperand prev_operand = first_range->GetAssignedOperand();
       InstructionOperand cur_operand = second_range->GetAssignedOperand();
       if (prev_operand.Equals(cur_operand)) continue;
-      bool delay_insertion = false;
-      Instruction::GapPosition gap_pos;
+      Instruction::GapPosition gap_pos =
+          pos.IsStart() ? Instruction::START : Instruction::END;
       int gap_index = pos.ToInstructionIndex();
-      if (pos.IsGapPosition()) {
-        gap_pos = pos.IsStart() ? Instruction::START : Instruction::END;
-      } else {
-        if (pos.IsStart()) {
-          delay_insertion = true;
-        } else {
-          gap_index++;
-        }
-        gap_pos = delay_insertion ? Instruction::END : Instruction::START;
-      }
-
       ParallelMove* move =
           code()->InstructionAt(gap_index)->GetOrCreateParallelMove(
               gap_pos, code_zone());
-      if (!delay_insertion) {
-        move->AddMove(prev_operand, cur_operand);
-      } else {
-        delayed_insertion_map.insert(
-            std::make_pair(std::make_pair(move, prev_operand), cur_operand));
-      }
+      move->AddMove(prev_operand, cur_operand);
     }
-  }
-  if (delayed_insertion_map.empty()) return;
-  // Insert all the moves which should occur after the stored move.
-  ZoneVector<MoveOperands*> to_insert(local_zone);
-  ZoneVector<MoveOperands*> to_eliminate(local_zone);
-  to_insert.reserve(4);
-  to_eliminate.reserve(4);
-  ParallelMove* moves = delayed_insertion_map.begin()->first.first;
-  for (auto it = delayed_insertion_map.begin();; ++it) {
-    bool done = it == delayed_insertion_map.end();
-    if (done || it->first.first != moves) {
-      // Commit the MoveOperands for current ParallelMove.
-      for (MoveOperands* move : to_eliminate) {
-        move->Eliminate();
-      }
-      for (MoveOperands* move : to_insert) {
-        moves->push_back(move);
-      }
-      if (done) break;
-      // Reset state.
-      to_eliminate.clear();
-      to_insert.clear();
-      moves = it->first.first;
-    }
-    // Gather all MoveOperands for a single ParallelMove.
-    MoveOperands* move =
-        code_zone()->New<MoveOperands>(it->first.second, it->second);
-    moves->PrepareInsertAfter(move, &to_eliminate);
-    to_insert.push_back(move);
   }
 }
 

@@ -1221,20 +1221,21 @@ static void AdvanceBytecodeOffsetOrReturn(MacroAssembler* masm,
                 static_cast<int>(interpreter::Bytecode::kDebugBreakExtraWide));
   __ CmpS64(bytecode, Operand(0x3));
   __ bgt(&process_bytecode);
+  // The code to load the next bytecode is common to both wide and extra wide.
+  // We can hoist them up here. AddS64 has to happen before tmll since it
+  // modifies the condition code.
+  __ AddS64(bytecode_offset, bytecode_offset, Operand(1));
   __ tmll(bytecode, Operand(0x1));
+  __ LoadU8(bytecode, MemOperand(bytecode_array, bytecode_offset));
   __ bne(&extra_wide);
 
-  // Load the next bytecode and update table to the wide scaled table.
-  __ AddS64(bytecode_offset, bytecode_offset, Operand(1));
-  __ LoadU8(bytecode, MemOperand(bytecode_array, bytecode_offset));
+  // Update table to the wide scaled table.
   __ AddS64(bytecode_size_table, bytecode_size_table,
             Operand(kByteSize * interpreter::Bytecodes::kBytecodeCount));
   __ b(&process_bytecode);
 
   __ bind(&extra_wide);
-  // Load the next bytecode and update table to the extra wide scaled table.
-  __ AddS64(bytecode_offset, bytecode_offset, Operand(1));
-  __ LoadU8(bytecode, MemOperand(bytecode_array, bytecode_offset));
+  // Update table to the extra wide scaled table.
   __ AddS64(bytecode_size_table, bytecode_size_table,
             Operand(2 * kByteSize * interpreter::Bytecodes::kBytecodeCount));
 
@@ -1355,8 +1356,9 @@ void Builtins::Generate_BaselineOutOfLinePrologue(MacroAssembler* masm) {
 
     Register sp_minus_frame_size = r1;
     Register interrupt_limit = r0;
-    __ SubS64(sp_minus_frame_size, sp, frame_size);
+    __ CmpU64(sp, frame_size);
     __ blt(&call_stack_guard);
+    __ SubS64(sp_minus_frame_size, sp, frame_size);
     __ LoadStackLimit(interrupt_limit, StackLimitKind::kInterruptStackLimit);
     __ CmpU64(sp_minus_frame_size, interrupt_limit);
     __ blt(&call_stack_guard);
@@ -1531,8 +1533,9 @@ void Builtins::Generate_InterpreterEntryTrampoline(
     __ AddS64(r8, r4, r8);
 
     // Do a stack check to ensure we don't go over the limit.
-    __ SubS64(r8, sp, r8);
+    __ CmpU64(sp, r8);
     __ blt(&stack_overflow);
+    __ SubS64(r8, sp, r8);
     __ CmpU64(r8, __ StackLimitAsMemOperand(StackLimitKind::kRealStackLimit));
     __ blt(&stack_overflow);
 
@@ -4184,8 +4187,9 @@ void JSToWasmWrapperHelper(MacroAssembler* masm, wasm::Promise mode) {
       // Compare sp - total_space with the real stack limit, checking for
       // unsigned underflow.
       Register hypothetical_sp = total_space;
-      __ SubS64(hypothetical_sp, sp, total_space);
+      __ CmpU64(sp, total_space);
       __ blt(&stack_overflow);
+      __ SubS64(hypothetical_sp, sp, total_space);
 
       DEFINE_SCOPED(stack_limit);
       __ LoadStackLimit(stack_limit, StackLimitKind::kRealStackLimit);

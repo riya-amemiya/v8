@@ -1245,7 +1245,7 @@ class MaglevGraphBuilder {
       const compiler::GlobalAccessFeedback& global_access_feedback);
 
   MaybeReduceResult TryBuildFindNonDefaultConstructorOrConstruct(
-      ValueNode* this_function, ValueNode* new_target,
+      ValueNode* super_constructor, ValueNode* new_target,
       std::pair<interpreter::Register, interpreter::Register> result);
 
   ReduceResult BuildSmiUntag(ValueNode* node);
@@ -1467,6 +1467,10 @@ class MaglevGraphBuilder {
     return reducer_.TryBuildCheckInt32Condition(lhs, rhs, condition, reason);
   }
 
+  MaybeReduceResult TryBuildLoadConstantDictionaryProperty(
+      ValueNode* lookup_start_object, ValueNode* receiver,
+      ValueNode* load_source, compiler::NameRef name,
+      const compiler::PropertyAccessInfo& access_info);
   MaybeReduceResult TryBuildPropertyLoad(
       ValueNode* receiver, ValueNode* lookup_start_object,
       compiler::NameRef name, compiler::PropertyAccessInfo const& access_info,
@@ -2116,9 +2120,12 @@ class MaglevGraphBuilder {
   // True if suspends after the initial yield of a generator may skip storing
   // parameters that are never assigned.
   bool can_skip_unassigned_param_stores_ = false;
-  // True if non-async generators may skip saving and restoring the generator
-  // register across suspends and resumes.
-  bool can_skip_generator_register_ = false;
+  // True if suspends after the initial yield of a generator may skip storing
+  // the generator object register.
+  bool can_skip_generator_object_store_ = false;
+  // True if non-async generators may also skip reloading the generator object
+  // register on resume.
+  bool can_skip_generator_object_restore_ = false;
   void AnalyzeResumableFunction();
 
   // When set, inline only small functions.

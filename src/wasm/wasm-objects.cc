@@ -1909,14 +1909,31 @@ wasm::WasmValue WasmTrustedInstanceData::GetGlobalValue(
 }
 
 const wasm::CanonicalStructType* WasmStruct::GcSafeType(Tagged<Map> map) {
-  DCHECK(map->instance_type() == WASM_STRUCT_TYPE ||
-         map->instance_type() == WASM_CUSTOM_MAP_TYPE);
-  Tagged<HeapObject> raw = Cast<HeapObject>(map->constructor_or_back_pointer());
-  // The {WasmTypeInfo} might be in the middle of being moved, which is why we
-  // can't read its map for a checked cast. But we can rely on its native type
-  // pointer being intact in the old location.
-  Tagged<WasmTypeInfo> type_info = UncheckedCast<WasmTypeInfo>(raw);
-  return wasm::GetTypeCanonicalizer()->LookupStruct(type_info->type_index());
+  return wasm::GetTypeCanonicalizer()->LookupStruct(
+      GcSafeTypeInfo(map)->type_index());
+}
+
+// static
+uint32_t WasmStruct::ComputeTaggedFieldMask(
+    const wasm::CanonicalStructType* type, InstanceType instance_type) {
+  uint32_t mask = 0;
+  if (type->is_descriptor() && instance_type == WASM_STRUCT_TYPE) {
+    DCHECK(!v8_flags.wasm_merged_descriptors);
+    DCHECK(type->field_count() == 0 || type->field_offset(0) != 0);
+    // The associated Map is stored where the first field would otherwise be.
+    mask |= uint32_t{1};
+  }
+  for (uint32_t i = 0; i < type->field_count(); ++i) {
+    if (!type->field(i).is_ref()) continue;
+    uint32_t offset = type->field_offset(i);
+    DCHECK_EQ(offset % kTaggedSize, 0);
+    uint32_t slot = offset / kTaggedSize;
+    if (slot >= WasmTypeInfo::kMaxFastStructTaggedSlots) {
+      return WasmTypeInfo::kStructTaggedFieldMaskOverflow;
+    }
+    mask |= uint32_t{1} << slot;
+  }
+  return mask;
 }
 
 // TODO(jkummerow): To be replaced by WasmCustomMap::AllocateUninitialized.
@@ -2006,9 +2023,10 @@ DirectHandle<WasmStruct> WasmStruct::AllocateDescriptorUninitialized(
 // many instances of (C), and they will be allocated (much) later, by one or
 // more {struct.new} instructions that take (A) as input.
 // (D) is the {map} passed to this function.
-// Notably, (D) encodes how big (A) is; its instance_size field will have
-// the {kVariableSizeSentinel}, and it will use the {EncodeInstanceSizeInMap}
-// machinery to store the actual instance size.
+// Notably, (D) encodes how big (A) is; its instance_size field stores the
+// size directly when it fits (<= JSObject::kMaxInstanceSize), or
+// {kVariableSizeSentinel} otherwise, and {EncodeInstanceSizeInMap} always
+// stores the full 16-bit instance size.
 //
 //   Wasm struct (C):          Wasm Custom Map (A):
 //   +-----------+             +------------+
@@ -3059,9 +3077,6 @@ DirectHandle<Map> CreateStructMap(
   const SharedFlag shared =
       SharedFlag(wasm::GetTypeCanonicalizer()->IsShared(struct_index));
   const int inobject_properties = 0;
-  // We have to use the variable size sentinel because the instance size
-  // stored directly in a Map is capped at 255 pointer sizes.
-  const int map_instance_size = kVariableSizeSentinel;
   int real_instance_size;
   InstanceType instance_type;
   if (type->is_descriptor() && v8_flags.wasm_merged_descriptors) {
@@ -3071,14 +3086,21 @@ DirectHandle<Map> CreateStructMap(
     instance_type = WASM_STRUCT_TYPE;
     real_instance_size = WasmStruct::Size(type);
   }
+  // Store the fixed instance size directly in Map::instance_size_in_words_ when
+  // it fits (<= 255 tagged words) so HeapObject::SizeFromMap and
+  // WasmStruct::GcSafeSize hit their fast path. Always also encode the full
+  // size in WasmByte1/WasmByte2 for larger structs.
+  const int map_instance_size = WasmStruct::MapInstanceSize(real_instance_size);
   // TODO(jkummerow): If NO_ELEMENTS were supported, we could use that here.
   const ElementsKind elements_kind = TERMINAL_FAST_ELEMENTS_KIND;
-  const wasm::CanonicalValueType no_array_element = wasm::kWasmBottom;
+  const uint32_t tagged_field_mask =
+      WasmStruct::ComputeTaggedFieldMask(type, instance_type);
   // If we had a CanonicalHeapType, we could use that here.
   wasm::CanonicalValueType heaptype = wasm::CanonicalValueType::Ref(
       struct_index, shared, wasm::RefTypeKind::kStruct);
-  DirectHandle<WasmTypeInfo> type_info = isolate->factory()->NewWasmTypeInfo(
-      heaptype, no_array_element, opt_rtt_parent, num_supertypes, shared);
+  DirectHandle<WasmTypeInfo> type_info =
+      isolate->factory()->NewWasmStructTypeInfo(
+          heaptype, tagged_field_mask, opt_rtt_parent, num_supertypes, shared);
   DirectHandle<Map> map;
   // TODO(manoskouk): Combine `shared` with contextful maps.
   if (shared) {

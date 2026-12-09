@@ -908,45 +908,14 @@ std::optional<ProcessResult> MaglevGraphOptimizer::TryFoldFloat64Operation(
 Jump* MaglevGraphOptimizer::FoldBranch(BasicBlock* current,
                                        BranchControlNode* branch_node,
                                        bool if_true) {
-  BasicBlock* target =
-      if_true ? branch_node->if_true() : branch_node->if_false();
-  BasicBlock* unreachable_block =
-      if_true ? branch_node->if_false() : branch_node->if_true();
+  TRACE(TraceColor::kGreen
+        << "Folding branch " << PrintNodeLabel(branch_node) << " to b"
+        << (if_true ? branch_node->if_true() : branch_node->if_false())->id()
+        << " (unreachable b"
+        << (if_true ? branch_node->if_false() : branch_node->if_true())->id()
+        << ")");
 
-  TRACE(TraceColor::kGreen << "Folding branch " << PrintNodeLabel(branch_node)
-                           << " to b" << target->id() << " (unreachable b"
-                           << unreachable_block->id() << ")");
-
-  // Remove predecessor from unreachable block.
-  if (!unreachable_block->has_state()) {
-    unreachable_block->set_predecessor(nullptr);
-  } else {
-    // Split-edge form guarantees that {unreachable_block} has a single
-    // predecessor, which is {current}.
-    DCHECK_EQ(unreachable_block->predecessor_count(), 1);
-    DCHECK_EQ(unreachable_block->predecessor_at(0), current);
-    unreachable_block->state()->RemovePredecessorAt(0);
-  }
-
-  // Update control node.
-  branch_node->ClearInputs();
-  Jump* new_control_node = branch_node->OverwriteWith<Jump>();
-  new_control_node->set_target(target);
-
-  // Cache predecessor id from the target in the unconditional jump.
-  constexpr int kPredecessorId = 0;
-#ifdef DEBUG
-  if (target->has_state()) {
-    // Split-edge form guarantees that {target} has a single
-    // predecessor, which is {current}.
-    DCHECK_EQ(target->predecessor_count(), 1);
-    DCHECK_EQ(target->predecessor_at(kPredecessorId), current);
-  }
-#endif
-  new_control_node->set_predecessor_id(kPredecessorId);
-
-  reducer_.graph()->set_may_have_unreachable_blocks(true);
-  return new_control_node;
+  return reducer_.graph()->FoldBranch(current, if_true);
 }
 
 ProcessResult MaglevGraphOptimizer::AbortBlock(BasicBlock* block,
@@ -2122,19 +2091,30 @@ ProcessResult MaglevGraphOptimizer::VisitLoadTaggedField(
       }
     }
   }
+  auto record_and_replace = [&](ValueNode* replacement) {
+    // Keep the field's known type and map when dropping the load, or abort if
+    // this unreachable path contradicts what we already know.
+    if (reducer_
+            .RecordTypeAndStableMap(replacement, node->type(),
+                                    node->stable_field_map())
+            .IsDoneWithAbort()) {
+      return ProcessResult::kTruncateBlock;
+    }
+    return ReplaceWith(replacement);
+  };
   if (node->offset() == offsetof(JSFunction, feedback_cell_)) {
     // TODO(victorgomes): Fold loads of immutable VirtualObject fields.
     if (auto* alloc = node->input_node(0)->TryCast<InlinedAllocation>();
         alloc != nullptr &&
         alloc->object()->object_type() == vobj::ObjectType::kJSFunction) {
-      return ReplaceWith(
+      return record_and_replace(
           alloc->object()->get(offsetof(JSFunction, feedback_cell_)));
     }
     if (auto input = node->input_node(0)->TryCast<FastCreateClosure>()) {
-      return ReplaceWith(reducer_.GetConstant(input->feedback_cell()));
+      return record_and_replace(reducer_.GetConstant(input->feedback_cell()));
     }
     if (auto input = node->input_node(0)->TryCast<CreateClosure>()) {
-      return ReplaceWith(reducer_.GetConstant(input->feedback_cell()));
+      return record_and_replace(reducer_.GetConstant(input->feedback_cell()));
     }
   }
   if (node->offset() == offsetof(JSFunction, context_)) {
@@ -2146,29 +2126,22 @@ ProcessResult MaglevGraphOptimizer::VisitLoadTaggedField(
         if (auto* ctx_alloc = ctx->TryCast<InlinedAllocation>();
             ctx_alloc == nullptr || !ctx_alloc->HasBeenAnalysed() ||
             !ctx_alloc->HasBeenElided()) {
-          return ReplaceWith(ctx);
+          return record_and_replace(ctx);
         }
       }
     }
     if (auto input = node->input_node(0)->TryCast<FastCreateClosure>()) {
-      return ReplaceWith(input->ContextInput().node());
+      return record_and_replace(input->ContextInput().node());
     }
     if (auto input = node->input_node(0)->TryCast<CreateClosure>()) {
-      return ReplaceWith(input->ContextInput().node());
+      return record_and_replace(input->ContextInput().node());
     }
   }
   if (!node->property_key().is_none()) {
     if (ValueNode* cached = known_node_aspects().TryFindLoadedProperty(
             node->ValueInput().node(), node->property_key(),
             node->constness())) {
-      // Preserve the static field type from `node` on `cached` (or abort on
-      // contradiction in dead code) before dropping the load.
-      if (node->type() != NodeType::kUnknown) {
-        if (reducer_.RecordType(cached, node->type()).IsDoneWithAbort()) {
-          return ProcessResult::kTruncateBlock;
-        }
-      }
-      return ReplaceWith(cached);
+      return record_and_replace(cached);
     }
   }
   return ProcessResult::kContinue;
@@ -2547,8 +2520,17 @@ ProcessResult MaglevGraphOptimizer::VisitCheckedUint32ToInt32(
   // A uint32 value that provably fits in int32 converts without deopting.
   if (auto range = GetRange(node->input_node(0))) {
     if (range->IsInt32()) {
-      return ReplaceWith<TruncateUint32ToInt32>({node->input_node(0)});
+      return ReplaceWith<UnsafeUint32ToInt32>({node->input_node(0)});
     }
+  }
+  return ProcessResult::kContinue;
+}
+
+ProcessResult MaglevGraphOptimizer::VisitUnsafeUint32ToInt32(
+    UnsafeUint32ToInt32* node, const ProcessingState& state) {
+  if (auto constant = reducer_.TryGetUint32Constant(node->input_node(0))) {
+    return ReplaceWith(
+        reducer_.GetInt32Constant(static_cast<int32_t>(*constant)));
   }
   return ProcessResult::kContinue;
 }
@@ -2645,9 +2627,12 @@ ProcessResult MaglevGraphOptimizer::VisitCheckedHoleyFloat64ToSmiSizedInt32(
   return ProcessResult::kContinue;
 }
 
-ProcessResult MaglevGraphOptimizer::VisitTruncateUint32ToInt32(
-    TruncateUint32ToInt32* node, const ProcessingState& state) {
-  // TODO(b/424157317): Optimize.
+ProcessResult MaglevGraphOptimizer::VisitBitcastUint32ToInt32(
+    BitcastUint32ToInt32* node, const ProcessingState& state) {
+  if (auto constant = reducer_.TryGetUint32Constant(node->input_node(0))) {
+    return ReplaceWith(
+        reducer_.GetInt32Constant(static_cast<int32_t>(*constant)));
+  }
   return ProcessResult::kContinue;
 }
 
@@ -2664,6 +2649,11 @@ ProcessResult MaglevGraphOptimizer::VisitTruncateFloat64ToInt32(
     TruncateFloat64ToInt32* node, const ProcessingState& state) {
   if (ValueNode* int32_input = reducer_.TryGetInt32(node->input_node(0))) {
     return ReplaceWith(int32_input);
+  }
+  if (auto cst = reducer_.TryGetFloat64Constant(node->input_node(0),
+                                                NodeType::kNumberOrOddball)) {
+    return ReplaceWith(
+        reducer_.GetInt32Constant(DoubleToInt32(cst.value().get_scalar())));
   }
   return ProcessResult::kContinue;
 }
@@ -3504,11 +3494,8 @@ ProcessResult MaglevGraphOptimizer::VisitFloat64Negate(
 
 ProcessResult MaglevGraphOptimizer::VisitFloat64RoundToFloat32(
     Float64RoundToFloat32* node, const ProcessingState& state) {
-  if (auto cst = reducer_.TryGetFloat64Constant(node->ValueInput().node(),
-                                                NodeType::kNumberOrOddball)) {
-    float value = static_cast<float>(cst.value().get_scalar());
-    return ReplaceWith(reducer_.GetFloat64Constant(static_cast<double>(value)));
-  }
+  REPLACE_AND_RETURN_IF_DONE(
+      reducer_.TryFoldFloat64RoundToFloat32(node->ValueInput().node()));
   return ProcessResult::kContinue;
 }
 
@@ -3980,7 +3967,7 @@ ProcessResult MaglevGraphOptimizer::VisitBranchIfToBooleanTrue(
   switch (value->value_representation()) {
     case ValueRepresentation::kUint32:
       value =
-          reducer_.AddNewNodeNoInputConversion<TruncateUint32ToInt32>({value});
+          reducer_.AddNewNodeNoInputConversion<BitcastUint32ToInt32>({value});
       [[fallthrough]];
     case ValueRepresentation::kInt32:
       node->change_input(0, value);
@@ -4053,6 +4040,20 @@ ProcessResult MaglevGraphOptimizer::VisitBranchIfToBooleanTrue(
     node->SwapTargets();
     return ProcessResult::kRevisit;
   }
+  if (TryFoldToBooleanForNodeType(
+          node_type, [&](bool cst) { FoldBranch(state.block(), node, cst); },
+          [&](RootIndex root) {
+            node->change_input(0, value);
+            node->OverwriteWith<BranchIfRootConstant>()->set_root_index(root);
+            node->SwapTargets();
+          },
+          [&]() {
+            node->change_input(0, value);
+            node->OverwriteWith<BranchIfUndefinedOrNull>();
+            node->SwapTargets();
+          })) {
+    return ProcessResult::kRevisit;
+  }
   if (NodeTypeIs(node_type, NodeType::kJSReceiver)) {
     MaybeReduceResult is_undetectable = reducer_.TryFoldTestUndetectable(value);
     if (is_undetectable.IsDoneWithAbort()) {
@@ -4068,10 +4069,6 @@ ProcessResult MaglevGraphOptimizer::VisitBranchIfToBooleanTrue(
     node->OverwriteWith<BranchIfUndetectable>()->set_check_type(
         CheckType::kOmitHeapObjectCheck);
     node->SwapTargets();
-    return ProcessResult::kRevisit;
-  }
-  if (NodeTypeIsNullOrUndefined(node_type)) {
-    FoldBranch(state.block(), node, false);
     return ProcessResult::kRevisit;
   }
   return ProcessResult::kContinue;

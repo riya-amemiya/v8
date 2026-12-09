@@ -454,9 +454,9 @@ NodeT* MaglevReducer<BaseT>::AttachExtraInfoAndAddToGraph(NodeT* node) {
   AttachDeoptCheckpoint(node);
   AttachEagerDeoptInfo(node);
   AttachLazyDeoptInfo(node);
+  MarkPossibleSideEffect(node);
   AttachExceptionHandlerInfo(node);
   AddInitializedNodeToGraph(node);
-  MarkPossibleSideEffect(node);
   // MarkPossibleSideEffects coming from the base class.
   if constexpr (ReducerBaseWithEffectTracking<NodeT, BaseT>) {
     base_->template MarkPossibleSideEffect<NodeT>(node);
@@ -471,7 +471,6 @@ void MaglevReducer<BaseT>::AttachDeoptCheckpoint(NodeT* node) {
   if constexpr (NodeT::kProperties.is_deopt_checkpoint()) {
     static_assert(ReducerBaseWithEagerDeopt<BaseT>);
     DeoptFrame* top_frame = base_->GetDeoptFrameForEagerDeopt();
-    graph_->AddEagerTopFrame(top_frame);
     node->SetEagerDeoptInfo(zone(), top_frame);
   }
 }
@@ -482,7 +481,6 @@ void MaglevReducer<BaseT>::AttachEagerDeoptInfo(NodeT* node) {
   if constexpr (NodeT::kProperties.can_eager_deopt()) {
     static_assert(ReducerBaseWithEagerDeopt<BaseT>);
     DeoptFrame* top_frame = base_->GetDeoptFrameForEagerDeopt();
-    graph_->AddEagerTopFrame(top_frame);
     node->SetEagerDeoptInfo(zone(), top_frame, current_speculation_feedback_);
   }
 }
@@ -494,7 +492,6 @@ void MaglevReducer<BaseT>::AttachLazyDeoptInfo(NodeT* node) {
     static_assert(ReducerBaseWithLazyDeopt<BaseT>);
     auto [top_frame, result_location, result_size] =
         base_->GetDeoptFrameForLazyDeopt(NodeT::kProperties.can_throw());
-    graph_->AddLazyTopFrame(top_frame, result_location, result_size);
     new (node->lazy_deopt_info())
         LazyDeoptInfo(zone(), top_frame, result_location, result_size,
                       current_speculation_feedback_);
@@ -606,19 +603,70 @@ std::optional<ValueNode*> MaglevReducer<BaseT>::TryGetConstantAlternative(
 }
 
 template <typename BaseT>
+ReduceResult MaglevReducer<BaseT>::RecordTypeAndStableMap(
+    ValueNode* value, NodeType type,
+    compiler::OptionalMapRef stable_field_map) {
+  DCHECK(!value->Is<VirtualObject>());
+  DCHECK_IMPLIES(stable_field_map.has_value(),
+                 stable_field_map.value().IsJSReceiverMap());
+  DCHECK_IMPLIES(stable_field_map.has_value(),
+                 stable_field_map.value().is_stable());
+  DCHECK_IMPLIES(stable_field_map.has_value(),
+                 type == StaticTypeForMap(stable_field_map.value(), broker()));
+  if (stable_field_map.has_value()) {
+    compiler::ZoneRefSet<Map> maps(stable_field_map.value());
+    KnownMapsMerger<compiler::ZoneRefSet<Map>> merger(broker(), zone(), maps);
+    merger.IntersectWithKnownNodeAspects(value, known_node_aspects());
+    if (merger.intersect_set().is_empty() ||
+        !merger.UpdateKnownNodeAspects(value, known_node_aspects())) {
+      return BuildAbort(AbortReason::kUnreachable);
+    }
+    if (is_turbolev() && !merger.known_maps_are_subset_of_requested_maps()) {
+      RETURN_IF_ABORT(AddNewNode<AssumeMap>({value}, maps));
+    }
+    broker()->dependencies()->DependOnStableMap(stable_field_map.value());
+  } else if (type != NodeType::kUnknown) {
+    RETURN_IF_ABORT(RecordType(value, type));
+  }
+  return ReduceResult::Done();
+}
+
+template <typename BaseT>
 ReduceResult MaglevReducer<BaseT>::BuildLoadTaggedField(
     ValueNode* object, uint32_t offset, NodeType type,
     PropertyConstness constness, PropertyKey key, IsArrayLength is_array_length,
     compiler::OptionalMapRef stable_field_map) {
+  DCHECK_IMPLIES(stable_field_map.has_value(),
+                 stable_field_map.value().IsJSReceiverMap());
+  DCHECK_IMPLIES(stable_field_map.has_value(),
+                 stable_field_map.value().is_stable());
+  DCHECK_IMPLIES(stable_field_map.has_value(),
+                 type == StaticTypeForMap(stable_field_map.value(), broker()));
   if constexpr (ReducerBaseWithAllocationTracking<BaseT>) {
     if (std::optional<ValueNode*> val =
             base_->TryBuildLoadTaggedFieldFromAllocation(object, offset)) {
       DCHECK(!(*val)->is_conversion());
+      // Keep the field's known type and map before folding the load away. If an
+      // unstable allocation map was cleared, an unreachable check for a
+      // different map can read a kConstAfterInit header slot at the same
+      // offset, so `*val` may not match `type` or `stable_field_map`.
+      RETURN_IF_ABORT(RecordTypeAndStableMap(*val, type, stable_field_map));
       return *val;
     }
   }
-  return AddNewNode<LoadTaggedField>({object}, offset, type, constness, key,
-                                     is_array_length, stable_field_map);
+  ValueNode* load;
+  GET_VALUE_OR_ABORT(
+      load, AddNewNode<LoadTaggedField>({object}, offset, type, constness, key,
+                                        is_array_length, stable_field_map));
+  if (stable_field_map.has_value()) {
+    if (!GetOrCreateInfoFor(load)->SetPossibleMaps(
+            PossibleMaps{stable_field_map.value()}, false, type, broker(),
+            known_node_aspects())) {
+      return BuildAbort(AbortReason::kUnreachable);
+    }
+    broker()->dependencies()->DependOnStableMap(stable_field_map.value());
+  }
+  return load;
 }
 
 template <typename BaseT>
@@ -1608,13 +1656,13 @@ ReduceResult MaglevReducer<BaseT>::GetInt32(ValueNode* value,
       return alternative.set_int32(untagged);
     }
     case ValueRepresentation::kUint32: {
-      // Uint32 values statically bounded to [0, INT32_MAX] truncate to Int32
+      // Uint32 values statically bounded to [0, INT32_MAX] convert to Int32
       // losslessly without a runtime range check.
       if (!IsEmptyNodeType(GetType(value)) &&
           (node_info->is_smi() ||
            Range(0, INT32_MAX).contains(value->GetStaticRange()))) {
         return alternative.set_int32(
-            AddNewNodeNoInputConversion<TruncateUint32ToInt32>({value}));
+            AddNewNodeNoInputConversion<UnsafeUint32ToInt32>({value}));
       }
       return alternative.set_int32(
           AddNewNodeNoInputConversion<CheckedUint32ToInt32>({value}));
@@ -1827,7 +1875,7 @@ ReduceResult MaglevReducer<BaseT>::GetTruncatedInt32ForToNumber(
   if (representation == ValueRepresentation::kInt32) return value;
   if (representation == ValueRepresentation::kUint32) {
     // This node is cheap (no code gen, just a bitcast), so don't cache it.
-    return AddNewNodeNoInputConversion<TruncateUint32ToInt32>({value});
+    return AddNewNodeNoInputConversion<BitcastUint32ToInt32>({value});
   }
 
   // Process constants first to avoid allocating NodeInfo for them.
@@ -2603,7 +2651,7 @@ MaybeReduceResult MaglevReducer<BaseT>::TryFoldToBoolean(ValueNode* value) {
       return AddNewNodeNoInputConversion<Float64ToBoolean>({value}, flip);
 
     case ValueRepresentation::kUint32:
-      value = AddNewNodeNoInputConversion<TruncateUint32ToInt32>({value});
+      value = AddNewNodeNoInputConversion<BitcastUint32ToInt32>({value});
       [[fallthrough]];
     case ValueRepresentation::kInt32:
       return AddNewNodeNoInputConversion<Int32ToBoolean>({value}, flip);
@@ -3850,8 +3898,9 @@ MaybeReduceResult MaglevReducer<BaseT>::TryFoldInt32BinaryOperation(
           GET_VALUE_OR_ABORT(quot, AddNewNode<Int32Subtract>({quot, left}));
         }
         ValueNode* sign_bit;
-        GET_VALUE_OR_ABORT(sign_bit, AddNewNode<Int32ShiftRightLogical>(
-                                         {left, GetInt32Constant(31)}));
+        GET_VALUE_OR_ABORT(
+            sign_bit, AddNewNode<Int32ShiftRightLogical>(
+                          {cst_right > 0 ? left : quot, GetInt32Constant(31)}));
         ValueNode* shifted_quot;
         GET_VALUE_OR_ABORT(
             shifted_quot,
@@ -4320,6 +4369,16 @@ MaybeReduceResult MaglevReducer<BaseT>::TryFoldFloat64Max(ValueNode* lhs,
   V(Sinh, base::ieee754::sinh)      \
   V(Tan, base::ieee754::tan)        \
   V(Tanh, base::ieee754::tanh)
+
+template <typename BaseT>
+MaybeReduceResult MaglevReducer<BaseT>::TryFoldFloat64RoundToFloat32(
+    ValueNode* input) {
+  if (input->Is<Float64RoundToFloat32>()) return input;
+  if (auto cst = TryGetFloat64Constant(input, NodeType::kNumberOrOddball)) {
+    return GetFloat64Constant(DoubleToFloat32_NoInline(cst->get_scalar()));
+  }
+  return {};
+}
 
 template <typename BaseT>
 MaybeReduceResult MaglevReducer<BaseT>::TryFoldFloat64Ieee754Unary(
@@ -5529,6 +5588,33 @@ MaybeReduceResult MaglevReducer<BaseT>::TryReduceNumberIsInteger(
 }
 
 template <typename BaseT>
+MaybeReduceResult MaglevReducer<BaseT>::TryReduceNumberIsSafeInteger(
+    ValueNode* context, compiler::JSFunctionRef target, CallArguments& args) {
+  if (args.count() == 0) {
+    return GetBooleanConstant(false);
+  }
+
+  ValueNode* arg = args[0];
+  if (arg->is_int32() || arg->is_uint32()) {
+    return GetBooleanConstant(true);
+  }
+  if (arg->is_tagged()) {
+    NodeType arg_type = NodeType::kUnknown;
+    if (CheckType(arg, NodeType::kSmi, &arg_type)) {
+      return GetBooleanConstant(true);
+    }
+    if (!NodeTypeCanBe(arg_type, NodeType::kNumber)) {
+      return GetBooleanConstant(false);
+    }
+    if (known_node_aspects().TryGetAlternativeFor(arg,
+                                                  UseRepresentation::kInt32)) {
+      return GetBooleanConstant(true);
+    }
+  }
+  return {};
+}
+
+template <typename BaseT>
 MaybeReduceResult MaglevReducer<BaseT>::TryReduceMathClz32(
     ValueNode* context, compiler::JSFunctionRef target, CallArguments& args) {
   if (args.count() < 1) {
@@ -5617,6 +5703,7 @@ MaybeReduceResult MaglevReducer<BaseT>::TryReduceMathFround(
   ValueNode* value;
   GET_VALUE_OR_ABORT(
       value, GetFloat64ForToNumber(args[0], NodeType::kNumberOrOddball));
+  RETURN_IF_DONE(TryFoldFloat64RoundToFloat32(value));
   return AddNewNode<Float64RoundToFloat32>({value});
 }
 
@@ -6624,7 +6711,7 @@ VirtualObject* MaglevReducer<BaseT>::CreateJSArrayIterator(
   vobj->set(offsetof(JSArrayIterator, iterated_object_), iterated_object);
   vobj->set(offsetof(JSArrayIterator, next_index_), GetInt32Constant(0));
   vobj->set(offsetof(JSArrayIterator, kind_),
-            GetInt32Constant(static_cast<int>(kind)));
+            GetSmiConstant(static_cast<int>(kind)));
   return vobj;
 }
 
@@ -7123,6 +7210,12 @@ MaybeReduceResult MaglevReducer<BaseT>::TryReducePromiseThenImpl(
                              << " - not an initial-prototype JSPromise map");
       return {};
     }
+  }
+
+  // Check for empty types (unreachable code) first, since CheckType vacuously
+  // returns true for them even on untagged nodes.
+  if (IsEmptyNodeType(on_fulfilled) || IsEmptyNodeType(on_rejected)) {
+    return BuildAbort(AbortReason::kUnreachable);
   }
 
   // Non-callable reactions behave like undefined; the fast path only covers

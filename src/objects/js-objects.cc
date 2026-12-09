@@ -193,9 +193,16 @@ Handle<Object> JSReceiver::GetDataProperty(LookupIterator* it,
       case LookupIterator::ACCESSOR: {
         auto accessors = it->GetAccessors();
         // Special handling for AccessorInfo, which behaves like a data
-        // property.
+        // property. Skip it when interrupt-handler side effects are disallowed
+        // (during non-kAnyEffect interrupts, where optimized code assumes no
+        // heap writes): even kHasNoSideEffect getters (JS-observable
+        // side-effect free) can mutate V8-internal object/map state — such as
+        // lazy FunctionPrototypeGetter, replace_on_access reconfiguring the
+        // holder, or error construction migrating slow Error prototypes when a
+        // getter throws (e.g. TDZ ModuleNamespaceEntryGetter).
         Isolate* isolate = it->isolate();
         if (allow_allocation && !isolate->is_execution_terminating() &&
+            AllowSideEffectsInInterruptHandler::IsAllowed(isolate) &&
             IsAccessorInfo(*accessors)) {
           auto info = Cast<AccessorInfo>(accessors);
           if (info->getter_side_effect_type() ==
@@ -237,6 +244,9 @@ Handle<Object> JSReceiver::GetDataProperty(LookupIterator* it,
 
 // static
 MaybeHandle<Object> JSReceiver::TryGetDataProperty(LookupIterator* it) {
+  Isolate* isolate = it->isolate();
+  const bool allow_side_effects =
+      AllowSideEffectsInInterruptHandler::IsAllowed(isolate);
   for (;; it->Next()) {
     switch (it->state()) {
       case LookupIterator::TRANSITION:
@@ -254,6 +264,7 @@ MaybeHandle<Object> JSReceiver::TryGetDataProperty(LookupIterator* it) {
         if (JSDeferredModuleNamespace::TriggersEvaluation(it)) return {};
         continue;
       case LookupIterator::ACCESSOR: {
+        if (!allow_side_effects) return {};
         // Only AccessorInfos can behave like data properties. Getters of
         // AccessorPairs are never called, not even API functions declared
         // side-effect free, as script can install them on arbitrary objects.
@@ -264,7 +275,6 @@ MaybeHandle<Object> JSReceiver::TryGetDataProperty(LookupIterator* it) {
             SideEffectType::kHasNoSideEffect) {
           return {};
         }
-        Isolate* isolate = it->isolate();
         if (isolate->is_execution_terminating()) return {};
         std::optional<Isolate::ExceptionScope> exception_scope;
         if (isolate->has_exception()) exception_scope.emplace(isolate);
@@ -278,9 +288,15 @@ MaybeHandle<Object> JSReceiver::TryGetDataProperty(LookupIterator* it) {
         }
         return result;
       }
-      case LookupIterator::DATA:
+      case LookupIterator::DATA: {
+        if (!allow_side_effects) {
+          Handle<Object> value = it->GetDataValue();
+          if (IsSharedFunctionInfo(*value)) return {};
+          return value;
+        }
         // Unlike GetDataValue(), this also instantiates lazy closures.
         return Object::GetProperty(it);
+      }
       case LookupIterator::TYPED_ARRAY_INDEX_NOT_FOUND:
       case LookupIterator::NOT_FOUND:
         return {};
@@ -355,6 +371,15 @@ Maybe<bool> CheckIsExtensibleWithPrivate(
   Tagged<Map> receiver_map = receiver->map();
   if (receiver_map->is_extensible()) return Just(true);
 
+#if V8_ENABLE_WEBASSEMBLY
+  // WasmCustomMapWrapper behaves as if --js-nonextensible-applies-to-private
+  // were already enabled, matching WasmStruct/WasmArray.
+  if (IsWasmCustomMapWrapperMap(receiver_map)) {
+    RETURN_FAILURE(isolate, GetShouldThrow(isolate, should_throw),
+                   NewTypeError(disallowed_message, it->GetName()));
+  }
+#endif  // V8_ENABLE_WEBASSEMBLY
+
   if (it->state() == LookupIterator::NOT_FOUND) {
     isolate->CountUsage(v8::Isolate::kExtendingNonExtensibleWithPrivate);
   }
@@ -372,18 +397,22 @@ Maybe<bool> CheckIsExtensibleWithPrivate(
 // static
 void JSReceiver::ValidateExtensibilityInvariant(
     LookupIterator* it, DirectHandle<JSReceiver> receiver) {
-  if (v8_flags.js_nonextensible_applies_to_private &&
-      it->GetName()->IsAnyPrivateName()) {
-    DCHECK(!IsJSGlobalProxy(*receiver));
-    if (IsJSProxy(*receiver)) {
-      Tagged<Object> target = *receiver;
-      while (IsJSProxy(target)) {
-        target = Cast<JSProxy>(target)->target();
+  if (it->GetName()->IsAnyPrivateName()) {
+#if V8_ENABLE_WEBASSEMBLY
+    DCHECK(!IsWasmCustomMapWrapper(*receiver));
+#endif  // V8_ENABLE_WEBASSEMBLY
+    if (v8_flags.js_nonextensible_applies_to_private) {
+      DCHECK(!IsJSGlobalProxy(*receiver));
+      if (IsJSProxy(*receiver)) {
+        Tagged<Object> target = *receiver;
+        while (IsJSProxy(target)) {
+          target = Cast<JSProxy>(target)->target();
+        }
+        DCHECK_IMPLIES(IsJSReceiver(target) && !IsAccessCheckNeeded(target),
+                       Cast<JSReceiver>(target)->map()->is_extensible());
+      } else {
+        DCHECK(receiver->map()->is_extensible());
       }
-      DCHECK_IMPLIES(IsJSReceiver(target) && !IsAccessCheckNeeded(target),
-                     Cast<JSReceiver>(target)->map()->is_extensible());
-    } else {
-      DCHECK(receiver->map()->is_extensible());
     }
   }
 }

@@ -6,7 +6,6 @@
 
 #include "src/common/globals.h"
 #include "src/compiler/wasm-compiler-definitions.h"
-#include "src/sandbox/trusted-pointer-tag.h"
 #include "src/wasm/wasm-objects.h"
 
 namespace v8::internal::compiler {
@@ -83,14 +82,6 @@ Node* WasmGraphAssembler::LoadFromObject(MachineType type, Node* base,
       offset, effect(), control()));
 }
 
-Node* WasmGraphAssembler::LoadImmutableProtectedPointerFromObject(
-    Node* object, Node* offset) {
-  return LoadImmutableFromObject(V8_ENABLE_SANDBOX_BOOL
-                                     ? MachineType::ProtectedPointer()
-                                     : MachineType::AnyTagged(),
-                                 object, offset);
-}
-
 Node* WasmGraphAssembler::LoadImmutableFromObject(MachineType type, Node* base,
                                                   Node* offset) {
   return AddNode(graph()->NewNode(
@@ -116,79 +107,6 @@ Node* WasmGraphAssembler::InitializeImmutableInObject(ObjectAccess access,
   return AddNode(
       graph()->NewNode(simplified_.InitializeImmutableInObject(access), base,
                        offset, value, effect(), control()));
-}
-
-Node* WasmGraphAssembler::BuildDecodeSandboxedExternalPointer(
-    Node* handle, ExternalPointerTagRange tag_range, Node* isolate_root) {
-#ifdef V8_COMPRESS_POINTERS
-  Node* index = Word32Shr(handle, Int32Constant(kExternalPointerIndexShift));
-  Node* offset = ChangeUint32ToUint64(
-      Word32Shl(index, Int32Constant(kExternalPointerTableEntrySizeLog2)));
-  Node* table;
-  if (IsSharedExternalPointerType(tag_range)) {
-    Node* table_address =
-        Load(MachineType::Pointer(), isolate_root,
-             IsolateData::shared_external_pointer_table_offset());
-    table = Load(MachineType::Pointer(), table_address,
-                 Internals::kExternalEntityTableBasePointerOffset);
-  } else {
-    table = Load(MachineType::Pointer(), isolate_root,
-                 IsolateData::external_pointer_table_offset() +
-                     Internals::kExternalEntityTableBasePointerOffset);
-  }
-
-  // We don't expect to see empty fields here. If this is ever needed, consider
-  // using an dedicated empty value entry for those tags instead (i.e. an entry
-  // with the right tag and nullptr payload).
-  DCHECK(!ExternalPointerCanBeEmpty(tag_range));
-
-  Node* entry = Load(MachineType::Pointer(), table, offset);
-  if (tag_range.Size() == 1) {
-    // The common and simple case: we expect exactly one tag.
-    Node* actual_tag = WordAnd(entry, UintPtrConstant(kExternalPointerTagMask));
-    actual_tag = TruncateInt64ToInt32(
-        WordShr(actual_tag, IntPtrConstant(kExternalPointerTagShift)));
-    Node* expected_tag = Int32Constant(tag_range.first);
-    Node* pointer = WordAnd(entry, IntPtrConstant(kExternalPointerPayloadMask));
-    auto ok = MakeLabel();
-    GotoIf(Word32Equal(actual_tag, expected_tag), &ok, BranchHint::kTrue);
-    RuntimeAbort(AbortReason::kExternalPointerTagMismatch);
-    Goto(&ok);  // Unreachable, but needed for graph coherency.
-    Bind(&ok);
-    return pointer;
-  } else {
-    // Not currently supported. Implement once needed.
-    DCHECK_NE(tag_range, kAnyExternalPointerTagRange);
-    UNREACHABLE();
-  }
-#else
-  UNREACHABLE();
-#endif  // V8_COMPRESS_POINTERS
-}
-
-Node* WasmGraphAssembler::BuildLoadExternalPointerFromObject(
-    Node* object, int field_offset, ExternalPointerTagRange tag_range,
-    Node* isolate_root) {
-#ifdef V8_COMPRESS_POINTERS
-  DCHECK(!tag_range.IsEmpty());
-  Node* handle = LoadFromObject(MachineType::Uint32(), object,
-                                field_offset - kHeapObjectTag);
-  return BuildDecodeSandboxedExternalPointer(handle, tag_range, isolate_root);
-#else
-  return LoadFromObject(MachineType::Pointer(), object,
-                        field_offset - kHeapObjectTag);
-#endif  // V8_COMPRESS_POINTERS
-}
-
-Node* WasmGraphAssembler::LoadTrustedPointerFromObject(
-    Node* object, int field_offset, TrustedPointerTagRange tag) {
-#ifdef V8_ENABLE_SANDBOX
-  return AddNode(graph()->NewNode(common_.LoadTrustedPointer(field_offset, tag),
-                                  object, effect(), control()));
-#else
-  Node* offset = IntPtrConstant(field_offset);
-  return LoadFromObject(MachineType::TaggedPointer(), object, offset);
-#endif
 }
 
 Node* WasmGraphAssembler::IsSmi(Node* object) {
@@ -222,22 +140,6 @@ Node* WasmGraphAssembler::LoadWasmTypeInfo(Node* map) {
   int offset = offsetof(Map, constructor_or_back_pointer_or_native_context_);
   return LoadImmutableFromObject(MachineType::TaggedPointer(), map,
                                  offset - kHeapObjectTag);
-}
-
-// Functions, SharedFunctionInfos, FunctionData.
-
-Node* WasmGraphAssembler::LoadSharedFunctionInfo(Node* js_function) {
-  return LoadImmutableFromObject(
-      MachineType::TaggedPointer(), js_function,
-      offsetof(JSFunction, shared_function_info_) - kHeapObjectTag);
-}
-
-Node* WasmGraphAssembler::LoadFunctionDataFromJSFunction(Node* js_function) {
-  Node* shared = LoadSharedFunctionInfo(js_function);
-  return LoadTrustedPointerFromObject(
-      shared,
-      offsetof(SharedFunctionInfo, trusted_function_data_) - kHeapObjectTag,
-      kWasmExportedFunctionDataTrustedPointerTag);
 }
 
 // WasmGC objects.
@@ -293,11 +195,6 @@ Node* WasmGraphAssembler::Null(wasm::ValueType type) {
 
 Node* WasmGraphAssembler::IsNull(Node* object, wasm::ValueType type) {
   return AddNode(graph()->NewNode(simplified_.IsNull(type), object, control()));
-}
-
-Node* WasmGraphAssembler::IsNotNull(Node* object, wasm::ValueType type) {
-  return AddNode(
-      graph()->NewNode(simplified_.IsNotNull(type), object, control()));
 }
 
 Node* WasmGraphAssembler::AssertNotNull(Node* object, wasm::ValueType type,

@@ -848,7 +848,7 @@ inline void MaglevAssembler::SubInt32(Register dst, Register src1,
 inline void MaglevAssembler::LoadBitsFromWord32(Register dst, Register src,
                                                 int width, int shift) {
   if (dst != src) {
-    mv(dst, src);
+    Move(dst, src);
   }
   if (shift != 0) {
     Srl32(dst, dst, Operand(shift));
@@ -1023,7 +1023,7 @@ inline void MaglevAssembler::LoadUnalignedFloat32AndReverseByteOrder(
   Register address = temps.AcquireScratch();
   Register scratch = temps.AcquireScratch();
   Add64(address, base, index);
-  LoadWord(scratch, MemOperand(address));
+  Lw(scratch, MemOperand(address));
   ByteSwap(scratch, scratch, 4, address);
   fmv_w_x(dst, scratch);
   fcvt_d_s(dst, dst);
@@ -2155,7 +2155,9 @@ inline Condition MaglevAssembler::FunctionEntryStackCheck(
     int stack_check_offset) {
   MaglevAssembler::TemporaryRegisterScope temps(this);
   Register stack_cmp_reg = sp;
-  if (stack_check_offset > kStackLimitSlackForDeoptimizationInBytes) {
+  const bool has_offset =
+      stack_check_offset > kStackLimitSlackForDeoptimizationInBytes;
+  if (has_offset) {
     stack_cmp_reg = temps.AcquireScratch();
     Sub64(stack_cmp_reg, sp, stack_check_offset);
   }
@@ -2168,6 +2170,14 @@ inline Condition MaglevAssembler::FunctionEntryStackCheck(
   //     1 - stack will be overflown
   CompareI(flags_reg, stack_cmp_reg, Operand(interrupt_stack_limit),
            Condition::kUnsignedLessThan);
+  if (has_offset) {
+    // Check for unsigned underflow: if sp <u stack_check_offset,
+    // sp - stack_check_offset wraps past zero and must flag an overflow.
+    // stack_cmp_reg is dead here, reuse it for the underflow flag.
+    CompareI(stack_cmp_reg, sp, Operand(stack_check_offset),
+             Condition::kUnsignedLessThan);
+    Or(flags_reg, flags_reg, Operand(stack_cmp_reg));
+  }
   return kZero;
 }
 

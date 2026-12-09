@@ -56,7 +56,6 @@ Tagged<T> ForwardingAddress(Tagged<T> heap_obj) {
   if (map_word.IsForwardingAddress()) {
     return Cast<T>(map_word.ToForwardingAddress(heap_obj));
   } else if (Heap::InFromPage(heap_obj)) {
-    DCHECK(!v8_flags.minor_ms);
     return Tagged<T>();
   } else {
     return heap_obj;
@@ -370,14 +369,6 @@ AlwaysAllocateScope::~AlwaysAllocateScope() {
 
 AlwaysAllocateScopeForTesting::AlwaysAllocateScopeForTesting(Heap* heap)
     : scope_(heap) {}
-
-PagedNewSpace* Heap::paged_new_space() const {
-  return PagedNewSpace::From(new_space());
-}
-
-SemiSpaceNewSpace* Heap::semi_space_new_space() const {
-  return SemiSpaceNewSpace::From(new_space());
-}
 
 IgnoreLocalGCRequests::IgnoreLocalGCRequests(Heap* heap) : heap_(heap) {
   heap_->ignore_local_gc_requests_depth_++;

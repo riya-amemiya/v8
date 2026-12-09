@@ -11,6 +11,11 @@
 #include "src/objects/objects-inl.h"
 #include "test/unittests/compiler/backend/turboshaft-instruction-selector-unittest.h"
 
+#if V8_ENABLE_WEBASSEMBLY
+#include "src/compiler/wasm-compiler-definitions.h"
+#include "src/wasm/value-type.h"
+#endif  // V8_ENABLE_WEBASSEMBLY
+
 namespace v8::internal::compiler::turboshaft {
 
 template <typename Op>
@@ -150,6 +155,22 @@ const int32_t kAddSubImmediates[] = {
     7499776,  7573504,  7729152,  8634368,  8937472,  9465856,  10354688,
     10682368, 11059200, 11460608, 13168640, 13176832, 14336000, 15028224,
     15597568, 15892480, 16773120};
+
+static const std::array<int32_t, 20> kLoadStoreImmediates8 = {
+    -256, -255, -3,  -2,   -1,   0,    1,    2,    3,    255,
+    256,  257,  258, 1000, 1001, 2121, 2442, 4093, 4094, 4095};
+
+static const std::array<int32_t, 20> kLoadStoreImmediates16 = {
+    -256, -255, -3,  -2,   -1,   0,    1,    2,    3,    255,
+    256,  258,  260, 4096, 4098, 4100, 4242, 6786, 8188, 8190};
+
+static const std::array<int32_t, 20> kLoadStoreImmediates32 = {
+    -256, -255, -3,   -2,   -1,   0,    1,    2,    3,     255,
+    256,  260,  4096, 4100, 8192, 8196, 3276, 3280, 16376, 16380};
+
+static const std::array<int32_t, 20> kLoadStoreImmediates64 = {
+    -256, -255, -3,   -2,   -1,   0,    1,     2,     3,     255,
+    256,  264,  4096, 4104, 8192, 8200, 16384, 16392, 32752, 32760};
 
 // ARM64 flag setting data processing instructions.
 const MachInst2 kDPFlagSetInstructions[] = {
@@ -2263,7 +2284,7 @@ TEST_F(TurboshaftInstructionSelectorTest, CcmpBranchCascadeIneligible) {
     Block *t = m.NewBlock(), *b = m.NewBlock(), *f = m.NewBlock();
     m.Branch(m.Word32Equal(x, m.Int32Constant(1)), t, b);
     m.Bind(b);
-    m.Store(MachineRepresentation::kWord32, mem, m.Int32Constant(0), x,
+    m.Store(MachineRepresentation::kWord32, mem, m.IntPtrConstant(0), x,
             WriteBarrierKind::kNoWriteBarrier);
     m.Branch(m.Word32Equal(x, m.Int32Constant(2)), t, f);
     m.Bind(t);
@@ -6632,6 +6653,53 @@ TEST_F(TurboshaftInstructionSelectorTest, MoveLaneZero) {
   }
 }
 
+using TurboshaftInstructionSelectorSimdStoreLaneTest =
+    TurboshaftInstructionSelectorTestWithParam<
+        std::tuple<int, ArchOpcode, std::array<int32_t, 20>>>;
+
+TEST_P(TurboshaftInstructionSelectorSimdStoreLaneTest, LaneZeroRegisterIndex) {
+  int lane_size_in_bytes = std::get<0>(GetParam());
+  StreamBuilder builder(this, MachineType::Int32(), MachineType::Pointer(),
+                        MachineType::Pointer(), MachineType::Simd128());
+  builder.Simd128LaneMemory(
+      builder.Parameter(0), builder.Parameter(1), builder.Parameter(2),
+      Simd128LaneMemoryOp::Mode::kStore, LoadOp::Kind::Trapping(),
+      Simd128LaneMemoryOp::LaneKindFromBytes(lane_size_in_bytes), 0, 0);
+  builder.Return(builder.Int32Constant(0));
+  Stream stream = builder.Build();
+  ASSERT_EQ(2U, stream.size());
+  EXPECT_EQ(kArm64Add, stream[0]->arch_opcode());
+  EXPECT_EQ(kArm64StoreLane, stream[1]->arch_opcode());
+  EXPECT_EQ(0, stream.ToInt32(stream[1]->InputAt(1)));
+}
+
+TEST_P(TurboshaftInstructionSelectorSimdStoreLaneTest, LaneZeroImmediateIndex) {
+  const auto& [lane_size_in_bytes, store_opcode, immediates] = GetParam();
+  for (int32_t index : immediates) {
+    StreamBuilder builder(this, MachineType::Int32(), MachineType::Pointer(),
+                          MachineType::Simd128());
+    builder.Simd128LaneMemory(
+        builder.Parameter(0), builder.Int64Constant(index),
+        builder.Parameter(1), Simd128LaneMemoryOp::Mode::kStore,
+        LoadOp::Kind::Trapping(),
+        Simd128LaneMemoryOp::LaneKindFromBytes(lane_size_in_bytes), 0, 0);
+    builder.Return(builder.Int32Constant(0));
+    Stream stream = builder.Build();
+    ASSERT_EQ(1U, stream.size());
+    EXPECT_EQ(store_opcode, stream[0]->arch_opcode());
+    EXPECT_EQ(kMode_MRI, stream[0]->addressing_mode());
+    EXPECT_EQ(index, stream.ToInt32(stream[0]->InputAt(2)));
+  }
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    TurboshaftInstructionSelectorTest,
+    TurboshaftInstructionSelectorSimdStoreLaneTest,
+    ::testing::Values(std::make_tuple(1, kArm64StrVb, kLoadStoreImmediates8),
+                      std::make_tuple(2, kArm64StrVh, kLoadStoreImmediates16),
+                      std::make_tuple(4, kArm64StrVs, kLoadStoreImmediates32),
+                      std::make_tuple(8, kArm64StrVd, kLoadStoreImmediates64)));
+
 TEST_F(TurboshaftInstructionSelectorTest, LoadTwoMultiple) {
   {
     // Test deinterleaved 64x4 protected load, register index.
@@ -7696,40 +7764,28 @@ std::ostream& operator<<(std::ostream& os, const MemoryAccess& memacc) {
 
 }  // namespace
 
-static const std::array<int32_t, 20> kLoadStoreImmediates32 = {
-    -256, -255, -3,   -2,   -1,   0,    1,    2,    3,     255,
-    256,  260,  4096, 4100, 8192, 8196, 3276, 3280, 16376, 16380};
-
-static const std::array<int32_t, 20> kLoadStoreImmediates64 = {
-    -256, -255, -3,   -2,   -1,   0,    1,     2,     3,     255,
-    256,  264,  4096, 4104, 8192, 8200, 16384, 16392, 32752, 32760};
-
 // clang-format off
 static const MemoryAccess kMemoryAccesses[] = {
     {MemoryRepresentation::Int8(),
      RegisterRepresentation::Word32(),
      kArm64LdrsbW,
      kArm64Strb,
-     {-256, -255, -3,  -2,   -1,   0,    1,    2,    3,    255,
-      256,  257,  258, 1000, 1001, 2121, 2442, 4093, 4094, 4095}},
+     kLoadStoreImmediates8},
     {MemoryRepresentation::Uint8(),
      RegisterRepresentation::Word32(),
      kArm64Ldrb,
      kArm64Strb,
-     {-256, -255, -3,  -2,   -1,   0,    1,    2,    3,    255,
-      256,  257,  258, 1000, 1001, 2121, 2442, 4093, 4094, 4095}},
+     kLoadStoreImmediates8},
     {MemoryRepresentation::Int16(),
      RegisterRepresentation::Word32(),
      kArm64LdrshW,
      kArm64Strh,
-     {-256, -255, -3,  -2,   -1,   0,    1,    2,    3,    255,
-      256,  258,  260, 4096, 4098, 4100, 4242, 6786, 8188, 8190}},
+     kLoadStoreImmediates16},
     {MemoryRepresentation::Uint16(),
      RegisterRepresentation::Word32(),
      kArm64Ldrh,
      kArm64Strh,
-     {-256, -255, -3,  -2,   -1,   0,    1,    2,    3,    255,
-      256,  258,  260, 4096, 4098, 4100, 4242, 6786, 8188, 8190}},
+     kLoadStoreImmediates16},
     {MemoryRepresentation::Int32(),
      RegisterRepresentation::Word32(),
      kArm64LdrW,
@@ -12137,5 +12193,61 @@ TEST_F(TurboshaftInstructionSelectorTest, Word64Add3UnusedHigh) {
   ASSERT_EQ(3U, s[0]->InputCount());
   ASSERT_EQ(1U, s[0]->OutputCount());
 }
+
+#if V8_ENABLE_WEBASSEMBLY && V8_ENABLE_SANDBOX
+TEST_F(TurboshaftInstructionSelectorTest,
+       WasmTaggedReturnDecompressionAndCallBufferReuse) {
+  // 4 tagged returns (2 in GP registers, 2 in caller frame stack slots).
+  constexpr wasm::ValueType kMultiRetTypes[] = {
+      wasm::kWasmExternRef, wasm::kWasmExternRef, wasm::kWasmExternRef,
+      wasm::kWasmExternRef};
+  wasm::FunctionSig multi_ret_sig(4, 0, kMultiRetTypes);
+  constexpr wasm::ValueType kI32RetTypes[] = {wasm::kWasmI32};
+  wasm::FunctionSig i32_ret_sig(1, 0, kI32RetTypes);
+
+  StreamBuilder m(this, GetWasmCallDescriptor(zone(), &multi_ret_sig));
+  OpIndex instance = m.Parameter(0);
+  OpIndex callee = m.RelocatableWasmBuiltinCallTarget(Builtin::kWasmTrap);
+
+  const TSCallDescriptor* multi_desc =
+      TSCallDescriptor::Create(GetWasmCallDescriptor(zone(), &multi_ret_sig),
+                               CanThrow{true}, LazyDeoptOnThrow{false}, zone());
+  const TSCallDescriptor* i32_desc =
+      TSCallDescriptor::Create(GetWasmCallDescriptor(zone(), &i32_ret_sig),
+                               CanThrow{true}, LazyDeoptOnThrow{false}, zone());
+
+  // Earlier call in the same block returning i32. Because InstructionSelector
+  // visits operations bottom-up, this call is selected *after* `call1`,
+  // ensuring CallBuffer::InitializeFor clears `outputs_to_decompress`.
+  m.Call(callee, {instance}, i32_desc);
+
+  // Later call: mixed Tagged() and Compressed() projections across register
+  // and stack return slots (simulating DecompressionOptimization marking
+  // projections 1 and 3 as Compressed).
+  OpIndex call1 = m.Call(callee, {instance}, multi_desc);
+  OpIndex r0 = m.Projection(call1, 0);
+  OpIndex r1 = m.Projection(call1, 1);
+  OpIndex r2 = m.Projection(call1, 2);
+  OpIndex r3 = m.Projection(call1, 3);
+  m.output_graph().Get(r1).Cast<ProjectionOp>().rep =
+      RegisterRepresentation::Compressed();
+  m.output_graph().Get(r3).Cast<ProjectionOp>().rep =
+      RegisterRepresentation::Compressed();
+
+  m.Return(m.Word32Constant(0), base::VectorOf({r0, r1, r2, r3}));
+  Stream s = m.Build(kAllExceptNopInstructions);
+
+  ASSERT_EQ(9U, s.size());
+  EXPECT_EQ(kArchCallWasmFunction, s[0]->arch_opcode());
+  EXPECT_EQ(kArchCallWasmFunction, s[1]->arch_opcode());
+  EXPECT_EQ(kArm64LdrDecompressTagged, s[2]->arch_opcode());
+  EXPECT_EQ(kArm64Mov32, s[3]->arch_opcode());
+  EXPECT_EQ(kArm64Peek, s[4]->arch_opcode());
+  EXPECT_EQ(kArm64LdrDecompressTagged, s[5]->arch_opcode());
+  EXPECT_EQ(kArm64Peek, s[6]->arch_opcode());
+  EXPECT_EQ(kArm64Mov32, s[7]->arch_opcode());
+  EXPECT_EQ(kArchRet, s[8]->arch_opcode());
+}
+#endif  // V8_ENABLE_WEBASSEMBLY && V8_ENABLE_SANDBOX
 
 }  // namespace v8::internal::compiler::turboshaft
