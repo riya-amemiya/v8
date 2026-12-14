@@ -308,6 +308,39 @@ static void AssertCodeIsBaseline(MacroAssembler* masm, Register code,
               Operand(static_cast<int>(CodeKind::BASELINE)));
 }
 
+namespace {
+
+// Verifies that the bytecode at |bytecode_offset| (0-based index into the
+// bytecode bytes) in |bytecode_array| equals |expected_bytecode|, skipping any
+// prefix scaling bytecode (matching BytecodeArrayIterator).
+void AssertBytecodeEqual(MacroAssembler* masm, Register bytecode_array,
+                         Register bytecode_offset,
+                         interpreter::Bytecode expected_bytecode) {
+  if (!v8_flags.debug_code) return;
+  ASM_CODE_COMMENT(masm);
+  DCHECK(!AreAliased(bytecode_array, bytecode_offset));
+  DCHECK(!interpreter::Bytecodes::IsPrefixScalingBytecode(expected_bytecode));
+  static_assert(static_cast<int>(
+                    interpreter::Bytecodes::kFirstPrefixScalingBytecode) == 0);
+
+  Label check_bytecode;
+  UseScratchRegisterScope temps(masm);
+  Register scratch = temps.Acquire();
+  __ Add_d(scratch, bytecode_array, bytecode_offset);
+  __ Ld_bu(scratch, FieldMemOperand(scratch, BytecodeArray::kHeaderSize));
+  // Skip prefix scaling bytecodes.
+  __ Branch(&check_bytecode, hi, scratch,
+            Operand(static_cast<int>(
+                interpreter::Bytecodes::kLastPrefixScalingBytecode)));
+  __ Add_d(scratch, bytecode_array, bytecode_offset);
+  __ Ld_bu(scratch, FieldMemOperand(scratch, BytecodeArray::kHeaderSize + 1));
+  __ bind(&check_bytecode);
+  __ Assert(eq, AbortReason::kInvalidBytecode, scratch,
+            Operand(static_cast<int>(expected_bytecode)));
+}
+
+}  // namespace
+
 // TODO(v8:11429): Add a path for "not_compiled" and unify the two uses under
 // the more general dispatch.
 static void GetSharedFunctionInfoBytecodeOrBaseline(
@@ -1049,6 +1082,9 @@ void Builtins::Generate_BaselineOutOfLinePrologue(MacroAssembler* masm) {
     // limit or tighter. By ensuring we have space until that limit after
     // building the frame we can quickly precheck both at once.
     UseScratchRegisterScope temps(masm);
+    // If sp is below frame_size, sp - frame_size would underflow and would
+    // then compare as having room: take the stack guard in that case.
+    __ Branch(&call_stack_guard, ult, sp, Operand(frame_size));
     Register sp_minus_frame_size = temps.Acquire();
     __ Sub_d(sp_minus_frame_size, sp, frame_size);
     Register interrupt_limit = temps.Acquire();
@@ -1262,6 +1298,9 @@ void Builtins::Generate_InterpreterEntryTrampoline(
     __ Alsl_d(a7, a7, a5, kSystemPointerSizeLog2);
 
     // Do a stack check to ensure we don't go over the limit.
+    // If sp is below frame_size + arguments, that subtraction would underflow
+    // and would then compare as having room: take the overflow path instead.
+    __ Branch(&stack_overflow, ult, sp, Operand(a7));
     __ Sub_d(a6, sp, Operand(a7));
     __ LoadStackLimit(a2, StackLimitKind::kRealStackLimit);
     __ Branch(&stack_overflow, lo, a6, Operand(a2));
@@ -4212,11 +4251,9 @@ void JSToWasmWrapperHelper(MacroAssembler* masm, wasm::Promise mode) {
       __ Sub_d(total_space, total_space, Operand(stack_params_offset));
       __ Add_d(total_space, total_space, return_space);
 
-      // Compare sp - total_space with the real stack limit.
-      // Note: sp - total_space will not underflow because sp is a valid stack
-      // pointer (far above 0) and total_space is bounded by Wasm limits (~tens
-      // of KiB). Thus, the unsigned comparison against the real stack limit is
-      // safe.
+      // Compare sp - total_space with the real stack limit. If the subtraction
+      // would underflow it would compare as having room, so check that first.
+      __ Branch(&stack_overflow, ult, sp, Operand(total_space));
       Register hypothetical_sp = total_space;
       __ Sub_d(hypothetical_sp, sp, total_space);
 
@@ -5478,8 +5515,11 @@ void Builtins::Generate_InterpreterOnStackReplacement_ToBaseline(
   // Get bytecode array from the stack frame.
   __ Ld_d(kInterpreterBytecodeArrayRegister,
           MemOperand(fp, InterpreterFrameConstants::kBytecodeArrayFromFp));
-  // Save the accumulator register, since it's clobbered by the below call.
-  __ Push(kInterpreterAccumulatorRegister);
+  // We only expect to be called from JumpLoop, which clobbers the accumulator,
+  // so we don't need to spill/preserve it.
+  AssertBytecodeEqual(masm, kInterpreterBytecodeArrayRegister,
+                      kInterpreterBytecodeOffsetRegister,
+                      interpreter::Bytecode::kJumpLoop);
   {
     __ Move(kCArgRegs[0], code_obj);
     __ Move(kCArgRegs[1], kInterpreterBytecodeOffsetRegister);
@@ -5490,7 +5530,8 @@ void Builtins::Generate_InterpreterOnStackReplacement_ToBaseline(
   }
   __ LoadCodeInstructionStart(code_obj, code_obj, kJSEntrypointTag);
   __ Add_d(code_obj, code_obj, kReturnRegister0);
-  __ Pop(kInterpreterAccumulatorRegister);
+  // Load undefined into the accumulator so it holds a valid tagged value.
+  __ LoadRoot(kInterpreterAccumulatorRegister, RootIndex::kUndefinedValue);
 
   // TODO(liuyu): Remove Ld as arm64 after register reallocation.
   __ Ld_d(kInterpreterBytecodeArrayRegister,
@@ -5501,10 +5542,8 @@ void Builtins::Generate_InterpreterOnStackReplacement_ToBaseline(
   __ bind(&install_baseline_code);
   {
     FrameScope scope(masm, StackFrame::INTERNAL);
-    __ Push(kInterpreterAccumulatorRegister);
     __ Push(closure);
     __ CallRuntime(Runtime::kInstallBaselineCode, 1);
-    __ Pop(kInterpreterAccumulatorRegister);
   }
   // Retry from the start after installing baseline code.
   __ Branch(&start);

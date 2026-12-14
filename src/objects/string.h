@@ -492,7 +492,8 @@ V8_OBJECT class String : public Name {
   V8_EXPORT_PRIVATE static bool MakeExternal(
       Isolate* isolate, DirectHandle<String> string,
       v8::String::ExternalOneByteStringResource* resource);
-  V8_EXPORT_PRIVATE bool SupportsExternalization(v8::String::Encoding);
+  V8_EXPORT_PRIVATE bool SupportsExternalization(const Isolate* isolate,
+                                                 v8::String::Encoding encoding);
 
   // Conversion.
   // "array index": an index allowed by the ES spec for JSArrays.
@@ -1260,29 +1261,19 @@ class V8_EXPORT_PRIVATE ExternalStringResourceWrapper final
   // Allocates a wrapper that doesn't own a resource yet.
   static ExternalStringResourceWrapper* New(Isolate* isolate);
 
-  // Disposes the resource, if the wrapper still owns one.
+  // Disposes the resource, if one was attached.
   ~ExternalStringResourceWrapper();
 
   v8::String::ExternalStringResourceBase* resource() const { return resource_; }
 
-  // Takes over the ownership of `resource`.
-  void SetResource(v8::String::ExternalStringResourceBase* resource) {
-    DCHECK_NOT_NULL(resource);
-    DCHECK_NULL(resource_);
-    resource_ = resource;
-  }
-
-  // Gives up the ownership of the resource without disposing it.
-  v8::String::ExternalStringResourceBase* ReleaseResource() {
-    v8::String::ExternalStringResourceBase* resource = resource_;
-    resource_ = nullptr;
-    return resource;
-  }
+  // Takes over the ownership of `resource` and accounts its payload bytes.
+  void SetResource(Isolate* isolate,
+                   v8::String::ExternalStringResourceBase* resource);
 
   void Trace(cppgc::Visitor*) const {}
 
  private:
-  // The owned resource; null until attached and once detached or disposed.
+  // The owned resource; null until attached.
   v8::String::ExternalStringResourceBase* resource_ = nullptr;
 };
 
@@ -1328,9 +1319,6 @@ V8_OBJECT class ExternalString : public UncachedExternalString {
   // The underlying resource, or null if there is none.
   inline v8::String::ExternalStringResourceBase* resource(
       Isolate* isolate) const;
-  // Releases the ownership of the resource, if any, to the caller.
-  inline v8::String::ExternalStringResourceBase* ReleaseResourceForTesting(
-      Isolate* isolate);
   inline ExternalStringResourceWrapper* resource_wrapper(
       Isolate* isolate) const;
   // Installs the already allocated `wrapper`.

@@ -1,6 +1,6 @@
 ---
 name: v8/avoid-sandbox-toctou
-description: When in-sandbox data flows into trusted/out-of-sandbox memory or execution, load fields, lengths, maps, handles, or pointers once (or re-validate with SBXCHECK), and never read sandbox memory inside SBXCHECK.
+description: When in-sandbox data flows into out-of-sandbox writes, trusted state, or execution, load fields, lengths, maps, handles, or pointers once (or re-validate with SBXCHECK), and never read sandbox memory inside SBXCHECK.
 rubric: security
 severity: blocking
 citations:
@@ -10,6 +10,11 @@ citations:
       Load the in-sandbox value into a local C++ variable once (using
       Relaxed_Load if concurrent mutation is possible), run SBXCHECK on the
       local variable, and pass that local variable to all downstream operations.
+  - path: src/sandbox/README.md
+    quote: >-
+      As such, any write access leading to a corruption of memory outside of the
+      sandbox address space that is not otherwise safeguarded is considered a
+      sandbox violation.
   - path: src/sandbox/check.h
     quote: >-
       It's unsafe to access sandbox memory during a SBXCHECK since such an
@@ -17,20 +22,24 @@ citations:
       the value inside the sandbox right before and after the check.
 ---
 
-**Rule.** Under the V8 sandbox threat model, treat all writable memory inside
-the sandbox address space as concurrently attacker-modifiable. Whenever
-in-sandbox data flows into out-of-sandbox (trusted) memory, pointer tables, or
-execution, avoid double-fetching untrusted state across check-and-use
+**Rule.** Under the V8 sandbox contract, treat all writable memory inside the
+sandbox address space as concurrently modifiable. The sandbox enforces
+out-of-sandbox write and control-flow integrity; read-only out-of-sandbox
+accesses are outside this rule's scope. Whenever in-sandbox data flows into
+out-of-sandbox writes, trusted metadata or objects, pointer tables, or
+execution, avoid double-fetching in-sandbox state across check-and-use
 boundaries:
 
 1. **Load in-sandbox fields once when they cross the sandbox boundary**:
    When scalar fields, lengths, capacities, offsets, bitfields, slot entries,
    or `Map` / `InstanceType` values read from in-sandbox `HeapObject`s (or
    in-sandbox `ArrayBuffer` / Wasm backing stores) flow into out-of-sandbox
-   sizing, allocations, copies, indexing, or execution (or compiler broker
-   queries like `MapRef::Is*Map()` vs. live `*map.object()`), load the value
-   once into a local variable (using `Relaxed_Load` where concurrent mutation
-   is possible) and reuse that local across the check and use.
+   sizing, allocations, writes (including copies into out-of-sandbox buffers),
+   indexing into trusted objects or pointer-bearing out-of-sandbox structures,
+   or execution (or compiler broker queries like `MapRef::Is*Map()` vs. live
+   `*map.object()`), load the value once into a local variable (using
+   `Relaxed_Load` where concurrent mutation is possible) and reuse that local
+   across the check and use.
 2. **Preserve consistency across function boundaries**: When an in-sandbox
    length, handle, or resolved trusted/external pointer (via
    `TrustedPointerTable`, `ExternalPointerTable`, `CodePointerTable`,
@@ -43,44 +52,54 @@ boundaries:
    from the in-sandbox holder. If a second read from the sandbox is hard to
    avoid across a function boundary, load it into a new local and re-validate
    the required invariant with `SBXCHECK*` before trusting it for
-   out-of-sandbox memory or execution instead of assuming the caller's check
-   still holds.
+   out-of-sandbox writes, trusted state, or execution instead of assuming the
+   caller's check still holds.
 3. **Never read in-sandbox memory inside `SBXCHECK*`**: Load untrusted
    in-sandbox values into local variables before evaluating `SBXCHECK`,
    `SBXCHECK_EQ`, `SBXCHECK_BOUNDS`, or any other `SBXCHECK_*` macro, and avoid
    calling helpers inside `SBXCHECK*` whose implementation (including debug
    `DCHECK`s) reads in-sandbox memory.
-4. **Scope**: Do not flag benign TOCTOUs where a second read cannot affect
-   out-of-sandbox (trusted) memory or execution (for example, purely in-sandbox
-   reads/writes, harmless behavioral differences under corruption, or code that
-   re-validates the second read with `SBXCHECK*`). Also do not flag repeated
-   reads of immutable `ReadOnlySpace` objects, fields of an already-loaded
-   out-of-sandbox `TrustedObject` (such as `BytecodeArray`, `RegExpData`, or
-   `WasmTrustedInstanceData` after its handle was fetched once), or C++ stack /
-   Zone / broker-cached values. Only flag double-fetches of untrusted
-   in-sandbox memory where concurrent mutation between reads can cause
-   out-of-sandbox corruption, out-of-bounds access, mismatched trusted/external
-   state, or control-flow corruption, or trigger a `DisallowSandboxAccess`
-   fault.
+4. **Scope**:
+   - Apply this rule only when concurrent modification between reads can affect
+     out-of-sandbox writes, trusted object/pointer/metadata integrity,
+     trusted/external state consistency affecting writes or control flow,
+     control-flow integrity, or a `DisallowSandboxAccess` fault inside an
+     existing `SBXCHECK*`.
+   - Read-only out-of-sandbox accesses are out of scope because the sandbox
+     enforces write integrity rather than read isolation. In particular,
+     re-reading in-sandbox `String` length, flatness, or encoding (across
+     `length()`, `String::IsOneByteRepresentationUnderneath()`,
+     `GetFlatContent()`, `ExternalString::GetChars()`, or
+     `String::WriteToFlat()`) is out of scope when concurrent changes only
+     affect source reads from an `ExternalString` buffer (such as length,
+     flatness, or encoding mismatches) and all writes stay in-sandbox or within
+     an already bounds-checked or consistently sized buffer.
+   - Repeated reads that cannot affect out-of-sandbox writes, trusted state, or
+     control flow are also out of scope (for example, purely in-sandbox
+     accesses, code that re-validates the second read with `SBXCHECK*`,
+     immutable `ReadOnlySpace` objects, fields of an already-loaded
+     out-of-sandbox `TrustedObject` such as `BytecodeArray`, `RegExpData`, or
+     `WasmTrustedInstanceData`, and C++ stack / Zone / broker-cached values).
 
-**Why.** Under the V8 sandbox attacker model, an attacker can arbitrarily and
-concurrently modify any writable memory inside the sandbox address space from
-another thread. Reading a field, length, map, handle, or pointer from an
-in-sandbox object more than once creates a Time-of-Check to Time-of-Use (TOCTOU)
-double-fetch race: a concurrent write between the check and the use can bypass
-bounds or type validation, cause out-of-sandbox memory corruption, or leave
-dependent trusted/external resources out of sync (such as a `JSRegExp`'s
-`RegExpData` or a `JSArrayBuffer`'s `ArrayBufferExtension` and `BackingStore`).
-Reading in-sandbox memory inside `SBXCHECK*` also triggers a hardware fault
-under `DisallowSandboxAccess` in debug builds with sandbox hardware support
-(PKU).
+**Why.** Under the V8 sandbox contract, writable memory inside the sandbox
+address space may change concurrently from another thread. Reading a field,
+length, map, handle, or pointer from an in-sandbox object more than once
+creates a Time-of-Check to Time-of-Use (TOCTOU) double-fetch race: when that
+data feeds out-of-sandbox writes, trusted objects/metadata, or execution, a
+concurrent change between check and use invalidates earlier bounds or type
+checks, risks out-of-sandbox write corruption, or leaves dependent
+trusted/external resources out of sync (such as a `JSRegExp`'s `RegExpData` or
+a `JSArrayBuffer`'s `ArrayBufferExtension` and `BackingStore`). Reading
+in-sandbox memory inside `SBXCHECK*` also triggers a hardware fault under
+`DisallowSandboxAccess` in debug builds with sandbox hardware support (PKU).
 
 ## Examples
 
 Bad:
 
 ```cpp
-// 1. Double-fetching in-sandbox lengths across sizing an out-of-sandbox buffer and copying:
+// 1. Double-fetching in-sandbox lengths across sizing an out-of-sandbox buffer
+//    and copying into it (copy length may exceed the allocated buffer):
 size_t total = static_cast<size_t>(left->length()) + right->length();
 std::vector<uint8_t> out(total);
 CopyChars(out.data(), src_left, left->length());

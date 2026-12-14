@@ -1646,10 +1646,16 @@ class MachineLoweringReducer : public StringMapChecksReducer<Next> {
             auto sig =
                 FixedSizeSignature<MachineType>::Returns(MachineType::Int32())
                     .Params(MachineType::TaggedPointer());
+            // String::ToArrayIndex disallows GC. It can cache the hash in
+            // the string.
+            constexpr OpEffects effects = OpEffects()
+                                              .CanReadMemory()
+                                              .CanWriteMemory()
+                                              .CanDependOnChecks();
             // NOTE: String::ToArrayIndex() currently returns int32_t.
             V<WordPtr> index = __ ChangeInt32ToIntPtr(__ template CallC<Word32>(
                 &sig, ExternalReference::string_to_array_index_function(),
-                object));
+                object, effects));
             __ DeoptimizeIf(__ WordPtrEqual(index, -1), frame_state,
                             DeoptimizeReason::kNotAnArrayIndex, feedback);
             GOTO(done, index);
@@ -1755,10 +1761,13 @@ class MachineLoweringReducer : public StringMapChecksReducer<Next> {
         }
 
 #if V8_STATIC_ROOTS_BOOL
-        // Check if {object} is a falsey root or the true value.
-        // Undefined is the first root, so it's the smallest possible pointer
-        // value, which means we don't have to subtract it for the range check.
-        ReadOnlyRoots roots(isolate_);
+        // Check if {object} is a falsey root. Undefined is the first root, so
+        // it's the smallest possible pointer value, which means we don't have
+        // to subtract it for the range check. All falsey roots precede {true},
+        // so `< kTrueValue` matches exactly {undefined, null, "", false};
+        // {true} falls through to the map checks below (boolean_map is
+        // detectable and neither HeapNumber nor BigInt), avoiding a duplicate
+        // comparison against kTrueValue.
         static_assert(StaticReadOnlyRoot::kFirstAllocatedRoot ==
                       StaticReadOnlyRoot::kUndefinedValue);
         static_assert(StaticReadOnlyRoot::kUndefinedValue + sizeof(Undefined) ==
@@ -1772,19 +1781,15 @@ class MachineLoweringReducer : public StringMapChecksReducer<Next> {
                       StaticReadOnlyRoot::kTrueValue);
         V<Word32> object_as_word32 = __ TruncateWordPtrToWord32(
             __ BitcastHeapObjectToWordPtr(V<HeapObject>::Cast(object)));
-        V<Word32> true_as_word32 =
-            __ Word32Constant(StaticReadOnlyRoot::kTrueValue);
-        GOTO_IF(__ Uint32LessThan(object_as_word32, true_as_word32), done, 0);
-        GOTO_IF(__ Word32Equal(object_as_word32, true_as_word32), done, 1);
+        GOTO_IF(
+            __ Uint32LessThan(object_as_word32, StaticReadOnlyRoot::kTrueValue),
+            done, 0);
 #else
-        // Check if {object} is false.
+        // Check if {object} is false. ({true} falls through to the map checks
+        // below.)
         GOTO_IF(
             __ TaggedEqual(object, __ HeapConstant(factory_->false_value())),
             done, 0);
-
-        // Check if {object} is true.
-        GOTO_IF(__ TaggedEqual(object, __ HeapConstant(factory_->true_value())),
-                done, 1);
 
         // Check if {object} is the empty string.
         GOTO_IF(
@@ -2201,7 +2206,6 @@ class MachineLoweringReducer : public StringMapChecksReducer<Next> {
       V<LazyFrameState> frame_state, size_t raw_index, compiler::NameRef name,
       const FeedbackSource& feedback, bool is_super,
       LazyDeoptOnThrow lazy_deopt_on_throw) {
-    static_assert(!V8_ENABLE_SWISS_NAME_DICTIONARY_BOOL);
     InternalIndex index(raw_index);
     Label<Object> done(this);
 
@@ -2516,6 +2520,36 @@ class MachineLoweringReducer : public StringMapChecksReducer<Next> {
     UNREACHABLE();
   }
 
+  V<Word32> REDUCE(Word32SignedModTruncating)(V<Word32> left, V<Word32> right) {
+    if (int32_t right_cst;
+        __ matcher().MatchIntegralWord32Constant(right, &right_cst)) {
+      if (right_cst == 0 || right_cst == 1 || right_cst == -1) {
+        return __ Word32Constant(0);
+      }
+      return __ Int32Mod(left, right);
+    }
+
+    // Skip eager deopts and guard only rhs equal to 0 or -1 where signed
+    // division traps.
+    Label<> slow(this);
+    Label<Word32> done(this);
+
+    GOTO_IF(UNLIKELY(__ Int32LessThan(left, 0)), slow);
+    GOTO_IF(UNLIKELY(__ Int32LessThanOrEqual(right, 0)), slow);
+    GOTO(done, BuildUint32Mod(left, right));
+
+    if (BIND(slow)) {
+      // Unsigned rhs + 1 <= 1 matches 0 and -1, which always give a zero
+      // truncated remainder and are the divisors where signed division can
+      // trap.
+      GOTO_IF(__ Uint32LessThanOrEqual(__ Word32Add(right, 1), 1), done, 0);
+      GOTO(done, __ Int32Mod(left, right));
+    }
+
+    BIND(done, result);
+    return result;
+  }
+
   V<BigInt> REDUCE(BigIntBinop)(V<BigInt> left, V<BigInt> right,
                                 V<EagerFrameState> frame_state,
                                 BigIntBinopOp::Kind kind) {
@@ -2568,14 +2602,19 @@ class MachineLoweringReducer : public StringMapChecksReducer<Next> {
 
   V<Boolean> REDUCE(BigIntComparison)(V<BigInt> left, V<BigInt> right,
                                       BigIntComparisonOp::Kind kind) {
+    // The comparison builtins only read their inputs.
+    constexpr OpEffects effects =
+        OpEffects().CanReadMemory().CanDependOnChecks();
     switch (kind) {
       case BigIntComparisonOp::Kind::kEqual:
-        return CallBuiltinForBigIntOp(Builtin::kBigIntEqual, {left, right});
+        return CallBuiltinForBigIntOp(Builtin::kBigIntEqual, {left, right},
+                                      effects);
       case BigIntComparisonOp::Kind::kLessThan:
-        return CallBuiltinForBigIntOp(Builtin::kBigIntLessThan, {left, right});
+        return CallBuiltinForBigIntOp(Builtin::kBigIntLessThan, {left, right},
+                                      effects);
       case BigIntComparisonOp::Kind::kLessThanOrEqual:
         return CallBuiltinForBigIntOp(Builtin::kBigIntLessThanOrEqual,
-                                      {left, right});
+                                      {left, right}, effects);
     }
     UNREACHABLE();
   }
@@ -4148,9 +4187,13 @@ class MachineLoweringReducer : public StringMapChecksReducer<Next> {
               .Params(MachineType::Pointer(), MachineType::AnyTagged());
       OpIndex isolate_ptr =
           __ ExternalConstant(ExternalReference::isolate_address());
+      // StringTable::TryStringToIndexOrLookupExisting disallows GC. It can
+      // turn the string into a ThinString.
+      constexpr OpEffects effects =
+          OpEffects().CanReadMemory().CanWriteMemory().CanDependOnChecks();
       V<String> value_internalized = __ template CallC<String>(
           &sig, ExternalReference::try_string_to_index_or_lookup_existing(),
-          {isolate_ptr, value});
+          {isolate_ptr, value}, effects);
 
       // Now see if the results match.
       __ DeoptimizeIfNot(__ TaggedEqual(expected, value_internalized),
@@ -4601,15 +4644,14 @@ class MachineLoweringReducer : public StringMapChecksReducer<Next> {
 
 #ifdef V8_ENABLE_CONTINUATION_PRESERVED_EMBEDDER_DATA
   V<Object> REDUCE(GetContinuationPreservedEmbedderData)() {
-    return __ LoadOffHeap(
-        __ IsolateField(IsolateFieldId::kContinuationPreservedEmbedderData),
-        MemoryRepresentation::UncompressedTaggedPointer());
+    return __ template LoadIsolateField<
+        IsolateFieldId::kContinuationPreservedEmbedderData>();
   }
 
   V<None> REDUCE(SetContinuationPreservedEmbedderData)(V<Object> data) {
     __ StoreOffHeap(
         __ IsolateField(IsolateFieldId::kContinuationPreservedEmbedderData),
-        data, MemoryRepresentation::UncompressedTaggedPointer());
+        data, MemoryRepresentation::AnyUncompressedTagged());
     return {};
   }
 #endif  // V8_ENABLE_CONTINUATION_PRESERVED_EMBEDDER_DATA
@@ -4844,8 +4886,9 @@ class MachineLoweringReducer : public StringMapChecksReducer<Next> {
   }
 
   // TODO(nicohartmann@): Might use the CallBuiltinDescriptors here.
-  OpIndex CallBuiltinForBigIntOp(Builtin builtin,
-                                 std::initializer_list<OpIndex> arguments) {
+  OpIndex CallBuiltinForBigIntOp(
+      Builtin builtin, std::initializer_list<OpIndex> arguments,
+      OpEffects effects = OpEffects().CanCallAnything()) {
     DCHECK_IMPLIES(builtin == Builtin::kBigIntUnaryMinus,
                    arguments.size() == 1);
     DCHECK_IMPLIES(builtin != Builtin::kBigIntUnaryMinus,
@@ -4862,7 +4905,7 @@ class MachineLoweringReducer : public StringMapChecksReducer<Next> {
         descriptor, CanThrow{false}, LazyDeoptOnThrow{false}, __ graph_zone());
     return __ Call(__ HeapConstant(callable.code()),
                    V<LazyFrameState>::Invalid(), base::VectorOf(args),
-                   ts_descriptor);
+                   ts_descriptor, effects);
   }
 
   Builtin GetBuiltinForBigIntBinop(BigIntBinopOp::Kind kind) {

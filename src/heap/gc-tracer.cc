@@ -282,6 +282,8 @@ void GCTracer::StartCycle(GarbageCollector collector,
   // We cannot start a new cycle while a young generation GC cycle has
   // already interrupted a full GC cycle.
   DCHECK(!young_gc_during_full_gc_sweeping_);
+  // Array buffer sweeping is always finalized before starting a new GC cycle.
+  DCHECK(!notified_array_buffer_sweeping_running_);
 
   young_gc_during_full_gc_sweeping_ =
       current_.state != Event::State::NOT_RUNNING;
@@ -568,9 +570,11 @@ void GCTracer::StopCycle(GarbageCollector collector) {
 void GCTracer::StopFullCycleIfFinished() {
   if (current_.state != Event::State::SWEEPING) return;
   if (!notified_full_sweeping_completed_) return;
-  if (!notified_full_cppgc_completed_) return;
+  if (notified_array_buffer_sweeping_running_) return;
+  if (!full_cppgc_skipped_ && !notified_full_cppgc_completed_) return;
   StopCycle(GarbageCollector::MARK_COMPACTOR);
   notified_full_sweeping_completed_ = false;
+  full_cppgc_skipped_ = false;
   notified_full_cppgc_completed_ = false;
   full_cppgc_completed_during_minor_gc_ = false;
 }
@@ -579,6 +583,7 @@ void GCTracer::StopYoungCycleIfFinished() {
   DCHECK_EQ(Event::Type::SCAVENGER, current_.type);
   if (current_.state != Event::State::SWEEPING) return;
   if (!notified_young_sweeping_completed_) return;
+  if (notified_array_buffer_sweeping_running_) return;
   // Check if young cppgc was scheduled but hasn't completed yet.
   if (notified_young_cppgc_running_ && !notified_young_cppgc_completed_) {
     return;
@@ -599,9 +604,9 @@ void GCTracer::StopYoungCycleIfFinished() {
 void GCTracer::NotifyFullSweepingCompletedAndStopCycleIfFinished() {
   // Notifying twice that V8 sweeping is finished for the same cycle is possible
   // only if Oilpan sweeping is still in progress.
-  DCHECK_IMPLIES(
-      notified_full_sweeping_completed_,
-      !notified_full_cppgc_completed_ || full_cppgc_completed_during_minor_gc_);
+  DCHECK_IMPLIES(notified_full_sweeping_completed_,
+                 (!full_cppgc_skipped_ && !notified_full_cppgc_completed_) ||
+                     full_cppgc_completed_during_minor_gc_);
 
   DCHECK_NE(Event::Type::START, current_.type);
   if (current_.type == Event::Type::SCAVENGER) {
@@ -655,9 +660,34 @@ void GCTracer::NotifyYoungSweepingCompletedAndStopCycleIfFinished() {
   StopYoungCycleIfFinished();
 }
 
+void GCTracer::NotifyArrayBufferSweepingStarted() {
+  DCHECK_NE(Event::Type::START, current_.type);
+  DCHECK_EQ(Event::State::ATOMIC, current_.state);
+  DCHECK(!notified_array_buffer_sweeping_running_);
+  notified_array_buffer_sweeping_running_ = true;
+}
+
+void GCTracer::NotifyArrayBufferSweepingCompleted() {
+  DCHECK_NE(Event::Type::START, current_.type);
+  DCHECK(notified_array_buffer_sweeping_running_);
+  notified_array_buffer_sweeping_running_ = false;
+  if (current_.type == Event::Type::SCAVENGER) {
+    StopYoungCycleIfFinished();
+  } else {
+    StopFullCycleIfFinished();
+  }
+}
+
+void GCTracer::NotifyFullCppGCSkipped() {
+  DCHECK(!full_cppgc_skipped_);
+  DCHECK(!notified_full_cppgc_completed_);
+  full_cppgc_skipped_ = true;
+}
+
 void GCTracer::NotifyFullCppGCCompleted() {
   // Stop a full GC cycle only when both v8 and cppgc GCs have finished
   // sweeping. This method is invoked by cppgc.
+  DCHECK(!full_cppgc_skipped_);
   const auto* metric_recorder = heap_->cpp_heap()->GetMetricRecorder();
   USE(metric_recorder);
   DCHECK(metric_recorder->FullGCMetricsReportPending());
@@ -1502,7 +1532,8 @@ void GCTracer::ReportFullCycleToRecorder() {
   DCHECK_NE(Event::Type::START, current_.type);
   DCHECK_EQ(Event::State::NOT_RUNNING, current_.state);
   auto* cpp_heap = heap_->cpp_heap();
-  DCHECK(cpp_heap->GetMetricRecorder()->FullGCMetricsReportPending());
+  DCHECK_EQ(!full_cppgc_skipped_,
+            cpp_heap->GetMetricRecorder()->FullGCMetricsReportPending());
   const std::shared_ptr<metrics::Recorder>& recorder =
       heap_->isolate()->metrics_recorder();
   DCHECK_NOT_NULL(recorder);
@@ -1530,42 +1561,47 @@ void GCTracer::ReportFullCycleToRecorder() {
   event.is_input_handling = current_.is_input_handling;
 
   // Managed C++ heap statistics:
-  cpp_heap->GetMetricRecorder()->FlushBatchedIncrementalEvents();
-  const std::optional<cppgc::internal::MetricRecorder::GCCycle>
-      optional_cppgc_event =
-          cpp_heap->GetMetricRecorder()->ExtractLastFullGcEvent();
-  DCHECK(optional_cppgc_event.has_value());
-  DCHECK(!cpp_heap->GetMetricRecorder()->FullGCMetricsReportPending());
-  const cppgc::internal::MetricRecorder::GCCycle& cppgc_event =
-      optional_cppgc_event.value();
-  DCHECK_EQ(cppgc_event.type,
-            cppgc::internal::MetricRecorder::GCCycle::Type::kMajor);
-  CopyTimeMetrics(event.total_cpp, cppgc_event.total);
-  CopyTimeMetrics(event.main_thread_cpp, cppgc_event.main_thread);
-  CopyTimeMetrics(event.main_thread_atomic_cpp, cppgc_event.main_thread_atomic);
-  CopyTimeMetrics(event.main_thread_incremental_cpp,
-                  cppgc_event.main_thread_incremental);
-  CopySizeMetrics(event.objects_cpp, cppgc_event.objects);
-  CopySizeMetrics(event.memory_cpp, cppgc_event.memory);
-  DCHECK_NE(-1, cppgc_event.collection_rate_in_percent);
-  event.collection_rate_cpp_in_percent = cppgc_event.collection_rate_in_percent;
-  DCHECK_NE(-1, cppgc_event.efficiency_in_bytes_per_us);
-  event.efficiency_cpp_in_bytes_per_us = cppgc_event.efficiency_in_bytes_per_us;
-  DCHECK_NE(-1, cppgc_event.main_thread_efficiency_in_bytes_per_us);
-  event.main_thread_efficiency_cpp_in_bytes_per_us =
-      cppgc_event.main_thread_efficiency_in_bytes_per_us;
+  if (!full_cppgc_skipped_) {
+    cpp_heap->GetMetricRecorder()->FlushBatchedIncrementalEvents();
+    const std::optional<cppgc::internal::MetricRecorder::GCCycle>
+        optional_cppgc_event =
+            cpp_heap->GetMetricRecorder()->ExtractLastFullGcEvent();
+    DCHECK(optional_cppgc_event.has_value());
+    DCHECK(!cpp_heap->GetMetricRecorder()->FullGCMetricsReportPending());
+    const cppgc::internal::MetricRecorder::GCCycle& cppgc_event =
+        optional_cppgc_event.value();
+    DCHECK_EQ(cppgc_event.type,
+              cppgc::internal::MetricRecorder::GCCycle::Type::kMajor);
+    CopyTimeMetrics(event.total_cpp, cppgc_event.total);
+    CopyTimeMetrics(event.main_thread_cpp, cppgc_event.main_thread);
+    CopyTimeMetrics(event.main_thread_atomic_cpp,
+                    cppgc_event.main_thread_atomic);
+    CopyTimeMetrics(event.main_thread_incremental_cpp,
+                    cppgc_event.main_thread_incremental);
+    CopySizeMetrics(event.objects_cpp, cppgc_event.objects);
+    CopySizeMetrics(event.memory_cpp, cppgc_event.memory);
+    DCHECK_NE(-1, cppgc_event.collection_rate_in_percent);
+    event.collection_rate_cpp_in_percent =
+        cppgc_event.collection_rate_in_percent;
+    DCHECK_NE(-1, cppgc_event.efficiency_in_bytes_per_us);
+    event.efficiency_cpp_in_bytes_per_us =
+        cppgc_event.efficiency_in_bytes_per_us;
+    DCHECK_NE(-1, cppgc_event.main_thread_efficiency_in_bytes_per_us);
+    event.main_thread_efficiency_cpp_in_bytes_per_us =
+        cppgc_event.main_thread_efficiency_in_bytes_per_us;
 
-  if (total_duration_since_last_mark_compact_.IsZero()) {
-    event.collection_weight_cpp_in_percent = 0;
-    event.main_thread_collection_weight_cpp_in_percent = 0;
-  } else {
-    event.collection_weight_cpp_in_percent =
-        static_cast<double>(event.total_cpp.total_wall_clock_duration_in_us) /
-        total_duration_since_last_mark_compact_.InMicroseconds();
-    event.main_thread_collection_weight_cpp_in_percent =
-        static_cast<double>(
-            event.main_thread_cpp.total_wall_clock_duration_in_us) /
-        total_duration_since_last_mark_compact_.InMicroseconds();
+    if (total_duration_since_last_mark_compact_.IsZero()) {
+      event.collection_weight_cpp_in_percent = 0;
+      event.main_thread_collection_weight_cpp_in_percent = 0;
+    } else {
+      event.collection_weight_cpp_in_percent =
+          static_cast<double>(event.total_cpp.total_wall_clock_duration_in_us) /
+          total_duration_since_last_mark_compact_.InMicroseconds();
+      event.main_thread_collection_weight_cpp_in_percent =
+          static_cast<double>(
+              event.main_thread_cpp.total_wall_clock_duration_in_us) /
+          total_duration_since_last_mark_compact_.InMicroseconds();
+    }
   }
 
   // Unified heap statistics:
@@ -1583,7 +1619,8 @@ void GCTracer::ReportFullCycleToRecorder() {
   const base::TimeDelta marking_background_duration =
       current_.scopes[Scope::MC_BACKGROUND_MARKING];
   const base::TimeDelta sweeping_background_duration =
-      current_.scopes[Scope::MC_BACKGROUND_SWEEPING];
+      current_.scopes[Scope::MC_BACKGROUND_SWEEPING] +
+      current_.scopes[Scope::BACKGROUND_FULL_ARRAY_BUFFER_SWEEP];
   const base::TimeDelta compact_background_duration =
       current_.scopes[Scope::MC_BACKGROUND_EVACUATE_COPY] +
       current_.scopes[Scope::MC_BACKGROUND_EVACUATE_UPDATE_POINTERS];
@@ -1811,10 +1848,8 @@ void GCTracer::ReportYoungCycleToRecorder() {
 
   // Total:
   const base::TimeDelta total_wall_clock_duration =
-      YoungGenerationWallTime(current_);
-
-  // TODO(chromium:1154636): Consider adding
-  // BACKGROUND_YOUNG_ARRAY_BUFFER_SWEEP.
+      YoungGenerationWallTime(current_) +
+      current_.scopes[Scope::BACKGROUND_YOUNG_ARRAY_BUFFER_SWEEP];
   event.total_wall_clock_duration_in_us =
       total_wall_clock_duration.InMicroseconds();
   // MainThread:

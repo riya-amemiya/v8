@@ -19,7 +19,9 @@
 #include "src/objects/instance-type-inl.h"
 #include "src/objects/js-proxy-inl.h"
 #include "src/objects/object-conversions-inl.h"
+#include "src/objects/objects-inl.h"
 #include "src/sandbox/bounded-size-inl.h"
+#include "src/sandbox/check.h"
 
 #ifdef ENABLE_SLOW_DCHECKS
 #include <algorithm>
@@ -1105,6 +1107,11 @@ MapData::MapData(JSHeapBroker* broker, ObjectData** storage,
   bit_field3_ = object->relaxed_bit_field3();
   is_abandoned_prototype_map_ = object->is_abandoned_prototype_map();
   if (InstanceTypeChecker::IsJSObject(instance_type_)) {
+    int const header_size = JSObject::GetHeaderSize(instance_type_);
+    int const inobject_start_offset =
+        inobject_properties_start_or_constructor_function_index_ * kTaggedSize;
+    SBXCHECK_LE(header_size, inobject_start_offset);
+    SBXCHECK_LE(inobject_start_offset, instance_size_);
     unused_property_fields_ = object->UnusedPropertyFields();
     in_object_properties_ =
         (instance_size_ >> kTaggedSizeLog2) -
@@ -1504,11 +1511,15 @@ bool MapRef::PrototypesElementsDoNotHaveAccessorsOrThrow(
     //   Object.prototype[1] = "x";
     //   Object.freeze(Object.prototype);
     //   ([])[1] = "y"; <-- throws in strict mode, nop in sloppy mode
-    if (!prototype_map.IsJSObjectMap() || !prototype_map.is_stable() ||
+    if (IsCustomElementsReceiverInstanceType(prototype_map.instance_type()) ||
+        !prototype_map.is_stable() ||
         !IsFastOrNonextensibleOrSealedElementsKind(
             prototype_map.elements_kind())) {
       return false;
     }
+    DCHECK(prototype_map.IsJSObjectMap());
+    DCHECK(!prototype_map.is_access_check_needed());
+    DCHECK(!prototype_map.has_indexed_interceptor());
     prototype_maps->push_back(prototype_map);
     prototype_map = prototype_map.prototype(broker).map(broker);
   }
@@ -2635,9 +2646,6 @@ OptionalObjectRef JSObjectRef::GetOwnDictionaryProperty(
 
 OptionalNameDictionaryRef JSObjectRef::property_dictionary_concurrent(
     JSHeapBroker* broker) const {
-  if constexpr (V8_ENABLE_SWISS_NAME_DICTIONARY_BOOL) {
-    return {};
-  }
   if (IsJSGlobalObject()) return {};
   OptionalObjectRef props =
       TryMakeRef(broker, object()->raw_properties_or_hash(kRelaxedLoad));

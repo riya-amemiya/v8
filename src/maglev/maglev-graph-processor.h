@@ -17,6 +17,7 @@
 #include "src/heap/local-heap.h"
 #include "src/maglev/maglev-basic-block.h"
 #include "src/maglev/maglev-compilation-info.h"
+#include "src/maglev/maglev-graph-labeller.h"
 #include "src/maglev/maglev-graph.h"
 #include "src/maglev/maglev-interpreter-frame-state.h"
 #include "src/maglev/maglev-ir.h"
@@ -60,6 +61,8 @@ template <typename NodeProcessor>
 class GraphProcessor;
 template <typename NodeProcessor>
 class GraphBackwardProcessor;
+template <typename... Processors>
+class NodeMultiProcessor;
 
 enum class BlockProcessResult {
   kContinue,     // Process exited normally.
@@ -143,17 +146,48 @@ inline LocalHeap* GetLocalHeapForSafepointPolling(Graph* graph) {
 }
 
 namespace detail {
+template <typename F>
+struct is_node_base_process_fn : std::false_type {};
+template <typename C, typename... Params>
+struct is_node_base_process_fn<ProcessResult (C::*)(NodeBase*, Params...)>
+    : std::true_type {};
+template <typename C, typename... Params>
+struct is_node_base_process_fn<ProcessResult (C::*)(NodeBase*, Params...) const>
+    : std::true_type {};
+
+// Matches processors whose only Process() method is a non-overloaded,
+// non-template member taking NodeBase* (so switching on NODE_BASE_LIST would
+// immediately upcast back to NodeBase*).
+template <typename P>
+concept HasOnlyNodeBaseProcess = requires {
+  &P::Process;
+} && is_node_base_process_fn<decltype(&P::Process)>::value;
+
+template <typename... Processors, typename... Args>
+V8_INLINE ProcessResult
+DispatchNodeBase(NodeMultiProcessor<Processors...>& processor, NodeBase* node,
+                 const Args&... args) {
+  // NodeMultiProcessor::Process(NodeBase*, ...) dispatches each sub-processor
+  // individually, so expanding the outer NODE_BASE_LIST switch here would
+  // immediately upcast back to NodeBase*.
+  return processor.Process(node, args...);
+}
+
 template <typename Processor, typename... Args>
 ProcessResult DispatchNodeBase(Processor& processor, NodeBase* node,
                                const Args&... args) {
-  switch (node->opcode()) {
+  if constexpr (HasOnlyNodeBaseProcess<std::remove_cv_t<Processor>>) {
+    return processor.Process(node, args...);
+  } else {
+    switch (node->opcode()) {
 #define CASE(OPCODE)      \
   case Opcode::k##OPCODE: \
     return processor.Process(node->Cast<OPCODE>(), args...);
-    NODE_BASE_LIST(CASE)
+      NODE_BASE_LIST(CASE)
 #undef CASE
+    }
+    UNREACHABLE();
   }
-  UNREACHABLE();
 }
 }  // namespace detail
 
@@ -408,6 +442,10 @@ class GraphProcessor {
     jump_to_entry->set_owner(block);
     block->set_control_node(jump_to_entry);
     splice.entry->set_predecessor(block);
+    if (graph_->has_graph_labeller()) {
+      graph_->graph_labeller()->RegisterNode(
+          jump_to_entry, graph_->graph_labeller()->GetNodeProvenance(node));
+    }
 
     if (splice.exit == nullptr) {
       // The subgraph deopts/throws on every path, so there is no join block to
@@ -581,9 +619,6 @@ class GraphBackwardProcessor {
 
 // A NodeProcessor that wraps multiple NodeProcessors, and forwards to each of
 // them iteratively.
-template <typename... Processors>
-class NodeMultiProcessor;
-
 template <>
 class NodeMultiProcessor<> {
  public:

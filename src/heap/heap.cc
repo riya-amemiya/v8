@@ -328,13 +328,6 @@ namespace {
 constexpr size_t kNumOfSemiSpaces = 2;
 }  // namespace
 
-size_t Heap::MaxReserved() const {
-  const size_t kMaxNewLargeObjectSpaceSize = max_semi_space_size_;
-  return static_cast<size_t>(kNumOfSemiSpaces * max_semi_space_size_ +
-                             kMaxNewLargeObjectSpaceSize +
-                             limits()->max_old_generation_size());
-}
-
 // static
 size_t Heap::YoungGenerationSizeFromPhysicalMemory(uint64_t physical_memory) {
   // `physical_memory / kPhysicalMemoryToOldGenerationRatio` is not the actual
@@ -499,18 +492,15 @@ size_t Heap::Available() {
     total += it.Next()->Available();
   }
 
-  total += memory_allocator()->Available();
+  const size_t max_size = limits()->max_old_generation_size();
+  const size_t allocated = memory_allocator()->Size();
+  total += max_size < allocated ? 0 : max_size - allocated;
   return total;
 }
 
 bool Heap::CanExpandOldGeneration(size_t size) const {
   if (force_oom_ || force_gc_on_next_allocation_) return false;
-  if (OldGenerationCapacity() + size > limits()->max_old_generation_size()) {
-    return false;
-  }
-  // Stay below `MaxReserved()` such that it is more likely that committing the
-  // second semi space at the beginning of a GC succeeds.
-  return memory_allocator()->Size() + size <= MaxReserved();
+  return OldGenerationCapacity() + size <= limits()->max_old_generation_size();
 }
 
 bool Heap::IsOldGenerationExpansionAllowed(
@@ -599,6 +589,71 @@ bool Heap::IsGCWithMainThreadStack() const {
   return embedder_stack_state_ == StackState::kMayContainHeapPointers;
 }
 
+bool Heap::CanCollectCppHeapWithStack() const {
+  DCHECK_NOT_NULL(cpp_heap_);
+  return cpp_heap_->stack_support() ==
+         cppgc::Heap::StackSupport::kSupportsConservativeStackScan;
+}
+
+class Heap::StacklessMajorGCTask final : public CancelableTask {
+ public:
+  explicit StacklessMajorGCTask(Isolate* isolate)
+      : CancelableTask(isolate), isolate_(isolate) {}
+
+  void RunInternal() final {
+    VMState<GC> state(isolate_);
+    SetCurrentIsolateScope isolate_scope(isolate_);
+    SetCurrentLocalHeapScope thread_local_scope(isolate_);
+
+    Heap* heap = isolate_->heap();
+    if (heap->IsTearingDown()) return;
+    DCHECK_EQ(heap->stackless_major_gc_task_id_, id());
+    heap->stackless_major_gc_task_id_ = CancelableTaskManager::kInvalidTaskId;
+    EmbedderStackStateScope scope(
+        heap, EmbedderStackStateOrigin::kImplicitThroughTask,
+        StackState::kNoHeapPointers);
+    if (heap->IsGCWithMainThreadStack()) {
+      // An explicit kMayContainHeapPointers scope (e.g., while pumping the
+      // message queue) overrides our implicit stackless scope; bail out to
+      // avoid running a JS-only GC and reposting in a tight loop.
+      return;
+    }
+    const GCFlags gc_flags =
+        std::exchange(heap->deferred_stackless_gc_flags_, GCFlag::kNoFlags);
+    heap->CollectAllGarbage(gc_flags, GarbageCollectionReason::kTask,
+                            kNoGCCallbackFlags, PerformHeapLimitCheck{false});
+    if (heap->ReachedHeapLimit()) {
+      heap->CollectGarbageWithRetry(heap->main_thread_local_heap(), OLD_SPACE,
+                                    GarbageCollectionReason::kTask);
+    }
+  }
+
+ private:
+  Isolate* const isolate_;
+};
+
+void Heap::ScheduleStacklessMajorGCTaskIfNeeded(GCFlags gc_flags) {
+  if (IsTearingDown()) return;
+  auto task_runner = GetForegroundTaskRunner();
+  if (!task_runner || !task_runner->NonNestableTasksEnabled()) return;
+  deferred_stackless_gc_flags_ |= gc_flags;
+  if (stackless_major_gc_task_id_ != CancelableTaskManager::kInvalidTaskId) {
+    return;
+  }
+  auto task = std::make_unique<StacklessMajorGCTask>(isolate());
+  stackless_major_gc_task_id_ = task->id();
+  task_runner->PostNonNestableTask(std::move(task));
+}
+
+void Heap::CancelStacklessMajorGCTaskIfScheduled() {
+  deferred_stackless_gc_flags_ = GCFlag::kNoFlags;
+  if (stackless_major_gc_task_id_ == CancelableTaskManager::kInvalidTaskId) {
+    return;
+  }
+  isolate()->cancelable_task_manager()->TryAbort(stackless_major_gc_task_id_);
+  stackless_major_gc_task_id_ = CancelableTaskManager::kInvalidTaskId;
+}
+
 bool Heap::IsGCWithStack() const {
   return IsGCWithMainThreadStack() || stack().HasBackgroundStacks();
 }
@@ -631,11 +686,8 @@ bool Heap::CanShortcutStringsDuringGC(GarbageCollector collector) const {
 
 void Heap::PrintShortHeapStatistics() {
   if (!v8_flags.trace_gc_verbose) return;
-  PrintIsolate(isolate_,
-               "Memory allocator,           used: %6zu KB"
-               ", available:  %7zu KB\n",
-               memory_allocator()->Size() / KB,
-               memory_allocator()->Available() / KB);
+  PrintIsolate(isolate_, "Memory allocator,           used: %6zu KB\n",
+               memory_allocator()->Size() / KB);
   PrintIsolate(isolate_,
                "Read-only space,            used: %6zu KB"
                ", available:  %7zu KB"
@@ -1814,8 +1866,7 @@ void Heap::StartIncrementalMarkingOnInterrupt() {
 void Heap::StartIncrementalMarkingIfAllocationLimitIsReached(
     LocalHeap* local_heap, GCFlags gc_flags,
     const GCCallbackFlags gc_callback_flags) {
-  if (incremental_marking()->IsStopped() &&
-      incremental_marking()->CanAndShouldBeStarted()) {
+  if (incremental_marking()->CanAndShouldBeStarted()) {
     auto [limit, reason] = IncrementalMarkingLimitReached();
     switch (limit) {
       case IncrementalMarkingLimit::kHardLimit:
@@ -1975,8 +2026,10 @@ bool Heap::CollectionRequested() {
 }
 
 void Heap::RestoreHeapLimit(size_t heap_limit) {
-  // Do not set the limit lower than the live size + some slack.
-  size_t min_limit = SizeOfObjects() + SizeOfObjects() / 4;
+  // Do not set the limit lower than the live size + some slack or the
+  // configured minimum old generation size.
+  size_t min_limit = std::max(SizeOfObjects() + SizeOfObjects() / 4,
+                              limits()->min_old_generation_size());
   limits()->SetMaximumSize(std::min(limits()->max_old_generation_size(),
                                     std::max(heap_limit, min_limit)));
 }
@@ -2397,6 +2450,18 @@ void Heap::MarkCompact() {
   mark_compact_collector()->Prepare();
 
   ms_count_++;
+  if (cpp_heap_->TracingInitialized()) {
+    CancelStacklessMajorGCTaskIfScheduled();
+  } else {
+    GCFlags flags = GCFlag::kNoFlags;
+    if (is_current_gc_forced()) {
+      flags |= GCFlag::kForced;
+    }
+    if (ShouldReduceMemory()) {
+      flags |= GCFlag::kReduceMemoryFootprint;
+    }
+    ScheduleStacklessMajorGCTaskIfNeeded(flags);
+  }
   contexts_disposed_ = 0;
 
   // All surviving young objects are promoted on full GCs and the survival rate
@@ -3596,7 +3661,7 @@ void Heap::CheckMemoryPressure() {
     TRACE_EVENT("devtools.timeline,v8", "V8.CheckMemoryPressure");
     CollectGarbageOnMemoryPressure();
   } else if (memory_pressure_level == MemoryPressureLevel::kModerate) {
-    if (v8_flags.incremental_marking && incremental_marking()->IsStopped()) {
+    if (incremental_marking()->CanAndShouldBeStarted()) {
       TRACE_EVENT("devtools.timeline,v8", "V8.CheckMemoryPressure");
       StartIncrementalMarking(GCFlag::kReduceMemoryFootprint,
                               GarbageCollectionReason::kMemoryPressure);
@@ -3632,7 +3697,7 @@ void Heap::CollectGarbageOnMemoryPressure() {
       CollectAllGarbage(GCFlag::kReduceMemoryFootprint, gc_reason,
                         kGCCallbackFlagCollectAllAvailableGarbage);
     } else {
-      if (v8_flags.incremental_marking && incremental_marking()->IsStopped()) {
+      if (incremental_marking()->CanAndShouldBeStarted()) {
         StartIncrementalMarking(GCFlag::kReduceMemoryFootprint, gc_reason);
       }
     }
@@ -3721,9 +3786,10 @@ bool Heap::InvokeNearHeapLimitCallback() {
     void* data = near_heap_limit_callbacks_.back().second;
     size_t heap_limit = callback(data, limits()->max_old_generation_size(),
                                  limits()->initial_max_old_generation_size());
-    if (heap_limit > limits()->max_old_generation_size()) {
-      limits()->SetMaximumSize(
-          std::min(heap_limit, kAllocatorLimitOnMaxOldGenerationSize));
+    size_t new_heap_limit =
+        std::min(heap_limit, kAllocatorLimitOnMaxOldGenerationSize);
+    if (new_heap_limit > limits()->max_old_generation_size()) {
+      limits()->SetMaximumSize(new_heap_limit);
       return true;
     }
   }
@@ -4665,8 +4731,9 @@ void Heap::RecordStats(HeapStats* stats) {
   isolate_->global_handles()->RecordStats(stats);
   size_t memory_allocator_size = memory_allocator()->Size();
   stats->memory_allocator_size = ByteSize(memory_allocator_size);
-  stats->memory_allocator_capacity =
-      ByteSize(memory_allocator_size + memory_allocator()->Available());
+  stats->memory_allocator_capacity = ByteSize(0);
+  stats->max_old_generation_size =
+      ByteSize(limits()->max_old_generation_size());
   stats->isolate_count = isolate_->isolate_group()->GetIsolateCount();
   stats->native_context_count = NumberOfNativeContexts();
   stats->last_os_error = base::OS::GetLastError();
@@ -5249,6 +5316,13 @@ Heap::IncrementalMarkingLimitReached() {
   }
 }
 
+bool Heap::ShouldTriggerAtomicMajorGCOnAllocationLimit() {
+  DCHECK(!incremental_marking()->IsEnabled());
+  return deserialization_complete() && gc_state() == NOT_IN_GC &&
+         !always_allocate() && !isolate()->serializer_enabled() &&
+         (GlobalSpaceAvailable() == 0 || OldGenerationSpaceAvailable() == 0);
+}
+
 bool Heap::ShouldStressCompaction() const {
   return v8_flags.stress_compaction && (stress_compaction_gc_count_ & 1) != 0;
 }
@@ -5335,9 +5409,9 @@ void Heap::SetUp(LocalHeap* main_thread_local_heap) {
   collection_barrier_.reset(new CollectionBarrier(this, this->task_runner_));
 
   // Set up memory allocator.
-  memory_allocator_.reset(new MemoryAllocator(
-      isolate_, code_page_allocator, trusted_page_allocator,
-      isolate_->isolate_group()->memory_pool(), MaxReserved()));
+  memory_allocator_.reset(
+      new MemoryAllocator(isolate_, code_page_allocator, trusted_page_allocator,
+                          isolate_->isolate_group()->memory_pool()));
 
   sweeper_.reset(new Sweeper(this));
 
@@ -5556,7 +5630,9 @@ void Heap::SetUpSpaces() {
   tracer_.reset(new GCTracer(this, base::TimeTicks::Now()));
   array_buffer_sweeper_.reset(new ArrayBufferSweeper(this));
   memory_measurement_.reset(new MemoryMeasurement(isolate()));
-  if (v8_flags.memory_reducer) memory_reducer_ = MemoryReducer::Create(this);
+  if (v8_flags.memory_reducer && incremental_marking()->IsEnabled()) {
+    memory_reducer_ = MemoryReducer::Create(this);
+  }
   if (V8_UNLIKELY(TracingFlags::is_gc_stats_enabled())) {
     CreateObjectStats();
   }
@@ -5753,6 +5829,13 @@ bool Heap::ShouldCheckForTLSOnStack() const {
 }
 
 void Heap::StartTearDown() {
+  std::optional<EmbedderStackStateScope> stack_scope;
+  if (V8_UNLIKELY(!CanCollectCppHeapWithStack())) {
+    // Teardown is allowed to run stackless GCs without conservative stack
+    // scanning.
+    stack_scope.emplace(this, EmbedderStackStateOrigin::kExplicitInvocation,
+                        StackState::kNoHeapPointers);
+  }
   // This may invoke a GC in case marking is running to get us into a
   // well-defined state for tear down.
   cpp_heap_->StartDetachingIsolate();
@@ -6426,13 +6509,12 @@ void Heap::UpdateTotalGCTime(base::TimeDelta duration) {
   total_gc_time_ms_ += duration;
 }
 
-size_t Heap::GetExternalStrinBytesForTesting() const {
-  return external_string_table_.GetBytes();
+uint64_t Heap::GetExternalStringBytesForTesting() const {
+  return external_string_bytes_;
 }
 
 void Heap::ExternalStringTable::CleanUp() {
   size_t last = 0;
-  size_t bytes = 0;
   for (size_t i = 0; i < old_strings_.size(); ++i) {
     Tagged<Object> o = old_strings_[i];
     if (IsTheHole(o)) {
@@ -6444,10 +6526,8 @@ void Heap::ExternalStringTable::CleanUp() {
     DCHECK(IsExternalString(o));
     DCHECK(!HeapLayout::InYoungGeneration(o));
     old_strings_[last++] = o;
-    bytes += Cast<ExternalString>(o)->ExternalPayloadSize();
   }
   old_strings_.resize(last);
-  bytes_ = bytes;
   if (v8_flags.verify_heap) {
     Verify();
   }
@@ -6560,30 +6640,38 @@ uint64_t Heap::UpdateExternalMemory(int64_t delta) {
 
   const AllocationSpace space =
       this == local_heap->heap() ? OLD_SPACE : SHARED_SPACE;
+  const GCCallbackFlags kGCCallbackFlagsForExternalMemory =
+      static_cast<GCCallbackFlags>(
+          kGCCallbackFlagSynchronousPhantomCallbackProcessing |
+          kGCCallbackFlagCollectAllExternalMemory);
 
   if (ReachedHeapLimit()) {
     CollectGarbageWithRetry(local_heap, space,
-                            GarbageCollectionReason::kExternalMemoryPressure);
+                            GarbageCollectionReason::kExternalMemoryPressure,
+                            kGCCallbackFlagsForExternalMemory);
   } else if (total_after > external_memory_limit_for_interrupt()) {
     limits()->UpdateExternalMemoryLimitForInterrupt(external_memory());
-    const GCCallbackFlags kGCCallbackFlagsForExternalMemory =
-        static_cast<GCCallbackFlags>(
-            kGCCallbackFlagSynchronousPhantomCallbackProcessing |
-            kGCCallbackFlagCollectAllExternalMemory);
-    StartIncrementalMarkingIfAllocationLimitIsReached(
-        local_heap, GCFlagsForIncrementalMarking(),
-        kGCCallbackFlagsForExternalMemory);
-    if (incremental_marking()->IsMarking() &&
-        AllocationLimitOvershotByLargeMargin()) {
+    if (incremental_marking()->IsEnabled()) {
+      StartIncrementalMarkingIfAllocationLimitIsReached(
+          local_heap, GCFlagsForIncrementalMarking(),
+          kGCCallbackFlagsForExternalMemory);
+      if (incremental_marking()->IsMarking() &&
+          AllocationLimitOvershotByLargeMargin()) {
+        CollectGarbageWithRetry(
+            local_heap, space, GarbageCollectionReason::kExternalMemoryPressure,
+            kGCCallbackFlagsForExternalMemory);
+      }
+    } else if (ShouldTriggerAtomicMajorGCOnAllocationLimit()) {
       CollectGarbageWithRetry(local_heap, space,
-                              GarbageCollectionReason::kExternalMemoryPressure);
+                              GarbageCollectionReason::kExternalMemoryPressure,
+                              kGCCallbackFlagsForExternalMemory);
     }
   }
   return total_after;
 }
 
 uint64_t Heap::backing_store_bytes() const {
-  return external_string_table_.GetBytes() + array_buffer_sweeper_->GetBytes();
+  return external_string_bytes_ + array_buffer_sweeper_->GetBytes();
 }
 
 StrongRootsEntry* Heap::RegisterStrongRoots(const char* label,
@@ -6943,7 +7031,7 @@ Tagged<GcSafeCode> Heap::GcSafeGetCodeFromInstructionStream(
       UncheckedCast<InstructionStream>(instruction_stream);
   DCHECK(!istream.is_null());
   DCHECK(GcSafeInstructionStreamContains(istream, inner_pointer));
-  return UncheckedCast<GcSafeCode>(istream->raw_code(kAcquireLoad));
+  return UncheckedCast<GcSafeCode>(istream->raw_code(isolate(), kAcquireLoad));
 }
 
 bool Heap::GcSafeInstructionStreamContains(
@@ -6956,7 +7044,7 @@ bool Heap::GcSafeInstructionStreamContains(
   if (Builtins::IsBuiltinId(builtin_lookup_result)) {
     // Builtins don't have InstructionStream objects.
     DCHECK(!Builtins::IsBuiltinId(
-        instruction_stream->code(kAcquireLoad)->builtin_id()));
+        instruction_stream->code(isolate(), kAcquireLoad)->builtin_id()));
     return false;
   }
 

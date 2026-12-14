@@ -3,8 +3,8 @@ CodeGen	1	4655841d4b2fb34b	inserted Deopt	let n = 42; let s = "text"; let a = [1
 CodeGen	2	b33e64a55a533ffc	inserted UnaryOp+IterableDecl+JitOptimize	let n = 42; let s = "text"; let a = [1, 2, 3]; let o = {x: 1, y: "two"
 CodeGen	3	787518d0f2700a16	inserted PrototypeSet	let n = 42; let s = "text"; let a = [1, 2, 3]; try {   a.constructor =
 CodeGen	4	a19dfc5d57a96e98	inserted JitOptimize	%PrepareFunctionForOptimization(f); f(23702, 46356); %OptimizeFunction
-Explore	0	dca798a10dd30f13	probing t v r c a p	let n = 42; let s = "text"; let a = [1, 2, 3]; try {   __redline_explo
-Explore	1	a9aa8d2c044354db	probing o p n r v c	let n = 42; try {   __redline_explore("e32656", n, [f, 42], 2, 2352476
+Explore	0	1fac2a2704797857	probing t v r c a p	let n = 42; let s = "text"; let a = [1, 2, 3]; try {   __redline_explo
+Explore	1	3b8e5651191df157	probing o p n r v c	let n = 42; try {   __redline_explore("e32656", n, [f, 42], 2, 2352476
 Explore	2	d9da38cf68cd7256	probing p t o q	let n = 42; let s = "text"; let a = [1, 2, 3]; let o = {x: 1, y: "two"
 Explore	3	e9d5e5179ff5f983	probing q r C p t c	let n = 42; let s = "text"; let a = [1, 2, 3]; let o = {x: 1, y: "two"
 Explore	4	df515ba138a62407	probing q c s p n r	let n = 42; try {   __redline_explore("e71672", n, [f, 2, "prototype"]
@@ -58,11 +58,6 @@ Call	1	04981790a13b2fea	call -> .call/.bind	let n = 42; let s = "text"; let a = 
 Call	2	09b75cbe481e73e0	new -> call	let n = 42; let s = "text"; let a = [1, 2, 3]; let o = {x: 1, y: "two"
 Call	3	353066e34eb37017	call -> optional call	let n = 42; let s = "text"; let a = [1, 2, 3]; let o = {x: 1, y: "two"
 Call	4	237ff211e7a0bb3f	added argument	let n = 42; let s = "text"; let a = [1, 2, 3]; let o = {x: 1, y: "two"
-Remove	0	cb60992f805d2d55	removed array element	let n = 42; let s = "text"; let a = [2, 3]; let o = {x: 1, y: "two"};
-Remove	1	f616f94a2a5d3b59	removed ExpressionStatement `t += a[i];`	let n = 42; let s = "text"; let a = [1, 2, 3]; let o = {x: 1, y: "two"
-Remove	2	122f5bdf703ab95d	removed ForStatement `for (let i = 0; i < 3; i++) {   t += a[i]; }`	let n = 42; let s = "text"; let a = [1, 2, 3]; let o = {x: 1, y: "two"
-Remove	3	34c5f9ab9f31a7cf	removed ReturnStatement `return t;`	let n = 42; let s = "text"; let a = [1, 2, 3]; let o = {x: 1, y: "two"
-Remove	4	59cd6cf74bfcf485	removed VariableDeclaration `let s = "text";`	let n = 42; let a = [1, 2, 3]; let o = {x: 1, y: "two"}; function f(p,
 Wrap	0	7d5578c77697c1aa	wrapped 1 statement(s) in loop	let n = 42; let s = "text"; let a = [1, 2, 3]; let o = {x: 1, y: "two"
 Wrap	1	55dd99ce96b117f8	wrapped 1 statement(s) in label	let n = 42; let s = "text"; let a = [1, 2, 3]; let o = {x: 1, y: "two"
 Wrap	2	4d0f1c9e48995e95	wrapped 1 statement(s) in for-of	let n = 42; let s = "text"; let a = [1, 2, 3]; let o = {x: 1, y: "two"
@@ -93,11 +88,6 @@ CallSiteStress	1	6ef844511bf6ec54	call-site tier-up (TurboFan)	let n = 42; let s
 CallSiteStress	2	bf58161ebec27895	call-site re-entrant accessor	let n = 42; let s = "text"; let a = [1, 2, 3]; let o = {x: 1, y: "two"
 CallSiteStress	3	cb226d23cf544bf7	call-site alloc timeout (1484)	let n = 42; let s = "text"; let a = [1, 2, 3]; let o = {x: 1, y: "two"
 CallSiteStress	4	6d3a11356248bf3a	call-site %DeoptimizeFunction	let n = 42; let s = "text"; let a = [1, 2, 3]; let o = {x: 1, y: "two"
-WasmByteFlip	0	3c1110bad16d326d		noop
-WasmByteFlip	1	3c1110bad16d326d		noop
-WasmByteFlip	2	3c1110bad16d326d		noop
-WasmByteFlip	3	3c1110bad16d326d		noop
-WasmByteFlip	4	3c1110bad16d326d		noop
 WasmInsert	0	3c1110bad16d326d		noop
 WasmInsert	1	3c1110bad16d326d		noop
 WasmInsert	2	3c1110bad16d326d		noop
@@ -118,8 +108,8 @@ WasmInvalid	1	3c1110bad16d326d		noop
 WasmInvalid	2	3c1110bad16d326d		noop
 WasmInvalid	3	3c1110bad16d326d		noop
 WasmInvalid	4	3c1110bad16d326d		noop
-ModuleGraph	0	cb4a4b4f0d225b57	synthesized 2-module bundle	// JS_BUNDLE_MODULE:m0.mjs export let m_val = 23; export function m_fn
-ModuleGraph	1	507c48d513416519	synthesized 2-module bundle	// JS_BUNDLE_MODULE:m0.mjs try {   let m = new Map([[1, 'a']]); } catc
-ModuleGraph	2	15aeface13cd4355	synthesized 2-module bundle	// JS_BUNDLE_MODULE:m0.mjs export let m_val = 38; export function m_fn
-ModuleGraph	3	70b59d3b44a09e2e	synthesized 2-module bundle	// JS_BUNDLE_MODULE:m0.mjs export let m_val = 26; export function m_fn
-ModuleGraph	4	c405b34df8df97f4	synthesized 2-module bundle	// JS_BUNDLE_MODULE:m0.mjs export let m_val = 6; export function m_fn(
+ModuleGraph	0	c364ea8528440e86	synthesized 2-module bundle	// JS_BUNDLE_MODULE:m0.mjs export let m_val = 23; export function m_fn
+ModuleGraph	1	10629e80af1f317b	synthesized 2-module bundle	// JS_BUNDLE_MODULE:m0.mjs try {   let m = new Map([[1, 'a']]); } catc
+ModuleGraph	2	4556a5e53afbf6dd	synthesized 2-module bundle	// JS_BUNDLE_MODULE:m0.mjs export let m_val = 38; export function m_fn
+ModuleGraph	3	d6ba36f24fe504dd	synthesized 2-module bundle	// JS_BUNDLE_MODULE:m0.mjs export let m_val = 26; export function m_fn
+ModuleGraph	4	8b4eadb81c6394eb	synthesized 2-module bundle	// JS_BUNDLE_MODULE:m0.mjs export let m_val = 6; export function m_fn(

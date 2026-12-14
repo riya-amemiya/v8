@@ -774,8 +774,8 @@ DEFINE_STRING(maglev_print_filter, "*",
 DEFINE_VERIFICATION_FLAG(maglev_assert, "insert extra assertion in maglev code")
 DEFINE_DEBUG_BOOL(maglev_assert_stack_size, true,
                   "insert stack size checks before every IR node")
-DEFINE_EXPERIMENTAL_FEATURE(
-    maglev_assert_types, "Enable additional type assertions in generated code")
+DEFINE_VERIFICATION_FLAG(maglev_assert_types,
+                         "Enable additional type assertions in generated code")
 
 DEFINE_IMPLICATION(maglev_assert_types, turboshaft_enable_debug_features)
 DEFINE_BOOL(maglev_break_on_entry, false, "insert an int3 on maglev entries")
@@ -890,6 +890,11 @@ DEFINE_BOOL(function_context_cells, true,
 DEFINE_INT(function_context_cells_max_size, 2,
            "Max number of context slots allowed in a function context with "
            "context cells")
+
+DEFINE_BOOL(single_assignment_var_is_initializer, true,
+            "treat the only plain assignment to a 'var' without initializer "
+            "like an initializer if it is in the declaring function and not "
+            "in a loop")
 
 DEFINE_BOOL(empty_context_extension_dep, true,
             "Use compilation dependency to avoid dynamic checks for "
@@ -1461,6 +1466,8 @@ DEFINE_DISABLE_FLAG_IMPLICATION(fuzzing_and_concurrent_recompilation,
                                 trace_turbo_graph)
 DEFINE_DISABLE_FLAG_IMPLICATION(fuzzing_and_concurrent_recompilation,
                                 trace_turbo_scheduled)
+DEFINE_DISABLE_FLAG_IMPLICATION(fuzzing_and_concurrent_recompilation,
+                                trace_turbo_scheduler)
 DEFINE_DISABLE_FLAG_IMPLICATION(fuzzing_and_concurrent_recompilation,
                                 trace_turbo_reduction)
 #ifdef V8_ENABLE_SLOW_TRACING
@@ -2181,6 +2188,10 @@ DEFINE_NEG_NEG_IMPLICATION(liftoff, wasm_deopt)
 DEFINE_SIZE_T(wasm_deopts_per_function_limit, 10,
               "limit of wasm deopts for a single function after which no "
               "further deopt points are emitted in Turbofan")
+DEFINE_BOOL(wasm_deopt_prune_dead_locals, true,
+            "omit dead locals from wasm deoptimization FrameStates")
+DEFINE_SIZE_T(wasm_deopt_max_slot_count, 4096,
+              "maximum total FrameState slots allowed for wasm deoptimization")
 
 // Unsafe additions to the GC proposal for performance experiments.
 DEFINE_UNSAFE_FLAG(
@@ -2367,9 +2378,9 @@ DEFINE_BOOL(wasm_jitless_if_available_for_testing, false,
             "the 'v8_enable_drumbrake' flag is set.")
 DEFINE_IMPLICATION(wasm_jitless_if_available_for_testing, wasm_jitless)
 
-DEFINE_BOOL_READONLY(drumbrake_exnref, false,
-                     "enable new exception-handling support in the Wasm "
-                     "interpreter")
+DEFINE_EXPERIMENTAL_FEATURE(
+    drumbrake_exnref,
+    "enable new exception-handling support in the Wasm interpreter")
 
 // Disabled: pinned read-only so the compact bytecode encoding can never be
 // enabled, even via --drumbrake-compact-bytecode on the command line.
@@ -2802,7 +2813,7 @@ DEFINE_INT(compaction_target_fragmentation_percent_for_reduce_memory, 20,
 DEFINE_INT(compaction_target_fragmentation_percent_for_optimize_memory, 20,
            "Target fragmentation % during compaction for GCs when "
            "ShouldOptimizeForMemoryUsage() = true")
-DEFINE_BOOL(shortcut_strings, true, "Shortcut Strings during GC")
+DEFINE_BOOL(shortcut_strings, false, "Shortcut Strings during GC")
 DEFINE_BOOL(shortcut_strings_with_stack, true,
             "Shortcut Strings during GC with stack")
 DEFINE_BOOL(stress_compaction, false,
@@ -3807,6 +3818,11 @@ DEFINE_BOOL(cet_compatible, true, "Generate Intel CET compatible code")
 DEFINE_BOOL_READONLY(cet_compatible, false,
                      "Generate Intel CET compatible code")
 #endif  // V8_ENABLE_CET_SHADOW_STACK
+DEFINE_BOOL(force_cet_shadow_stack, false,
+            "fail if Intel CET shadow stack support is not available")
+#ifdef V8_ENABLE_CET_SHADOW_STACK
+DEFINE_IMPLICATION(force_cet_shadow_stack, cet_compatible)
+#endif  // V8_ENABLE_CET_SHADOW_STACK
 
 // mksnapshot.cc
 DEFINE_STRING(embedded_src, nullptr,
@@ -4337,6 +4353,8 @@ DISALLOW_UNSAFE_FLAG(vtune_prof_annotate_wasm)
 // Known-broken features/configuration.
 DISALLOW_UNSAFE_FLAG(array_destructure_bytecode)
 DISALLOW_UNSAFE_FLAG(turboshaft_random_rescheduling)
+// https://crbug.com/589666174
+DISALLOW_UNSAFE_FLAG(shortcut_strings)
 // https://crbug.com/371061101
 DISALLOW_UNSAFE_FLAG(parallel_compile_tasks_for_eager_toplevel)
 DISALLOW_UNSAFE_FLAG(parallel_compile_tasks_for_lazy)
@@ -4346,6 +4364,7 @@ DISALLOW_UNSAFE_FLAG(abort_on_bad_builtin_profile_data)
 DISALLOW_UNSAFE_FLAG(abort_on_uncaught_exception)
 DISALLOW_UNSAFE_FLAG(abort_on_far_code_range)
 DISALLOW_UNSAFE_FLAG(force_memory_protection_keys)
+DISALLOW_UNSAFE_FLAG(force_cet_shadow_stack)
 DISALLOW_UNSAFE_FLAG(expose_trigger_failure)
 DISALLOW_UNSAFE_FLAG(redirect_code_traces)
 #if V8_ENABLE_WEBASSEMBLY

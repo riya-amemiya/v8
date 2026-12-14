@@ -373,10 +373,12 @@ class MaglevGraphBuilder {
   class CallSpeculationScope;
   class SaveCallSpeculationScope;
 
-  bool CheckType(ValueNode* node, NodeType type, NodeType* old = nullptr) {
+  CheckTypeResult CheckType(ValueNode* node, NodeType type,
+                            NodeType* old = nullptr) {
     return known_node_aspects().CheckType(broker(), node, type, old);
   }
-  NodeType CheckTypes(ValueNode* node, std::initializer_list<NodeType> types) {
+  V8_NODISCARD NodeType CheckTypes(ValueNode* node,
+                                   std::initializer_list<NodeType> types) {
     return known_node_aspects().CheckTypes(broker(), node, types);
   }
 
@@ -917,6 +919,7 @@ class MaglevGraphBuilder {
   V(ArrayPrototypeSlice)                         \
   V(ArrayPrototypePush)                          \
   V(ArrayPrototypePop)                           \
+  V(ArrayPrototypeShift)                         \
   V(ArrayPrototypeSort)                          \
   V(BooleanConstructor)                          \
   V(DataViewPrototypeGetByteLength)              \
@@ -979,6 +982,8 @@ class MaglevGraphBuilder {
           {});
 
   MaybeReduceResult TryReduceGetProto(ValueNode* node);
+  MaybeReduceResult TryReduceForInObjectPrototypeHasOwnProperty(
+      CallArguments& args);
 
   template <typename MapKindsT, typename IndexToElementsKindFunc,
             typename BuildKindSpecificFunc>
@@ -1330,9 +1335,7 @@ class MaglevGraphBuilder {
       ValueNode* object, int offset);
   // Returns {node} as an allocation of this graph that nothing else can have
   // observed or modified yet, or nullptr.
-  InlinedAllocation* TryGetNonEscapingAllocation(ValueNode* node);
-  V8_EXPORT_PRIVATE bool TryElideWriteBarrierForAllocation(ValueNode* object,
-                                                           ValueNode* value);
+  Allocation* TryGetNonEscapingAllocation(ValueNode* node);
   V8_EXPORT_PRIVATE VirtualObject* CreateJSObject(compiler::MapRef map);
   V8_EXPORT_PRIVATE ReduceResult BuildInlinedAllocation(
       VirtualObject* object,
@@ -1611,7 +1614,7 @@ class MaglevGraphBuilder {
   // array with elements kind |kind|.
   ReduceResult ConvertForStoring(ValueNode* node, ElementsKind kind);
 
-  bool IsEscaping(InlinedAllocation* allocation);
+  bool IsEscaping(Allocation* allocation);
 
   void AddDeoptUse(ValueNode* node);
   void AddMaterializedDeoptUse(ValueNode* node);
@@ -1624,7 +1627,7 @@ class MaglevGraphBuilder {
 
   std::optional<VirtualObject*> TryGetNonEscapingArgumentsOrArray(
       ValueNode* value);
-  bool ArgumentsElementsMaybeMutated(InlinedAllocation* allocation,
+  bool ArgumentsElementsMaybeMutated(Allocation* allocation,
                                      ArgumentsElements* elements);
   void MarkArgumentsElementsMaybeMutated(ValueNode* elements);
 
@@ -1669,6 +1672,7 @@ class MaglevGraphBuilder {
   ReduceResult BuildInt32BinaryOperationNode();
   template <Operation kOperation>
   ReduceResult BuildInt32BinarySmiOperationNode();
+  bool IsAccumulatorDeadOrUsedOnlyAsBoolean() const;
   template <Operation kOperation>
   ReduceResult BuildTruncatingInt32BinaryOperationNodeForToNumber(
       NodeType assumed_input_type);
@@ -2117,6 +2121,8 @@ class MaglevGraphBuilder {
   bool is_resumable_function_ = false;
   // True if a resumable function may change its current context.
   bool resumable_context_may_change_ = true;
+  // The context that the function is entered with.
+  ValueNode* initial_context_ = nullptr;
   // True if suspends after the initial yield of a generator may skip storing
   // parameters that are never assigned.
   bool can_skip_unassigned_param_stores_ = false;
@@ -2158,13 +2164,6 @@ void MaglevGraphBuilder::MarkPossibleSideEffect(NodeT* node) {
                 NodeT::kProperties.can_deopt() ||
                 NodeT::kProperties.can_throw()) {
     unobserved_context_slot_stores_.clear();
-  }
-
-  if constexpr (Node::opcode_of<NodeT> != Opcode::kAllocationBlock &&
-                (NodeT::kProperties.can_deopt() ||
-                 NodeT::kProperties.can_throw() ||
-                 NodeT::kProperties.can_allocate())) {
-    reducer_.ClearCurrentAllocationBlock();
   }
 
   // Don't do anything for nodes without side effects.

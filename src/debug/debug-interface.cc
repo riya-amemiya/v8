@@ -1204,8 +1204,7 @@ bool WasmValueObject::IsWasmValueObject(Local<Value> that) {
 Local<String> WasmValueObject::type() const {
   auto object = i::Cast<i::WasmValueObject>(Utils::OpenDirectHandle(this));
   i::Isolate* isolate = i::Isolate::Current();
-  i::DirectHandle<i::String> type(object->type(), isolate);
-  return Utils::ToLocal(type);
+  return Utils::ToLocal(i::WasmValueObject::GetType(isolate, object));
 }
 #endif  // V8_ENABLE_WEBASSEMBLY
 
@@ -1462,6 +1461,12 @@ SideEffectCheckScope::~SideEffectCheckScope() {
 // static
 bool SideEffectCheckScope::IsActive(v8::Isolate* isolate) {
   return reinterpret_cast<i::Isolate*>(isolate)->should_check_side_effects();
+}
+
+bool MustPropagateTerminationException(v8::Isolate* isolate,
+                                       const v8::TryCatch& try_catch) {
+  return reinterpret_cast<i::Isolate*>(isolate)
+      ->MustPropagateTerminationException(&try_catch);
 }
 
 int Coverage::BlockData::StartOffset() const { return block_->start; }

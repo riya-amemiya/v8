@@ -94,6 +94,7 @@
 #include "src/objects/backing-store.h"
 #include "src/objects/call-site-info-inl.h"
 #include "src/objects/feedback-vector.h"
+#include "src/objects/function-kind.h"
 #include "src/objects/hash-table-inl.h"
 #include "src/objects/heap-object-set-map-inl.h"
 #include "src/objects/instance-type-inl.h"
@@ -1221,7 +1222,6 @@ class CallSiteBuilder {
     }
     int flags = deferred_flag;
     if (IsStrictFrame(function)) flags |= CallSiteInfo::kIsStrict;
-    if (frame->IsConstructor()) flags |= CallSiteInfo::kIsConstructor;
 
     Tagged<Code> code = frame->LookupCode();
     int pc_offset = static_cast<int>(frame->pc() - code->instruction_start());
@@ -1637,8 +1637,13 @@ void VisitStack_ForCallSiteBuilder(Isolate* isolate, CallSiteBuilder* visitor) {
         }
         // Visibility (incl. security origin) is tracked by skipped_prev_frame_
         // in AppendDeferredFrame; count this frame as appended so the caller's
-        // inlined construct stub can still flag it.
+        // construct frame or inlined construct stub can still flag it.
         skipped_last_frame = false;
+        break;
+      case StackFrame::CONSTRUCT:
+      case StackFrame::FAST_CONSTRUCT:
+        if (!skipped_last_frame) visitor->SetPrevFrameAsConstructCall();
+        skipped_last_frame = true;
         break;
       case StackFrame::API_CALLBACK_EXIT:
       case StackFrame::API_CONSTRUCT_EXIT:
@@ -1659,7 +1664,8 @@ void VisitStack_ForCallSiteBuilder(Isolate* isolate, CallSiteBuilder* visitor) {
       {
         // A standard frame may include many summarized frames (due to
         // inlining).
-        FrameSummaries summaries = CommonFrame::cast(frame)->Summarize();
+        FrameSummaries summaries = CommonFrame::cast(frame)->Summarize(
+            AllowAllocation{true}, CommonFrame::CheckConstructCall{false});
         if (summaries.top_frame_is_construct_call && !skipped_last_frame) {
           visitor->SetPrevFrameAsConstructCall();
         }
@@ -1678,6 +1684,7 @@ void VisitStack_ForCallSiteBuilder(Isolate* isolate, CallSiteBuilder* visitor) {
       }
 
       default:
+        skipped_last_frame = true;
         break;
     }
   }
@@ -2611,6 +2618,14 @@ void Isolate::CancelTerminateExecution() {
   if (try_catch_handler()) try_catch_handler()->ResetInternal();
 }
 
+bool Isolate::MustPropagateTerminationException(
+    const v8::TryCatch* try_catch) const {
+  DCHECK_NOT_NULL(try_catch);
+  DCHECK_EQ(try_catch->i_isolate_, this);
+  return try_catch->next_ != nullptr ||
+         !thread_local_top()->CallDepthIsZero() || should_check_side_effects();
+}
+
 bool Isolate::CheckTerminationAfterCallback() {
   if (has_exception()) {
     DCHECK_IMPLIES(v8_flags.strict_termination_checks,
@@ -3084,6 +3099,9 @@ Tagged<Object> Isolate::UnwindAndFindHandler() {
                             visited_frames);
       }
 
+      JavaScriptFrame* js_frame = JavaScriptFrame::cast(frame);
+      CHECK(!js_frame->IsConstructor());
+      CHECK(!IsClassConstructor(js_frame->function()->shared()->kind()));
       debug()->clear_restart_frame();
       Tagged<Code> code = *BUILTIN_CODE(this, RestartFrameTrampoline);
       return FoundHandler(iter, {}, code->instruction_start(), 0,
@@ -3697,6 +3715,10 @@ bool Isolate::ComputeLocation(MessageLocation* target) {
   wasm::WasmCodeRefScope code_ref_scope;
 #endif  // V8_ENABLE_WEBASSEMBLY
   FrameSummary summary = it.GetTopValidFrame();
+  if (context().is_null() ||
+      !summary.native_context()->HasSameSecurityTokenAs(raw_native_context())) {
+    return false;
+  }
   Handle<SharedFunctionInfo> shared;
   Handle<Object> script = summary.script();
   if (!IsScript(*script) || IsUndefined(Cast<Script>(*script)->source())) {
@@ -4903,12 +4925,6 @@ void Isolate::CheckIsolateLayout() {
   static_assert(static_cast<int>(
                     OFFSET_OF(Isolate, isolate_data_.old_allocation_info_)) ==
                 Internals::kOldAllocationInfoOffset);
-  static_assert(static_cast<int>(
-                    OFFSET_OF(Isolate, isolate_data_.fast_c_call_caller_fp_)) ==
-                Internals::kIsolateFastCCallCallerFpOffset);
-  static_assert(static_cast<int>(
-                    OFFSET_OF(Isolate, isolate_data_.fast_c_call_caller_pc_)) ==
-                Internals::kIsolateFastCCallCallerPcOffset);
   static_assert(
       static_cast<int>(OFFSET_OF(Isolate, isolate_data_.cage_base_)) ==
       Internals::kIsolateCageBaseOffset);
@@ -5011,10 +5027,10 @@ void Isolate::CheckIsolateLayout() {
                     OFFSET_OF(IsolateData, thread_local_top_.last_api_entry_)));
 
   // Fields written on every MacroAssembler::CallCFunction call.
-  static_assert(RoundDown<kCacheLineSize>(
-                    OFFSET_OF(IsolateData, fast_c_call_caller_fp_)) ==
-                RoundDown<kCacheLineSize>(
-                    OFFSET_OF(IsolateData, fast_c_call_caller_pc_)));
+  static_assert(RoundDown<kCacheLineSize>(OFFSET_OF(
+                    IsolateData, thread_local_top_.fast_c_call_caller_fp_)) ==
+                RoundDown<kCacheLineSize>(OFFSET_OF(
+                    IsolateData, thread_local_top_.fast_c_call_caller_pc_)));
 
   // LinearAllocationArea objects must not cross cache line boundary.
   static_assert(
@@ -6269,8 +6285,6 @@ bool Isolate::Init(SnapshotData* startup_snapshot_data,
   isolate_data_.uses_shared_heap_flag_ = has_shared_space();
 
   isolate_data_.stress_deopt_count_ = v8_flags.deopt_every_n_times;
-
-  isolate_data_.has_lazy_closures_ = v8_flags.proto_assign_seq_lazy_func_opt;
 
   // Set up the object heap.
   DCHECK(!heap_.HasBeenSetUp());

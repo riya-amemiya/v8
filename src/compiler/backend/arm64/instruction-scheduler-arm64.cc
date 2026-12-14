@@ -188,6 +188,7 @@ ArchInstResource InstructionScheduler::GetInstructionResource(
     case kArm64I32x4UConvertF32x4:
     case kArm64I32x4BitMask:
     case kArm64I32x4DotI8x16AddS:
+    case kArm64I32x4DotI8x16AddU:
     case kArm64IAddv:
     case kArm64IAddp:
     case kArm64IAddpScalar:
@@ -598,7 +599,6 @@ int InstructionScheduler::GetTargetInstructionFlags(
     case kArm64Float64ExtractHighWord32:
     case kArm64Float64InsertLowWord32:
     case kArm64Float64InsertHighWord32:
-    case kArm64Float64Mod:
     case kArm64Float64MoveU64:
     case kArm64Float64Move:
     case kArm64U64MoveFloat64:
@@ -700,6 +700,7 @@ int InstructionScheduler::GetTargetInstructionFlags(
     case kArm64I32x4UConvertF32x4:
     case kArm64I32x4BitMask:
     case kArm64I32x4DotI8x16AddS:
+    case kArm64I32x4DotI8x16AddU:
     case kArm64IAddv:
     case kArm64IAddp:
     case kArm64IAddpScalar:
@@ -824,6 +825,7 @@ int InstructionScheduler::GetTargetInstructionFlags(
     case kArm64StrEncodeSandboxedPointer:
     case kArm64DmbIsh:
     case kArm64DsbIsb:
+    case kArm64Float64Mod:
 #if V8_ENABLE_WEBASSEMBLY
     case kArm64Cpy:
     case kArm64Set:
@@ -1144,6 +1146,7 @@ int InstructionScheduler::GetInstructionLatency(const Instruction* instr) {
     case kArm64Mla:
     case kArm64Mls:
     case kArm64I32x4DotI8x16AddS:
+    case kArm64I32x4DotI8x16AddU:
       return kSimdMultiplyLatency;
 
     case kArm64IAddv:

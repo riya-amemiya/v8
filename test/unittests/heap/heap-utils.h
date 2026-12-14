@@ -20,6 +20,7 @@ void ForceEvacuationCandidate(NormalPage* page);
 class HeapInternalsBase {
  protected:
   static size_t OldGenerationSpaceAvailable(Heap* heap);
+  static bool InvokeNearHeapLimitCallback(Heap* heap);
   void SimulateIncrementalMarking(Heap* heap, bool force_completion = true);
   void SimulateFullSpace(
       NewSpace* space, std::vector<Handle<FixedArray>>* out_handles = nullptr);
@@ -64,11 +65,7 @@ inline void InvokeAtomicMajorGC(Isolate* isolate) {
   Heap* heap = isolate->heap();
   heap->PreciseCollectAllGarbage(GCFlag::kNoFlags,
                                  GarbageCollectionReason::kTesting);
-  if (heap->sweeping_in_progress()) {
-    heap->EnsureSweepingCompleted(
-        Heap::SweepingForcedFinalizationMode::kUnifiedHeap,
-        CompleteSweepingReason::kTesting);
-  }
+  heap->CompleteSweepingFull(CompleteSweepingReason::kTesting);
 }
 
 inline void InvokeAtomicMinorGC(Isolate* isolate) {

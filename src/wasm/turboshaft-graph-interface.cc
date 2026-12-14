@@ -38,6 +38,7 @@
 #include "src/wasm/function-compiler.h"
 #include "src/wasm/inlining-tree.h"
 #include "src/wasm/jump-table-assembler.h"
+#include "src/wasm/local-liveness.h"
 #include "src/wasm/signature-hashing.h"
 #include "src/wasm/turboshaft-graph-interface-inl.h"
 #include "src/wasm/wasm-linkage.h"
@@ -318,6 +319,7 @@ class TurboshaftGraphBuildingInterface
   }
 
   void StartFunction(FullDecoder* decoder) {
+    code_start_ = decoder->pc();
     if (mode_ == kRegular) __ Bind(__ NewBlock());
     // Set 0 as the current source position (before locals declarations).
     __ SetCurrentOrigin(WasmPositionToOpIndex(0, inlining_id_));
@@ -381,6 +383,9 @@ class TurboshaftGraphBuildingInterface
              !decoder->module_->instruction_frequencies.empty())) {
           inlining_decisions_ = InliningTree::CreateRoot(
               decoder->zone_, decoder->module_, wire_bytes_, func_index_);
+          if (!inlining_decisions_->may_deopt()) {
+            disable_deopts();
+          }
         }
         if (!v8_flags.liftoff) {
           set_no_liftoff_inlining_budget(
@@ -1975,7 +1980,7 @@ class TurboshaftGraphBuildingInterface
                             GetExternalArrayType(op_type));
   }
 
-  // Adds a wasm type annotation to the graph and replaces any extern type with
+  // Adds a wasm type annotation to the graph and replaces `kWasmRefExtern` with
   // the extern string type.
   template <typename T>
   V<T> AnnotateAsString(V<T> value, wasm::ValueType type) {
@@ -1983,7 +1988,8 @@ class TurboshaftGraphBuildingInterface
            type.is_reference_to(GenericKind::kExternString) ||
            type.is_reference_to(GenericKind::kExtern));
     if (type.is_reference_to(GenericKind::kExtern)) {
-      type = ValueType::RefMaybeNull(kWasmRefExternString, type.nullability());
+      DCHECK_EQ(type, kWasmRefExtern);
+      type = kWasmRefExternString;
     }
     return __ AnnotateWasmType(value, type);
   }
@@ -2165,9 +2171,7 @@ class TurboshaftGraphBuildingInterface
              compiler::kNoWriteBarrier);
 #endif
 
-    V<Object> exception = __ Load(
-        __ IsolateField(IsolateFieldId::kException), LoadOp::Kind::RawAligned(),
-        MemoryRepresentation::AnyUncompressedTagged());
+    V<Object> exception = __ LoadIsolateField<IsolateFieldId::kException>();
 
     IF_NOT (LIKELY(__ IsRootConstant(exception, RootIndex::kTheHoleValue))) {
       CallBuiltinThroughJumptable<
@@ -2256,18 +2260,26 @@ class TurboshaftGraphBuildingInterface
       case WKI::kStringCharCodeAt:
       case WKI::kStringCharCodeAtShared: {
         V<String> string = ExternRefToString(args[0]);
-        V<String> view = __ StringAsWtf16(string);
+        SharedFlag is_shared{imported_op == WKI::kStringCharCodeAtShared};
+        // We do not have to flatten a shared string; shared strings are always
+        // flat.
+        V<String> view = is_shared ? string : __ StringAsWtf16(string);
         // TODO(14108): Annotate `view`'s type.
-        result = GetCodeUnitImpl(decoder, view, args[1].get<Word32>());
+        result =
+            GetCodeUnitImpl(decoder, view, args[1].get<Word32>(), is_shared);
         decoder->detected_->add_imported_strings();
         break;
       }
       case WKI::kStringCodePointAt:
       case WKI::kStringCodePointAtShared: {
         V<String> string = ExternRefToString(args[0]);
-        V<String> view = __ StringAsWtf16(string);
+        SharedFlag is_shared{imported_op == WKI::kStringCodePointAtShared};
+        // We do not have to flatten a shared string; shared strings are always
+        // flat.
+        V<String> view = is_shared ? string : __ StringAsWtf16(string);
         // TODO(14108): Annotate `view`'s type.
-        result = StringCodePointAt(decoder, view, args[1].get<Word32>());
+        result =
+            StringCodePointAt(decoder, view, args[1].get<Word32>(), is_shared);
         decoder->detected_->add_imported_strings();
         break;
       }
@@ -2456,7 +2468,7 @@ class TurboshaftGraphBuildingInterface
         V<String> result_value = CallBuiltinThroughJumptable<
             BuiltinCallDescriptor::WasmFloat64ToString>(
             decoder, {args[0].get<Float64>()});
-        result = AnnotateAsString(result_value, returns[0].type);
+        result = AnnotateAsString(result_value, returns[0].type.AsNonNull());
         break;
       }
       case WKI::kIntToString: {
@@ -2464,7 +2476,7 @@ class TurboshaftGraphBuildingInterface
             CallBuiltinThroughJumptable<BuiltinCallDescriptor::WasmIntToString>(
                 decoder, {args[0].get<Word32>(), args[1].op},
                 check_for_exception);
-        result = AnnotateAsString(result_value, returns[0].type);
+        result = AnnotateAsString(result_value, returns[0].type.AsNonNull());
         break;
       }
       case WKI::kParseFloat: {
@@ -2833,6 +2845,7 @@ class TurboshaftGraphBuildingInterface
 
         size_t return_count = imm.sig->return_count();
         base::Vector<InliningTree*> feedback_cases = GetFeedbackCases(decoder);
+        DcheckCallSiteMayDeopt(decoder, feedback_cases);
         std::vector<base::SmallVector<OpIndex, 2>> case_returns(return_count);
         // The slow path is the non-inlined generic `call_indirect`,
         // or a deopt node if that is enabled.
@@ -3159,6 +3172,7 @@ class TurboshaftGraphBuildingInterface
 
       size_t return_count = sig->return_count();
       base::Vector<InliningTree*> feedback_cases = GetFeedbackCases(decoder);
+      DcheckCallSiteMayDeopt(decoder, feedback_cases);
       std::vector<base::SmallVector<OpIndex, 2>> case_returns(return_count);
       // The slow path is the non-inlined generic `call_ref`,
       // or a deopt node if that is enabled.
@@ -4215,11 +4229,8 @@ class TurboshaftGraphBuildingInterface
                 const Value& cont_ref, const ContIndexImmediate& imm) {
     V<WordPtr> stack = CheckContAndGetStack(cont_ref, imm);
 
-    V<WordPtr> active_stack_address =
-        __ IsolateField(IsolateFieldId::kActiveStack);
     V<WordPtr> active_stack =
-        __ Load(active_stack_address, LoadOp::Kind::RawAligned(),
-                MemoryRepresentation::UintPtr());
+        __ LoadIsolateField<IsolateFieldId::kActiveStack>();
     V<WordPtr> wasm_code = __ RelocatableWasmCodePointer();
 #if V8_ENABLE_SANDBOX_HARDWARE_SUPPORT
     // We don't have write access to the stack metadata from generated code, so
@@ -4322,8 +4333,7 @@ class TurboshaftGraphBuildingInterface
     const FunctionSig* sig = handler.tag.tag->sig;
     if (sig->parameter_count() > 0) {
       V<WordPtr> arg_buffer =
-          __ Load(__ IsolateField(IsolateFieldId::kWasmFXArgBuffer),
-                  LoadOp::Kind::RawAligned(), MemoryRepresentation::UintPtr());
+          __ LoadIsolateField<IsolateFieldId::kWasmFXArgBuffer>();
       IterateWasmFXArgBuffer(sig->parameters(), [&](size_t index, int offset) {
         DCHECK(IsSubtypeOf(sig->GetParam(index), tag_params[index].type,
                            decoder->module_));
@@ -4395,11 +4405,8 @@ class TurboshaftGraphBuildingInterface
   void Switch(FullDecoder* decoder, const TagIndexImmediate& tag_imm,
               const ContIndexImmediate& con_imm, const Value& cont_ref,
               const Value args[], Value returns[]) {
-    V<WordPtr> is_on_central_stack_flag_address =
-        __ IsolateField(IsolateFieldId::kIsOnCentralStackFlag);
     V<Word32> is_on_central_stack =
-        __ Load(is_on_central_stack_flag_address, LoadOp::Kind::RawAligned(),
-                MemoryRepresentation::Uint8());
+        __ LoadIsolateField<IsolateFieldId::kIsOnCentralStackFlag>();
     V<Context> native_context = instance_cache_.native_context();
 
     __ TrapIf(is_on_central_stack, TrapId::kTrapSuspend);
@@ -4485,11 +4492,8 @@ class TurboshaftGraphBuildingInterface
     // updates {StackMemory::stack_obj_} in place) while still allowing
     // MemoryOptimizationReducer to fold away the young-allocation barrier.
     V<WordPtr> resolved_stack =
-        stack.has_value()
-            ? stack.value()
-            : __ Load(__ IsolateField(IsolateFieldId::kActiveStack),
-                      LoadOp::Kind::RawAligned(),
-                      MemoryRepresentation::UintPtr());
+        stack.has_value() ? stack.value()
+                          : __ LoadIsolateField<IsolateFieldId::kActiveStack>();
     V<WasmStackObject> stack_obj =
         __ Load(resolved_stack, LoadOp::Kind::RawAligned(),
                 MemoryRepresentation::UncompressedTaggedPointer(),
@@ -4516,11 +4520,8 @@ class TurboshaftGraphBuildingInterface
 
   void Suspend(FullDecoder* decoder, const TagIndexImmediate& imm,
                const Value args[], Value returns[]) {
-    V<WordPtr> is_on_central_stack_flag_address =
-        __ IsolateField(IsolateFieldId::kIsOnCentralStackFlag);
     V<Word32> is_on_central_stack =
-        __ Load(is_on_central_stack_flag_address, LoadOp::Kind::RawAligned(),
-                MemoryRepresentation::Uint8());
+        __ LoadIsolateField<IsolateFieldId::kIsOnCentralStackFlag>();
     V<Context> native_context = instance_cache_.native_context();
 
     __ TrapIf(is_on_central_stack, TrapId::kTrapSuspend);
@@ -5525,7 +5526,7 @@ class TurboshaftGraphBuildingInterface
                        const Value& max_waiters, Value* result) {
     // Use an explicit null check. This instruction is not performance critical.
     if (!v8_flags.wasm_skip_null_checks && waitqueue.type.is_nullable()) {
-      __ TrapIf(__ IsNull(waitqueue.get<Object>(), wasm::kWasmAnyRef),
+      __ TrapIf(__ IsNull(waitqueue.get<Object>(), waitqueue.type),
                 TrapId::kTrapNullDereference);
     }
     auto sig = FixedSizeSignature<MachineType>::Returns(MachineType::Int32())
@@ -6331,8 +6332,8 @@ class TurboshaftGraphBuildingInterface
   }
 
   V<Word32> GetCodeUnitImpl(FullDecoder* decoder, V<String> string,
-                            V<Word32> offset) {
-    auto prepare = __ StringPrepareForGetCodeUnit(string);
+                            V<Word32> offset, SharedFlag shared_base) {
+    auto prepare = __ StringPrepareForGetCodeUnit(string, shared_base);
     V<Object> base = __ template Projection<0>(prepare);
     V<WordPtr> base_offset = __ template Projection<1>(prepare);
     V<Word32> charwidth_shift = __ template Projection<2>(prepare);
@@ -6389,13 +6390,13 @@ class TurboshaftGraphBuildingInterface
 
   void StringViewWtf16GetCodeUnit(FullDecoder* decoder, const Value& view,
                                   const Value& pos, Value* result) {
-    result->op =
-        GetCodeUnitImpl(decoder, NullCheck<String>(view), pos.get<Word32>());
+    result->op = GetCodeUnitImpl(decoder, NullCheck<String>(view),
+                                 pos.get<Word32>(), SharedFlag{false});
   }
 
   V<Word32> StringCodePointAt(FullDecoder* decoder, V<String> string,
-                              V<Word32> offset) {
-    auto prepare = __ StringPrepareForGetCodeUnit(string);
+                              V<Word32> offset, SharedFlag shared_base) {
+    auto prepare = __ StringPrepareForGetCodeUnit(string, shared_base);
     V<Object> base = __ template Projection<0>(prepare);
     V<WordPtr> base_offset = __ template Projection<1>(prepare);
     V<Word32> charwidth_shift = __ template Projection<2>(prepare);
@@ -6942,10 +6943,57 @@ class TurboshaftGraphBuildingInterface
   }
 
  private:
+  base::Vector<const uint64_t> GetLiveLocals(const FullDecoder* decoder) {
+    if (!v8_flags.wasm_deopt_prune_dead_locals) return {};
+    // Dead-local pruning relies on deopt-materialized Liftoff frames never
+    // being inspectable (`--wasm-code-coverage` implies `--no-wasm-inlining`).
+    DCHECK(!v8_flags.wasm_code_coverage);
+    if (!local_liveness_.has_value()) {
+      local_liveness_ = LocalLiveness::Compute(
+          decoder->zone_,
+          base::VectorOf(code_start_,
+                         static_cast<size_t>(decoder->end() - code_start_)),
+          decoder->num_locals());
+    }
+    // Return early if liveness analysis bailed out (budget exceeded or legacy
+    // EH) or there are no locals.
+    if (*local_liveness_ == nullptr) return {};
+    base::Vector<const uint64_t> live =
+        (*local_liveness_)->LiveLocalsAt(decoder->pc());
+    DCHECK(!live.empty());
+    return live;
+  }
+
   V<EagerFrameState> CreateFrameState(FullDecoder* decoder,
                                       const FunctionSig* callee_sig,
                                       const Value* func_ref_or_index,
                                       const Value args[]) {
+    const size_t param_count = decoder->sig_->parameter_count();
+    // The call_ref (callee) or the table index.
+    const size_t kExtraLocals = func_ref_or_index != nullptr ? 1 : 0;
+    const size_t wasm_local_count = ssa_env_.size() - param_count;
+    const size_t local_count =
+        kExtraLocals + decoder->stack_size() + wasm_local_count -
+        callee_sig->return_count() +
+        (args != nullptr ? callee_sig->parameter_count() : 0);
+
+    // Even with dead locals pruned to `kUnusedRegister` (`OPTIMIZED_OUT`),
+    // cap total FrameState slots to bound `StateValueList` and translation
+    // metadata size on functions with tens of thousands of dead locals.
+    const size_t max_deopt_slot_count = v8_flags.wasm_deopt_max_slot_count;
+    if (param_count + local_count >= max_deopt_slot_count) {
+      if (v8_flags.trace_wasm_inlining) {
+        PrintF(
+            "[function %d%s: Disabling deoptimizations for speculative "
+            "inlining as the deoptimization FrameState has too many slots "
+            "(%zu vs. %zu)]\n",
+            func_index_, mode_ == kRegular ? "" : " (inlined)",
+            param_count + local_count, max_deopt_slot_count);
+      }
+      disable_deopts();
+      return OpIndex::Invalid();
+    }
+
     compiler::turboshaft::FrameStateData::Builder builder;
     if (parent_frame_state_.valid()) {
       builder.AddParentFrameState(parent_frame_state_.value());
@@ -6954,10 +7002,21 @@ class TurboshaftGraphBuildingInterface
     // just skip this input as the liftoff frame doesn't have a closure.)
     V<Object> dummy_tagged = __ SmiZeroConstant();
     builder.AddInput(MachineType::AnyTagged(), dummy_tagged);
+
+    base::Vector<const uint64_t> live_locals = GetLiveLocals(decoder);
+    auto add_local = [this, live_locals, &builder](size_t index,
+                                                   MachineType type) {
+      if (!live_locals.empty() &&
+          !LocalLiveness::IsLive(live_locals, static_cast<uint32_t>(index))) {
+        builder.AddUnusedRegister();
+      } else {
+        builder.AddInput(type, ssa_env_[index]);
+      }
+    };
+
     // Add the parameters.
-    size_t param_count = decoder->sig_->parameter_count();
     for (size_t i = 0; i < param_count; ++i) {
-      builder.AddInput(decoder->sig_->GetParam(i).machine_type(), ssa_env_[i]);
+      add_local(i, decoder->sig_->GetParam(i).machine_type());
     }
     // Add the context. Wasm doesn't have a JS context, so this is another
     // value skipped by the instruction selector.
@@ -6965,9 +7024,8 @@ class TurboshaftGraphBuildingInterface
 
     // Add the wasm locals.
     for (size_t i = param_count; i < ssa_env_.size(); ++i) {
-      builder.AddInput(
-          decoder->local_type(static_cast<uint32_t>(i)).machine_type(),
-          ssa_env_[i]);
+      add_local(i,
+                decoder->local_type(static_cast<uint32_t>(i)).machine_type());
     }
     // Add the wasm stack values.
     // Note that the decoder stack is already in the state after the call, i.e.
@@ -6990,36 +7048,6 @@ class TurboshaftGraphBuildingInterface
       builder.AddInput(func_ref_or_index->type.machine_type(),
                        func_ref_or_index->op);
     }
-    // The call_ref (callee) or the table index.
-    const size_t kExtraLocals = func_ref_or_index != nullptr ? 1 : 0;
-    size_t wasm_local_count = ssa_env_.size() - param_count;
-    size_t local_count = kExtraLocals + decoder->stack_size() +
-                         wasm_local_count - callee_sig->return_count();
-    local_count += args != nullptr ? callee_sig->parameter_count() : 0;
-    Zone* zone = Asm().data()->compilation_zone();
-    uint32_t liftoff_frame_size = GetLiftoffFrameSize(decoder);
-    if (liftoff_frame_size ==
-        FunctionTypeFeedback::kUninitializedLiftoffFrameSize) {
-      if (v8_flags.trace_wasm_inlining) {
-        PrintF(
-            "[function %d%s: Disabling deoptimizations for speculative "
-            "inlining as Liftoff failed to compile (cannot compute its frame "
-            "size)]\n",
-            func_index_, mode_ == kRegular ? "" : " (inlined)");
-      }
-      // Disable deopts for the rest of the function, as liftoff compilation
-      // will fail again.
-      disable_deopts();
-      return OpIndex::Invalid();
-    }
-    auto* function_info = zone->New<compiler::FrameStateFunctionInfo>(
-        compiler::FrameStateType::kLiftoffFunction,
-        static_cast<uint16_t>(param_count), liftoff_max_pushed_argument_slots_,
-        static_cast<int>(local_count), IndirectHandle<SharedFunctionInfo>(),
-        kNullMaybeHandle, liftoff_frame_size, func_index_);
-    auto* frame_state_info = zone->New<compiler::FrameStateInfo>(
-        BytecodeOffset(decoder->pc_offset()),
-        compiler::OutputFrameStateCombine::Ignore(), function_info);
 
     // Limit the maximum amount of inputs to a deopt node to a reasonably low
     // value. For each of these values extra metadata needs to be stored for the
@@ -7055,6 +7083,31 @@ class TurboshaftGraphBuildingInterface
       return OpIndex::Invalid();
     }
 
+    uint32_t liftoff_frame_size = GetLiftoffFrameSize(decoder);
+    if (liftoff_frame_size ==
+        FunctionTypeFeedback::kUninitializedLiftoffFrameSize) {
+      if (v8_flags.trace_wasm_inlining) {
+        PrintF(
+            "[function %d%s: Disabling deoptimizations for speculative "
+            "inlining as Liftoff failed to compile (cannot compute its frame "
+            "size)]\n",
+            func_index_, mode_ == kRegular ? "" : " (inlined)");
+      }
+      // Disable deopts for the rest of the function, as liftoff compilation
+      // will fail again.
+      disable_deopts();
+      return OpIndex::Invalid();
+    }
+    Zone* zone = Asm().data()->compilation_zone();
+    auto* function_info = zone->New<compiler::FrameStateFunctionInfo>(
+        compiler::FrameStateType::kLiftoffFunction,
+        static_cast<uint16_t>(param_count), liftoff_max_pushed_argument_slots_,
+        static_cast<int>(local_count), IndirectHandle<SharedFunctionInfo>(),
+        kNullMaybeHandle, liftoff_frame_size, func_index_);
+    auto* frame_state_info = zone->New<compiler::FrameStateInfo>(
+        BytecodeOffset(decoder->pc_offset()),
+        compiler::OutputFrameStateCombine::Ignore(), function_info);
+
     return __ template FrameState<EagerFrameState>(
         builder.Inputs(), builder.inlined(),
         builder.AllocateFrameStateData(*frame_state_info, zone));
@@ -7062,10 +7115,30 @@ class TurboshaftGraphBuildingInterface
 
   void DeoptIfNot(OpIndex deopt_condition, V<EagerFrameState> frame_state) {
     CHECK(deopts_enabled());
+    DCHECK_IMPLIES(inlining_decisions_, inlining_decisions_->may_deopt());
     DCHECK(frame_state.valid());
     __ DeoptimizeIfNot(deopt_condition, frame_state,
                        DeoptimizeReason::kWrongCallTarget,
                        compiler::FeedbackSource());
+  }
+
+  void DcheckCallSiteMayDeopt(FullDecoder* decoder,
+                              base::Vector<InliningTree*> feedback_cases) {
+#ifdef DEBUG
+    // Soundness check for `InliningTree::ComputeMayDeopt()` independent of
+    // `deopts_enabled()`: whenever an indirect call site could emit a
+    // speculative deopt, `inlining_decisions_->may_deopt()` must be true.
+    if (!v8_flags.wasm_deopt || inlining_decisions_ == nullptr ||
+        GetHasNonInlinableTargets(decoder) || feedback_cases.empty()) {
+      return;
+    }
+    if (std::all_of(feedback_cases.begin(), feedback_cases.end(),
+                    [](InliningTree* tree) {
+                      return tree != nullptr && tree->is_inlined();
+                    })) {
+      DCHECK(inlining_decisions_->may_deopt());
+    }
+#endif
   }
 
   uint32_t GetLiftoffFrameSize(const FullDecoder* decoder) {
@@ -9013,7 +9086,7 @@ class TurboshaftGraphBuildingInterface
       // The descriptor is the RTT, but we have to check if it's null, and
       // there's no load that could trigger an implicit check.
       if (descriptor.type.is_nullable()) {
-        __ TrapIf(__ IsNull(descriptor_struct, wasm::kWasmAnyRef),
+        __ TrapIf(__ IsNull(descriptor_struct, descriptor.type),
                   TrapId::kTrapNullDereference);
       }
       return descriptor_struct;
@@ -9030,12 +9103,13 @@ class TurboshaftGraphBuildingInterface
         descriptor.type.is_nullable() && !force_explicit_null_check;
 
     if (explicit_null_check) {
-      __ TrapIf(__ IsNull(descriptor_struct, wasm::kWasmAnyRef),
+      __ TrapIf(__ IsNull(descriptor_struct, descriptor.type),
                 TrapId::kTrapNullDereference);
     }
     LoadOp::Kind load_kind = implicit_null_check ? LoadOp::Kind::TrapOnNull()
                                                  : LoadOp::Kind::TaggedBase();
     load_kind = load_kind.Immutable();
+    if (descriptor.type.is_shared()) load_kind = load_kind.SharedBase();
     return __ Load(descriptor_struct, load_kind,
                    MemoryRepresentation::TaggedPointer(),
                    WasmStruct::kHeaderSize);
@@ -9252,24 +9326,6 @@ class TurboshaftGraphBuildingInterface
       return;
     }
 
-    // When the root function inlines a tail call, InlineWasmCall sets
-    // frame_state = parent_frame_state_ without calling CreateFrameState on the
-    // root function. Therefore we have to ensure here that the top-level
-    // function is compilable with Liftoff. Otherwise, the following sequence
-    // may happen: When the inlinee's deopt triggers at runtime,
-    // `Deoptimizer::DoComputeOutputFramesWasmImpl` sees
-    // `translated_state_.frames()[0].wasm_function_index() !=
-    //  compiled_optimized_wasm_code_->index()` and calls
-    // `CompileWithLiftoffAndGetDeoptInfo` on the root function to invalidate
-    // its optimized code, which fails Liftoff compilation and crashes in
-    // `native_module->AddCompiledCode(result)`.
-    if (deopts_enabled() && mode_ == kRegular && is_tail_call) {
-      if (GetLiftoffFrameSize(decoder) ==
-          FunctionTypeFeedback::kUninitializedLiftoffFrameSize) {
-        disable_deopts();
-      }
-    }
-
     SmallZoneVector<OpIndex, 16> inlinee_args(
         inlinee.sig->parameter_count() + 1, decoder->zone_);
     inlinee_args[0] = instance_cache_.trusted_instance_data();
@@ -9346,12 +9402,46 @@ class TurboshaftGraphBuildingInterface
       inlinee_return_phis = &fresh_return_phis;
     }
 
+    InliningTree* callee_inlining_decisions =
+        (inlining_decisions_ && inlining_decisions_->feedback_found())
+            ? GetFeedbackCases(decoder)[feedback_case]
+            : nullptr;
+    DCHECK_IMPLIES(
+        callee_inlining_decisions && callee_inlining_decisions->may_deopt(),
+        !inlining_decisions_ || inlining_decisions_->may_deopt());
+    // Only construct a parent FrameState if the inlinee subtree can actually
+    // emit a deopt, avoiding both dead FrameStates and unnecessary liveness
+    // analysis on non-deopting call chains. Check `may_deopt()` before
+    // `deopts_enabled()` so non-deopting inlinees skip acquiring
+    // `type_feedback.mutex` on the first check in a function.
+    bool callee_may_deopt = (callee_inlining_decisions == nullptr ||
+                             callee_inlining_decisions->may_deopt()) &&
+                            deopts_enabled();
+
     OptionalV<EagerFrameState> frame_state;
-    if (deopts_enabled()) {
-      frame_state = is_tail_call
-                        ? parent_frame_state_
-                        : CreateFrameState(decoder, sig, /*funcref*/ nullptr,
-                                           /*args*/ nullptr);
+    if (callee_may_deopt) {
+      if (is_tail_call) {
+        // When the root function inlines a tail call, InlineWasmCall sets
+        // frame_state = parent_frame_state_ without calling CreateFrameState on
+        // the root function. Therefore we have to ensure here that the
+        // top-level function is compilable with Liftoff. Otherwise, when the
+        // inlinee's deopt triggers at runtime,
+        // `Deoptimizer::DoComputeOutputFramesWasmImpl` sees
+        // `translated_state_.frames()[0].wasm_function_index() !=
+        //  compiled_optimized_wasm_code_->index()` and calls
+        // `CompileWithLiftoffAndGetDeoptInfo` on the root function to
+        // invalidate its optimized code, which fails Liftoff compilation and
+        // crashes in `native_module->AddCompiledCode(result)`.
+        if (mode_ == kRegular &&
+            GetLiftoffFrameSize(decoder) ==
+                FunctionTypeFeedback::kUninitializedLiftoffFrameSize) {
+          disable_deopts();
+        }
+        frame_state = parent_frame_state_;
+      } else {
+        frame_state = CreateFrameState(decoder, sig, /*funcref*/ nullptr,
+                                       /*args*/ nullptr);
+      }
     }
 
     WasmFullDecoder<TurboshaftGraphBuildingInterface::ValidationTag,
@@ -9377,22 +9467,15 @@ class TurboshaftGraphBuildingInterface
     // reports that caller (skipping intermediate tail-called frames).
     inlinee_decoder.interface().set_parent_position(
         is_tail_call ? parent_position_ : call_position);
-    // Explicitly disable deopts if it has already been disabled for this
-    // function.
-    if (!deopts_enabled()) {
+    // Explicitly disable deopts if the inlinee subtree cannot emit any deopts
+    // or deopts were disabled for this function (including by CreateFrameState
+    // or the root tail-call Liftoff check above).
+    if (!callee_may_deopt || !deopts_enabled()) {
       inlinee_decoder.interface().disable_deopts();
     }
-    if (inlining_decisions_ && inlining_decisions_->feedback_found()) {
-      if (inlining_decisions_->mode() == InliningTree::Mode::kVector) {
-        inlinee_decoder.interface().set_inlining_decisions(
-            inlining_decisions_
-                ->function_calls()[feedback_slot_][feedback_case]);
-      } else {
-        inlinee_decoder.interface().set_inlining_decisions(
-            inlining_decisions_
-                ->function_calls_map()[decoder->pc_relative_offset()]
-                                      [feedback_case]);
-      }
+    if (callee_inlining_decisions != nullptr) {
+      inlinee_decoder.interface().set_inlining_decisions(
+          callee_inlining_decisions);
     }
     if (!v8_flags.liftoff) {
       no_liftoff_inlining_budget_ -= inlinee.code.length();
@@ -9644,6 +9727,12 @@ class TurboshaftGraphBuildingInterface
 
   std::optional<bool> deopts_enabled_;
   OptionalV<EagerFrameState> parent_frame_state_;
+  const uint8_t* code_start_ = nullptr;
+  // Lazily computed per-call-site local liveness for dead-local pruning in
+  // deopt FrameStates. `std::nullopt` until first queried; `nullptr` if the
+  // analysis bailed out (budget exceeded or legacy EH) or there are no
+  // locals/calls.
+  std::optional<LocalLiveness*> local_liveness_;
   OptionalV<WordPtr> wide_ops_stack_buffer_;
   static constexpr int kWideOpsStackBufferSize = 4 * kInt64Size;
 

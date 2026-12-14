@@ -145,6 +145,11 @@ class MarkCompactCollector final {
   V8_INLINE static void RecordSlot(MemoryChunk* source_chunk,
                                    THeapObjectSlot slot,
                                    Tagged<HeapObject> target);
+  template <typename THeapObjectSlot,
+            RecordYoungSlot kRecordYoung = RecordYoungSlot::kNo>
+  V8_NOINLINE V8_PRESERVE_MOST static void RecordSlotSlow(
+      MemoryChunk* source_chunk, const MemoryChunk* target_chunk,
+      THeapObjectSlot slot, Tagged<HeapObject> target);
 
   bool is_compacting() const { return compacting_; }
 
@@ -159,7 +164,7 @@ class MarkCompactCollector final {
   void VerifyMarking();
 #ifdef VERIFY_HEAP
   void VerifyMarkbitsAreClean();
-  void VerifyMarkbitsAreClean(PagedSpaceBase* space);
+  void VerifyMarkbitsAreClean(PagedSpace* space);
   void VerifyMarkbitsAreClean(NewSpace* space);
   void VerifyMarkbitsAreClean(LargeObjectSpace* space);
 #endif

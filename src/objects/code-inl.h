@@ -144,14 +144,16 @@ Code::bytecode_or_interpreter_data() const {
   // in cases where we assume that it must be baseline code.
   SBXCHECK_EQ(kind(), CodeKind::BASELINE);
   return TrustedCast<UnionOf<BytecodeArray, InterpreterData>>(
-      ReadProtectedPointerField(kDeoptimizationDataOrInterpreterDataOffset));
+      ReadProtectedPointerField(kDeoptimizationDataOrInterpreterDataOffset,
+                                kAcquireLoad));
 }
 void Code::set_bytecode_or_interpreter_data(
     Tagged<UnionOf<BytecodeArray, InterpreterData>> value,
     WriteBarrierMode mode) {
   SBXCHECK_EQ(kind(), CodeKind::BASELINE);
 
-  WriteProtectedPointerField(kDeoptimizationDataOrInterpreterDataOffset, value);
+  WriteProtectedPointerField(kDeoptimizationDataOrInterpreterDataOffset, value,
+                             kReleaseStore);
   CONDITIONAL_PROTECTED_POINTER_WRITE_BARRIER(
       this, kDeoptimizationDataOrInterpreterDataOffset, value, mode);
 }
@@ -664,6 +666,10 @@ bool Code::IsWeakObjectInOptimizedCode(Tagged<HeapObject> object) {
   return InstanceTypeChecker::IsPropertyCell(map_object) ||
          InstanceTypeChecker::IsJSReceiver(map_object) ||
          InstanceTypeChecker::IsContext(map_object);
+}
+
+bool Code::IsWeakObject(JSDispatchHandle handle) {
+  return CanContainWeakObjects() && IsWeakObjectInOptimizedCode(handle);
 }
 
 bool Code::IsWeakObjectInOptimizedCode(JSDispatchHandle) {

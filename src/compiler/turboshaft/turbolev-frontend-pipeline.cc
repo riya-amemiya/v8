@@ -11,6 +11,7 @@
 #include "src/base/logging.h"
 #include "src/base/synchronization-point-support.h"
 #include "src/compiler/js-heap-broker.h"
+#include "src/compiler/node-origin-table.h"
 #include "src/compiler/pipeline-statistics.h"
 #include "src/flags/flags.h"
 #include "src/heap/read-only-heap.h"
@@ -367,12 +368,20 @@ struct PostHocPhase {
       graph->UnwrapDeoptFrames();
     }
     // Escape analysis.
-    maglev::GraphMultiProcessor<maglev::ReturnedValueRepresentationSelector,
-                                maglev::DeoptCheckpointRemovalProcessor,
-                                maglev::AnyUseMarkingProcessor>
-        processor(
-            maglev::AnyUseMarkingProcessor{!v8_flags.turbolev_escape_analysis});
-    processor.ProcessGraph(graph);
+    if (v8_flags.turbolev_escape_analysis) {
+      maglev::GraphMultiProcessor<maglev::ReturnedValueRepresentationSelector,
+                                  maglev::DeoptCheckpointRemovalProcessor,
+                                  maglev::AnyUseMarkingProcessor>
+          processor;
+      processor.ProcessGraph(graph);
+    } else {
+      maglev::GraphMultiProcessor<
+          maglev::ReturnedValueRepresentationSelector,
+          maglev::DeoptCheckpointRemovalProcessor,
+          maglev::AnyUseMarkingAndMaglevEscapeAnalysisProcessor>
+          processor;
+      processor.ProcessGraph(graph);
+    }
     return PhaseResult::kContinue;
   }
 };

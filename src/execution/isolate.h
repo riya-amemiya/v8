@@ -490,14 +490,20 @@ V8_EXPORT_PRIVATE void FreeCurrentEmbeddedBlob();
 
 using DebugObjectCache = std::vector<Handle<HeapObject>>;
 
+START_ALLOW_USE_DEPRECATED()
+using ModifyCodeGenCallbackLegacy = ModifyCodeGenerationFromStringsCallback2;
+END_ALLOW_USE_DEPRECATED()
+
 #define ISOLATE_INIT_LIST(V)                                                \
   /* Assembler state. */                                                    \
   V(FatalErrorCallback, exception_behavior, nullptr)                        \
   V(OOMErrorCallbackWithData, oom_behavior, nullptr)                        \
   V(void*, oom_callback_data, nullptr)                                      \
   V(LogEventCallback, event_logger, nullptr)                                \
-  V(ModifyCodeGenerationFromStringsCallback2, modify_code_gen_callback,     \
-    nullptr)                                                                \
+  V(ModifyCodeGenCallbackLegacy, modify_code_gen_callback, nullptr)         \
+  V(HostGetCodeForEvalCallback, host_get_code_for_eval_callback, nullptr)   \
+  V(HostEnsureCanCompileStringsCallback,                                    \
+    host_ensure_can_compile_strings_callback, nullptr)                      \
   V(DynamicScriptCompiledFromEmbedderCallback, dynamic_script_callback,     \
     nullptr)                                                                \
   V(AllowWasmCodeGenerationCallback, allow_wasm_code_gen_callback, nullptr) \
@@ -1131,6 +1137,16 @@ class V8_EXPORT_PRIVATE Isolate final : private HiddenFactory {
   Tagged<Object> TerminateExecution();
   void CancelTerminateExecution();
   V8_WARN_UNUSED_RESULT bool CheckTerminationAfterCallback();
+
+  // Returns true if a termination exception caught by |try_catch| must be
+  // propagated rather than swallowed, because |try_catch| has an enclosing
+  // v8::TryCatch handler, execution is still nested inside an outer V8 API
+  // call (!CallDepthIsZero()), or side-effect checking is active.
+  // v8::debug::SideEffectCheckScope may span multiple sequential top-level V8
+  // API calls where CallDepthIsZero() is true between calls, and the
+  // side-effect termination exception must remain pending until
+  // Debug::StopSideEffectCheckMode() converts it into an EvalError.
+  bool MustPropagateTerminationException(const v8::TryCatch* try_catch) const;
 
   void RequestInterrupt(InterruptCallback callback, void* data);
   void InvokeApiInterruptCallbacks();

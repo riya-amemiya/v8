@@ -4,6 +4,7 @@
 
 #include "src/compiler/pipeline.h"
 
+#include <algorithm>
 #include <array>
 #include <fstream>
 #include <iostream>
@@ -467,7 +468,17 @@ TurbofanPipelineStatistics* CreatePipelineStatistics(
       json_of << val;
       insert_comma = true;
     }
-    json_of << "],\n\"phases\":[";
+    bool has_shared = false;
+    if (wasm_module != nullptr) {
+      has_shared =
+          wasm_module->has_shared_part ||
+          std::any_of(
+              wasm_module->memories.begin(), wasm_module->memories.end(),
+              [](const wasm::WasmMemory& mem) { return bool{mem.is_shared}; });
+    }
+    json_of << "],\n\"wasm_func_index\":" << compilation_data.func_index
+            << ",\n\"wasm_shared\":" << (has_shared ? "true" : "false")
+            << ",\n\"phases\":[";
   }
 
   return pipeline_statistics;
@@ -568,6 +579,51 @@ PipelineCompilationJob::PipelineCompilationJob(
              &zone_stats_) {}
 
 PipelineCompilationJob::~PipelineCompilationJob() = default;
+
+std::ostream& operator<<(std::ostream& out, InstructionStartsAsJSON s) {
+  out << ", \"instructionOffsetToPCOffset\": {";
+  bool needs_comma = false;
+  for (size_t i = 0; i < s.instr_starts->size(); ++i) {
+    if (needs_comma) out << ", ";
+    const TurbolizerInstructionStartInfo& info = (*s.instr_starts)[i];
+    out << "\"" << i << "\": {";
+    out << "\"gap\": " << info.gap_pc_offset;
+    out << ", \"arch\": " << info.arch_instr_pc_offset;
+    out << ", \"condition\": " << info.condition_pc_offset;
+    out << "}";
+    needs_comma = true;
+  }
+  out << "}";
+  return out;
+}
+
+std::ostream& operator<<(std::ostream& out, TurbolizerCodeOffsetsInfoAsJSON s) {
+  out << ", \"codeOffsetsInfo\": {";
+  out << "\"codeStartRegisterCheck\": "
+      << s.offsets_info->code_start_register_check << ", ";
+  out << "\"deoptCheck\": " << s.offsets_info->deopt_check << ", ";
+  out << "\"blocksStart\": " << s.offsets_info->blocks_start << ", ";
+  out << "\"outOfLineCode\": " << s.offsets_info->out_of_line_code << ", ";
+  out << "\"deoptimizationExits\": " << s.offsets_info->deoptimization_exits
+      << ", ";
+  out << "\"pools\": " << s.offsets_info->pools << ", ";
+  out << "\"jumpTables\": " << s.offsets_info->jump_tables;
+  out << "}";
+  return out;
+}
+
+std::ostream& operator<<(std::ostream& out, BlockStartsAsJSON s) {
+  out << ", \"blockIdToOffset\": {";
+  bool needs_comma = false;
+  for (size_t i = 0; i < s.block_starts->size(); ++i) {
+    if (needs_comma) out << ", ";
+    int offset = (*s.block_starts)[i];
+    out << "\"" << i << "\":" << offset;
+    needs_comma = true;
+  }
+  out << "},";
+  return out;
+}
 
 void TraceSchedule(OptimizedCompilationInfo* info, TFPipelineData* data,
                    Schedule* schedule, const char* phase_name) {
@@ -1336,10 +1392,10 @@ struct LoadEliminationPhase {
     GraphReducer graph_reducer(
         temp_zone, data->graph(), &data->info()->tick_counter(), data->broker(),
         data->jsgraph()->Dead(), data->observe_node_manager());
-    BranchElimination branch_condition_elimination(
-        &graph_reducer, data->jsgraph(), temp_zone, BranchElimination::kEARLY);
     DeadCodeElimination dead_code_elimination(&graph_reducer, data->graph(),
                                               data->common(), temp_zone);
+    BranchElimination branch_condition_elimination(
+        &graph_reducer, data->jsgraph(), temp_zone, BranchElimination::kEARLY);
     RedundancyElimination redundancy_elimination(&graph_reducer,
                                                  data->jsgraph(), temp_zone);
     LoadElimination load_elimination(&graph_reducer, data->broker(),
@@ -1356,8 +1412,8 @@ struct LoadEliminationPhase {
     TypeNarrowingReducer type_narrowing_reducer(&graph_reducer, data->jsgraph(),
                                                 data->broker());
 
-    AddReducer(data, &graph_reducer, &branch_condition_elimination);
     AddReducer(data, &graph_reducer, &dead_code_elimination);
+    AddReducer(data, &graph_reducer, &branch_condition_elimination);
     AddReducer(data, &graph_reducer, &redundancy_elimination);
     AddReducer(data, &graph_reducer, &load_elimination);
     AddReducer(data, &graph_reducer, &type_narrowing_reducer);
@@ -2036,10 +2092,13 @@ int HashGraphForPGO(const TFGraph* graph) {
   //   - the node's traversal number
   //   - the opcode
   //   - the number of inputs
-  //   - each input node's traversal number
+  //   - each input node's traversal number, or its opcode if it is a constant
   //
   // What's a traversal number? We can't use node IDs because they're not stable
   // build-to-build, so we assign a new number for each node as it is visited.
+  // Constants are not numbered or visited: they are shared by value, so the
+  // hash would otherwise depend on which constants, such as field offsets,
+  // happen to be equal.
 
   ZoneVector<uint8_t> state(graph->NodeCount(), kUnvisited, &local_zone);
   ZoneVector<NodeId> traversal_numbers(graph->NodeCount(), kUnassigned,
@@ -2056,6 +2115,7 @@ int HashGraphForPGO(const TFGraph* graph) {
     Node* n = stack.top();
     bool pop = true;
     for (Node* const i : n->inputs()) {
+      if (IrOpcode::IsConstantOpcode(i->opcode())) continue;
       if (state[i->id()] == kUnvisited) {
         state[i->id()] = kOnStack;
         traversal_numbers[i->id()] = visited_count++;
@@ -2070,6 +2130,10 @@ int HashGraphForPGO(const TFGraph* graph) {
       hash = base::hash_combine(hash, traversal_numbers[n->id()], n->opcode(),
                                 n->InputCount());
       for (Node* const i : n->inputs()) {
+        if (IrOpcode::IsConstantOpcode(i->opcode())) {
+          hash = base::hash_combine(hash, i->opcode());
+          continue;
+        }
         DCHECK(traversal_numbers[i->id()] != kUnassigned);
         hash = base::hash_combine(hash, traversal_numbers[i->id()]);
       }
@@ -2141,6 +2205,11 @@ const ProfileDataFromFile* ValidateProfileData(
 }
 
 }  // namespace
+
+// static
+int Pipeline::HashGraphForPGOForTesting(const TFGraph* graph) {
+  return HashGraphForPGO(graph);
+}
 
 struct CodeAssemblerCompilationJob::TFDataAndPipeline {
   explicit TFDataAndPipeline(CodeAssemblerCompilationJob* job)

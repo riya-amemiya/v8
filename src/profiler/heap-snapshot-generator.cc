@@ -69,6 +69,7 @@
 #include "src/profiler/allocation-tracker.h"
 #include "src/profiler/heap-profiler.h"
 #include "src/profiler/output-stream-writer.h"
+#include "src/sandbox/check.h"
 #include "src/strings/string-hasher-inl.h"
 
 #if V8_ENABLE_WEBASSEMBLY
@@ -1659,10 +1660,13 @@ void V8HeapExplorer::ExtractReferences(HeapEntry* entry,
   } else if (IsAccessorPair(obj)) {
     ExtractAccessorPairReferences(entry, Cast<AccessorPair>(obj));
   } else if (Is<Code>(obj)) {
+    // Builtin Code objects may reside in read-only space, so allow read-only
+    // space here in addition to outside-sandbox trusted space.
+    SBXCHECK(OutsideSandboxOrInReadonlySpace(obj));
     ExtractCodeReferences(entry, TrustedCast<Code>(obj));
   } else if (Is<InstructionStream>(obj)) {
-    ExtractInstructionStreamReferences(entry,
-                                       TrustedCast<InstructionStream>(obj));
+    ExtractInstructionStreamReferences(
+        entry, OutsideSandboxCast<InstructionStream>(obj));
   } else if (IsCell(obj)) {
     ExtractCellReferences(entry, Cast<Cell>(obj));
   } else if (IsFeedbackCell(obj)) {
@@ -1704,7 +1708,8 @@ void V8HeapExplorer::ExtractReferences(HeapEntry* entry,
   } else if (IsHeapNumber(obj)) {
     ExtractNumberReference(entry, obj);
   } else if (Is<BytecodeArray>(obj)) {
-    ExtractBytecodeArrayReferences(entry, TrustedCast<BytecodeArray>(obj));
+    ExtractBytecodeArrayReferences(entry,
+                                   OutsideSandboxCast<BytecodeArray>(obj));
   } else if (IsScopeInfo(obj)) {
     ExtractScopeInfoReferences(entry, Cast<ScopeInfo>(obj));
   } else if (IsCppHeapExternalObject(obj)) {
@@ -1718,7 +1723,7 @@ void V8HeapExplorer::ExtractReferences(HeapEntry* entry,
     ExtractWasmArrayReferences(Cast<WasmArray>(obj), entry);
   } else if (Is<WasmTrustedInstanceData>(obj)) {
     ExtractWasmTrustedInstanceDataReferences(
-        TrustedCast<WasmTrustedInstanceData>(obj), entry);
+        OutsideSandboxCast<WasmTrustedInstanceData>(obj), entry);
 #endif  // V8_ENABLE_WEBASSEMBLY
   }
 }
@@ -2421,7 +2426,7 @@ void V8HeapExplorer::ExtractCodeReferences(HeapEntry* entry,
 void V8HeapExplorer::ExtractInstructionStreamReferences(
     HeapEntry* entry, Tagged<InstructionStream> istream) {
   Tagged<Code> code;
-  if (!istream->TryGetCode(&code, kAcquireLoad)) {
+  if (!istream->TryGetCode(heap_->isolate(), &code, kAcquireLoad)) {
     return;  // Not yet initialized.
   }
   TagObject(code, "(code)", HeapEntry::kCode);
@@ -2432,25 +2437,23 @@ void V8HeapExplorer::ExtractInstructionStreamReferences(
   SetInternalReference(entry, "relocation_info", istream->relocation_info(),
                        InstructionStream::kRelocationInfoOffset);
 
-  if (istream->IsFullyInitialized()) {
-    int reloc_index = 0;
-    for (RelocIterator it(istream,
-                          InstructionStream::BodyDescriptor::kRelocModeMask);
-         !it.done(); it.next()) {
-      RelocInfo* rinfo = it.rinfo();
-      if (RelocInfo::IsCodeTargetMode(rinfo->rmode())) {
-        Tagged<InstructionStream> target =
-            InstructionStream::FromTargetAddress(rinfo->target_address());
-        SetHiddenReference(istream, entry, reloc_index++, target,
+  int reloc_index = 0;
+  for (RelocIterator it(istream,
+                        InstructionStream::BodyDescriptor::kRelocModeMask);
+       !it.done(); it.next()) {
+    RelocInfo* rinfo = it.rinfo();
+    if (RelocInfo::IsCodeTargetMode(rinfo->rmode())) {
+      Tagged<InstructionStream> target =
+          InstructionStream::FromTargetAddress(rinfo->target_address());
+      SetHiddenReference(istream, entry, reloc_index++, target,
+                         -1 * kTaggedSize);
+    } else if (RelocInfo::IsEmbeddedObjectMode(rinfo->rmode())) {
+      Tagged<HeapObject> object = rinfo->target_object();
+      if (code->IsWeakObject(object)) {
+        SetWeakReference(entry, reloc_index++, object, {});
+      } else {
+        SetHiddenReference(istream, entry, reloc_index++, object,
                            -1 * kTaggedSize);
-      } else if (RelocInfo::IsEmbeddedObjectMode(rinfo->rmode())) {
-        Tagged<HeapObject> object = rinfo->target_object();
-        if (code->IsWeakObject(object)) {
-          SetWeakReference(entry, reloc_index++, object, {});
-        } else {
-          SetHiddenReference(istream, entry, reloc_index++, object,
-                             -1 * kTaggedSize);
-        }
       }
     }
   }
@@ -2740,22 +2743,6 @@ void V8HeapExplorer::ExtractPropertyReferences(Tagged<JSObject> js_obj,
       Tagged<Object> value = cell->value();
       PropertyDetails details = cell->property_details();
       SetDataOrAccessorPropertyReference(details.kind(), entry, name, value);
-    }
-  } else if (V8_ENABLE_SWISS_NAME_DICTIONARY_BOOL) {
-    // SwissNameDictionary::IterateEntries creates a Handle, which should not
-    // leak out of here.
-    HandleScope scope(isolate);
-
-    Tagged<SwissNameDictionary> dictionary =
-        js_obj->property_dictionary_swiss();
-    ReadOnlyRoots roots(isolate);
-    for (InternalIndex i : dictionary->IterateEntries()) {
-      Tagged<Object> k = dictionary->KeyAt(i);
-      if (!SwissNameDictionary::IsKey(roots, k)) continue;
-      Tagged<Object> value = dictionary->ValueAt(i);
-      PropertyDetails details = dictionary->DetailsAt(i);
-      SetDataOrAccessorPropertyReference(details.kind(), entry, Cast<Name>(k),
-                                         value);
     }
   } else {
     Tagged<NameDictionary> dictionary = js_obj->property_dictionary();
@@ -3167,16 +3154,17 @@ bool V8HeapExplorer::IterateAndExtractReferences(
 }
 
 bool V8HeapExplorer::IsEssentialObject(Tagged<Object> object) {
-  if (!IsHeapObject(object)) return false;
+  Tagged<HeapObject> heap_object;
+  if (!TryCast(object, &heap_object)) return false;
+  Isolate* isolate = heap_->isolate();
   // Avoid comparing objects in other pointer compression cages to objects
   // inside the main cage as the comparison may only look at the lower 32 bits.
-  if (TrustedHeapLayout::InCodeSpace(Cast<HeapObject>(object)) ||
-      TrustedHeapLayout::InTrustedSpace(Cast<HeapObject>(object))) {
+  const BasePage* page = BasePage::FromHeapObject(isolate, heap_object);
+  if (page->is_executable() || page->is_trusted()) {
     return true;
   }
-  Isolate* isolate = heap_->isolate();
   ReadOnlyRoots roots(isolate);
-  return !IsInaccessible(Cast<HeapObject>(object)) && !IsAnyHole(object) &&
+  return !IsInaccessible(heap_object) && !IsAnyHole(object) &&
          !IsOddball(object) && object != roots.empty_byte_array() &&
          object != roots.empty_fixed_array() &&
          object != roots.empty_weak_fixed_array() &&
@@ -3452,7 +3440,7 @@ void V8HeapExplorer::RecursivelyTagConstantPool(Tagged<Object> obj,
       RecursivelyTagConstantPool(arr->get(i), tag, type, recursion_limit);
     }
   } else if (Is<TrustedFixedArray>(obj)) {
-    Tagged<TrustedFixedArray> arr = TrustedCast<TrustedFixedArray>(obj);
+    Tagged<TrustedFixedArray> arr = OutsideSandboxCast<TrustedFixedArray>(obj);
     TagObject(arr, tag, type, /*overwrite_existing_name=*/true);
     if (recursion_limit <= 0) return;
     const uint32_t arr_len = arr->length().value();

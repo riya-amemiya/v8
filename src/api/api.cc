@@ -151,8 +151,10 @@
 #include "src/strings/string-hasher.h"
 #include "src/strings/unicode-inl.h"
 #include "src/tracing/trace-event.h"
+#include "src/utils/boxed-float.h"
 #include "src/utils/detachable-vector.h"
 #include "src/utils/identity-map.h"
+#include "src/utils/memcopy.h"
 #include "src/utils/version.h"
 
 #if V8_ENABLE_WEBASSEMBLY
@@ -3025,26 +3027,12 @@ i::Tagged<i::Object> ToObject(void* object) {
   return i::Tagged<i::Object>(reinterpret_cast<i::Address>(object));
 }
 
-// A v8::TryCatch must propagate (not swallow or clear) a termination exception
-// when there is an outer v8::TryCatch handler (next_ != nullptr) or when
-// execution is still nested inside an outer V8 API call (!CallDepthIsZero()).
-// It must also propagate termination when should_check_side_effects() is
-// active: v8::debug::SideEffectCheckScope may span multiple sequential
-// top-level V8 API calls where CallDepthIsZero() is true between calls, and the
-// side-effect termination exception must remain pending until
-// Debug::StopSideEffectCheckMode() converts it into an EvalError.
-bool MustPropagateTerminationException(i::Isolate* isolate) {
-  return !isolate->thread_local_top()->CallDepthIsZero() ||
-         isolate->should_check_side_effects();
-}
-
 }  // namespace
 
 v8::TryCatch::~TryCatch() {
   if (HasCaught()) {
-    if (rethrow() ||
-        (V8_UNLIKELY(HasTerminated()) &&
-         (next_ != nullptr || MustPropagateTerminationException(i_isolate_)))) {
+    if (rethrow() || (V8_UNLIKELY(HasTerminated()) &&
+                      i_isolate_->MustPropagateTerminationException(this))) {
       if (capture_message()) {
         // If an exception was caught and rethrow_ is indicated, the saved
         // message, script, and location need to be restored to Isolate TLS
@@ -3125,7 +3113,7 @@ v8::Local<v8::Message> v8::TryCatch::Message() const {
 void v8::TryCatch::Reset() {
   if (rethrow()) return;
   if (V8_UNLIKELY(i_isolate_->is_execution_terminating()) &&
-      MustPropagateTerminationException(i_isolate_)) {
+      i_isolate_->MustPropagateTerminationException(this)) {
     return;
   }
   i_isolate_->clear_internal_exception();
@@ -4358,6 +4346,19 @@ std::span<uint8_t> v8::BackingStore::ByteSpan() const {
   return {static_cast<uint8_t*>(Data()), ByteLength()};
 }
 
+std::optional<std::span<uint8_t>> v8::BackingStore::MutableByteSpan() const {
+  const auto* self = reinterpret_cast<const i::BackingStore*>(this);
+  if (self->is_immutable().value()) {
+    return std::nullopt;
+  }
+  const size_t byte_length = self->byte_length();
+  if (byte_length == 0) {
+    return std::span<uint8_t>{};
+  }
+  return std::span<uint8_t>{static_cast<uint8_t*>(self->buffer_start()),
+                            byte_length};
+}
+
 size_t v8::BackingStore::MaxByteLength() const {
   return reinterpret_cast<const i::BackingStore*>(this)->max_byte_length();
 }
@@ -4394,6 +4395,36 @@ std::shared_ptr<v8::BackingStore> v8::ArrayBufferBase::GetBackingStore() {
 
 void* v8::ArrayBufferBase::Data() const {
   return Utils::OpenDirectHandle(this)->backing_store();
+}
+
+std::span<const uint8_t> v8::ArrayBufferBase::ByteSpan() const {
+  i::DisallowGarbageCollection no_gc;
+  auto self = Utils::OpenDirectHandle(this);
+  if (self->was_detached()) {
+    return {};
+  }
+  const size_t byte_length = self->GetByteLength();
+  if (byte_length == 0) {
+    return {};
+  }
+  return {static_cast<const uint8_t*>(self->backing_store()), byte_length};
+}
+
+std::optional<std::span<uint8_t>> v8::ArrayBufferBase::MutableByteSpan() const {
+  i::DisallowGarbageCollection no_gc;
+  auto self = Utils::OpenDirectHandle(this);
+  if (self->is_immutable()) {
+    return std::nullopt;
+  }
+  if (self->was_detached()) {
+    return std::span<uint8_t>{};
+  }
+  const size_t byte_length = self->GetByteLength();
+  if (byte_length == 0) {
+    return std::span<uint8_t>{};
+  }
+  return std::span<uint8_t>{static_cast<uint8_t*>(self->backing_store()),
+                            byte_length};
 }
 
 bool v8::ArrayBufferBase::IsResizableByUserJavaScript() const {
@@ -6134,7 +6165,8 @@ void String::ExternalStringResource::UpdateDataCache() {
 }
 
 void String::ExternalStringResource::CheckCachedDataInvariants() const {
-  DCHECK(IsCacheable() && cached_data_ != nullptr);
+  DCHECK(IsCacheable());
+  SBXCHECK_NE(cached_data_, nullptr);
 }
 
 void String::ExternalOneByteStringResource::UpdateDataCache() {
@@ -6143,7 +6175,8 @@ void String::ExternalOneByteStringResource::UpdateDataCache() {
 }
 
 void String::ExternalOneByteStringResource::CheckCachedDataInvariants() const {
-  DCHECK(IsCacheable() && cached_data_ != nullptr);
+  DCHECK(IsCacheable());
+  SBXCHECK_NE(cached_data_, nullptr);
 }
 
 String::ExternalStringResourceBase* String::GetExternalStringResourceBaseSlow(
@@ -7820,7 +7853,7 @@ bool v8::String::MakeExternal(Isolate* isolate,
     obj = i::direct_handle(i::Cast<i::ThinString>(*obj)->actual(), i_isolate);
   }
 
-  if (!obj->SupportsExternalization(Encoding::TWO_BYTE_ENCODING)) {
+  if (!obj->SupportsExternalization(i_isolate, Encoding::TWO_BYTE_ENCODING)) {
     return false;
   }
 
@@ -7848,7 +7881,7 @@ bool v8::String::MakeExternal(
     obj = i::direct_handle(i::Cast<i::ThinString>(*obj)->actual(), i_isolate);
   }
 
-  if (!obj->SupportsExternalization(Encoding::ONE_BYTE_ENCODING)) {
+  if (!obj->SupportsExternalization(i_isolate, Encoding::ONE_BYTE_ENCODING)) {
     return false;
   }
 
@@ -7864,7 +7897,7 @@ bool v8::String::MakeExternal(
 bool v8::String::CanMakeExternal(Encoding encoding) const {
   i::Tagged<i::String> obj = *Utils::OpenDirectHandle(this);
 
-  return obj->SupportsExternalization(encoding);
+  return obj->SupportsExternalization(i::Isolate::Current(), encoding);
 }
 
 bool v8::String::StringEquals(Local<String> that) const {
@@ -7884,31 +7917,8 @@ Local<v8::Object> v8::Object::New(Isolate* v8_isolate) {
 
 namespace {
 
-// TODO(v8:7569): This is a workaround for the Handle vs MaybeHandle difference
-// in the return types of the different Add functions:
-// OrderedNameDictionary::Add returns MaybeHandle, NameDictionary::Add returns
-// Handle.
-template <typename T>
-i::DirectHandle<T> ToHandle(i::Handle<T> h) {
-  return h;
-}
-template <typename T>
-i::DirectHandle<T> ToHandle(i::MaybeHandle<T> h) {
-  return h.ToHandleChecked();
-}
-
-template <typename T>
-i::DirectHandle<T> ToHandle(i::DirectHandle<T> h) {
-  return h;
-}
-template <typename T>
-i::DirectHandle<T> ToHandle(i::MaybeDirectHandle<T> h) {
-  return h.ToHandleChecked();
-}
-
-template <typename Dictionary>
 void AddPropertiesAndElementsToObject(
-    i::Isolate* i_isolate, i::DirectHandle<Dictionary>& properties,
+    i::Isolate* i_isolate, i::DirectHandle<i::NameDictionary>& properties,
     i::DirectHandle<i::FixedArrayBase>& elements, Local<Name>* names,
     Local<Value>* values, size_t length) {
   for (size_t i = 0; i < length; ++i) {
@@ -7934,8 +7944,9 @@ void AddPropertiesAndElementsToObject(
       i::InternalIndex const entry = properties->FindEntry(i_isolate, name);
       if (entry.is_not_found()) {
         // Add the {name}/{value} pair as a new entry.
-        properties = ToHandle(Dictionary::Add(
-            i_isolate, properties, name, value, i::PropertyDetails::Empty()));
+        properties = i::NameDictionary::Add(i_isolate, properties, name, value,
+                                            i::PropertyDetails::Empty())
+                         .ToHandleChecked();
       } else {
         // Overwrite the {entry} with the {value}.
         properties->ValueAtPut(entry, *value);
@@ -7967,25 +7978,14 @@ Local<v8::Object> v8::Object::New(Isolate* v8_isolate,
   // properties, and so we default to creating a properties backing store
   // large enough to hold all of them, while we start with no elements
   // (see http://bit.ly/v8-fast-object-create-cpp for the motivation).
-  if (V8_ENABLE_SWISS_NAME_DICTIONARY_BOOL) {
-    i::DirectHandle<i::SwissNameDictionary> properties =
-        i_isolate->factory()->NewSwissNameDictionary(static_cast<int>(length));
-    AddPropertiesAndElementsToObject(i_isolate, properties, elements, names,
-                                     values, length);
-    i::DirectHandle<i::JSObject> obj =
-        i_isolate->factory()->NewSlowJSObjectWithPropertiesAndElements(
-            proto, properties, elements);
-    return Utils::ToLocal(obj);
-  } else {
-    i::DirectHandle<i::NameDictionary> properties =
-        i::NameDictionary::New(i_isolate, static_cast<int>(length));
-    AddPropertiesAndElementsToObject(i_isolate, properties, elements, names,
-                                     values, length);
-    i::DirectHandle<i::JSObject> obj =
-        i_isolate->factory()->NewSlowJSObjectWithPropertiesAndElements(
-            proto, properties, elements);
-    return Utils::ToLocal(obj);
-  }
+  i::DirectHandle<i::NameDictionary> properties =
+      i::NameDictionary::New(i_isolate, static_cast<int>(length));
+  AddPropertiesAndElementsToObject(i_isolate, properties, elements, names,
+                                   values, length);
+  i::DirectHandle<i::JSObject> obj =
+      i_isolate->factory()->NewSlowJSObjectWithPropertiesAndElements(
+          proto, properties, elements);
+  return Utils::ToLocal(obj);
 }
 
 Local<v8::Value> v8::NumberObject::New(Isolate* v8_isolate, double value) {
@@ -8472,6 +8472,132 @@ Maybe<void> v8::Array::Iterate(Local<Context> context,
     if (result == Result::kBreak) return JustVoid();
   }
   return JustVoid();
+}
+
+namespace {
+
+template <typename T>
+constexpr T HoleElementValue() {
+  if constexpr (std::is_floating_point_v<T>) {
+    return std::numeric_limits<T>::quiet_NaN();
+  } else {
+    return T{0};
+  }
+}
+
+template <typename T>
+inline T ConvertDoubleElement(double d) {
+  if constexpr (std::is_same_v<T, int32_t>) {
+    return i::DoubleToInt32(d);
+  } else if constexpr (std::is_same_v<T, uint32_t>) {
+    return i::DoubleToUint32(d);
+  } else if constexpr (std::is_same_v<T, float>) {
+    return i::DoubleToFloat32(d);
+  } else {
+    static_assert(std::is_same_v<T, double>);
+    return d;
+  }
+}
+
+template <typename T>
+bool TryCopyArrayElements(const v8::Array* v8_array, std::span<T> dst) {
+  i::DisallowGarbageCollection no_gc;
+  i::Tagged<i::JSArray> array = *Utils::OpenDirectHandle(v8_array);
+  CHECK_EQ(i::GetLength(array), dst.size());
+  const uint32_t length = static_cast<uint32_t>(dst.size());
+  const i::ElementsKind elements_kind = array->GetElementsKind();
+  if (length > 0 && !i::IsFastNumberElementsKind(elements_kind)) {
+    return false;
+  }
+  if (i::Object::IterationHasObservableEffects(array)) {
+    return false;
+  }
+  // Must stay after IterationHasObservableEffects (for empty arrays with custom
+  // iterators) and before the switch (empty double arrays can use
+  // empty_fixed_array() as their backing store).
+  if (length == 0) {
+    return true;
+  }
+
+  i::Tagged<i::FixedArrayBase> elements = array->elements();
+  DCHECK_LE(length, elements->length().value());
+  switch (elements_kind) {
+    case i::PACKED_SMI_ELEMENTS: {
+      i::Tagged<i::FixedArray> smi_elements = i::Cast<i::FixedArray>(elements);
+      for (uint32_t i = 0; i < length; ++i) {
+        dst[i] = static_cast<T>(
+            i::Smi::ToInt(i::Cast<i::Smi>(smi_elements->get(i))));
+      }
+      return true;
+    }
+    case i::HOLEY_SMI_ELEMENTS: {
+      i::Tagged<i::FixedArray> smi_elements = i::Cast<i::FixedArray>(elements);
+      for (uint32_t i = 0; i < length; ++i) {
+        i::Tagged<i::Object> elem = smi_elements->get(i);
+        if (i::Tagged<i::Smi> smi; i::TryCast(elem, &smi)) {
+          dst[i] = static_cast<T>(i::Smi::ToInt(smi));
+        } else {
+          DCHECK(i::IsTheHole(elem));
+          dst[i] = HoleElementValue<T>();
+        }
+      }
+      return true;
+    }
+    case i::PACKED_DOUBLE_ELEMENTS: {
+      i::Tagged<i::FixedDoubleArray> double_elements =
+          i::Cast<i::FixedDoubleArray>(elements);
+      if constexpr (std::is_same_v<T, double>) {
+#ifdef DEBUG
+        for (uint32_t i = 0; i < length; ++i) {
+          DCHECK(!i::Float64::FromBits(double_elements->get_representation(i))
+                      .is_undefined_or_hole_nan());
+        }
+#endif  // DEBUG
+        i::MemCopy(dst.data(), double_elements->begin(),
+                   static_cast<size_t>(length) * sizeof(double));
+      } else {
+        for (uint32_t i = 0; i < length; ++i) {
+          dst[i] = ConvertDoubleElement<T>(double_elements->get_scalar(i));
+        }
+      }
+      return true;
+    }
+    case i::HOLEY_DOUBLE_ELEMENTS: {
+      i::Tagged<i::FixedDoubleArray> double_elements =
+          i::Cast<i::FixedDoubleArray>(elements);
+      for (uint32_t i = 0; i < length; ++i) {
+        i::Float64 elem =
+            i::Float64::FromBits(double_elements->get_representation(i));
+        if (elem.is_undefined_or_hole_nan()) {
+          dst[i] = HoleElementValue<T>();
+        } else {
+          dst[i] = ConvertDoubleElement<T>(elem.get_scalar());
+        }
+      }
+      return true;
+    }
+    default:
+      // Filtered by IsFastNumberElementsKind above.
+      UNREACHABLE();
+  }
+}
+
+}  // namespace
+
+bool v8::Array::TryCopyElements(std::span<int32_t> dst) const {
+  return TryCopyArrayElements(this, dst);
+}
+
+bool v8::Array::TryCopyElements(std::span<uint32_t> dst) const {
+  return TryCopyArrayElements(this, dst);
+}
+
+bool v8::Array::TryCopyElements(std::span<float> dst) const {
+  return TryCopyArrayElements(this, dst);
+}
+
+bool v8::Array::TryCopyElements(std::span<double> dst) const {
+  return TryCopyArrayElements(this, dst);
 }
 
 v8::TypecheckWitness::TypecheckWitness(Isolate* isolate)
@@ -9067,7 +9193,10 @@ MaybeLocal<WasmModuleObject> WasmModuleObject::Compile(
   }
   CHECK_EQ(maybe_compiled.is_null(), i_isolate->has_exception());
   if (maybe_compiled.is_null()) return {};
-  return Utils::ToLocal(maybe_compiled.ToHandleChecked());
+  i::DirectHandle<i::WasmModuleObject> module_object =
+      maybe_compiled.ToHandleChecked();
+  module_object->set_is_esm(true);
+  return Utils::ToLocal(module_object);
 #else
   Utils::ApiCheck(false, "WasmModuleObject::Compile",
                   "WebAssembly support is not enabled");
@@ -10536,7 +10665,9 @@ void Isolate::GetHeapStatistics(HeapStatistics* heap_statistics) {
 
   heap_statistics->total_heap_size_executable_ =
       heap->CommittedMemoryExecutable();
-  heap_statistics->heap_size_limit_ = heap->MaxReserved();
+  heap_statistics->heap_size_limit_ =
+      i::Heap::YoungGenerationSizeFromSemiSpaceSize(heap->MaxSemiSpaceSize()) +
+      heap->MaxOldGenerationSize();
   // TODO(7424): There is no public API for the {WasmEngine} yet. Once such an
   // API becomes available we should report the malloced memory separately. For
   // now we just add the values, thereby over-approximating the peak slightly.
@@ -11008,9 +11139,45 @@ size_t Isolate::CopyCodePages(size_t capacity, MemoryRange* code_pages_out) {
   }
 
 CALLBACK_SETTER(FatalErrorHandler, FatalErrorCallback, exception_behavior)
-CALLBACK_SETTER(ModifyCodeGenerationFromStringsCallback,
-                ModifyCodeGenerationFromStringsCallback2,
-                modify_code_gen_callback)
+
+START_ALLOW_USE_DEPRECATED()
+void Isolate::SetModifyCodeGenerationFromStringsCallback(
+    ModifyCodeGenerationFromStringsCallback2 callback) {
+  i::Isolate* i_isolate = reinterpret_cast<i::Isolate*>(this);
+  if (!Utils::ApiCheck(
+          !callback || (!i_isolate->host_get_code_for_eval_callback() &&
+                        !i_isolate->host_ensure_can_compile_strings_callback()),
+          "v8::Isolate::SetModifyCodeGenerationFromStringsCallback",
+          "Cannot set ModifyCodeGenerationFromStringsCallback while host "
+          "compile strings callbacks are set")) {
+    return;
+  }
+  i_isolate->set_modify_code_gen_callback(callback);
+}
+END_ALLOW_USE_DEPRECATED()
+
+void Isolate::SetHostCompileStringsCallbacks(
+    HostEnsureCanCompileStringsCallback ensure_can_compile_strings,
+    HostGetCodeForEvalCallback get_code_for_eval) {
+  i::Isolate* i_isolate = reinterpret_cast<i::Isolate*>(this);
+  if (!Utils::ApiCheck(
+          ensure_can_compile_strings != nullptr && get_code_for_eval != nullptr,
+          "v8::Isolate::SetHostCompileStringsCallbacks",
+          "Both callbacks must be non-null")) {
+    return;
+  }
+  if (!Utils::ApiCheck(
+          !i_isolate->modify_code_gen_callback(),
+          "v8::Isolate::SetHostCompileStringsCallbacks",
+          "Cannot set host compile strings callbacks while legacy callback is "
+          "set")) {
+    return;
+  }
+  i_isolate->set_host_ensure_can_compile_strings_callback(
+      ensure_can_compile_strings);
+  i_isolate->set_host_get_code_for_eval_callback(get_code_for_eval);
+}
+
 CALLBACK_SETTER(DynamicScriptCompiledFromEmbedderCallback,
                 DynamicScriptCompiledFromEmbedderCallback,
                 dynamic_script_callback)

@@ -264,8 +264,8 @@ bool String::MakeExternalWithWrapper(
 
   // Externalizing twice leaks the external resource, so it's
   // prohibited by the API.
-  DCHECK(
-      this->SupportsExternalization(v8::String::Encoding::TWO_BYTE_ENCODING));
+  DCHECK(this->SupportsExternalization(
+      isolate, v8::String::Encoding::TWO_BYTE_ENCODING));
   DCHECK(resource->IsCacheable());
 #ifdef ENABLE_SLOW_DCHECKS
   if (v8_flags.enable_slow_asserts) {
@@ -333,7 +333,7 @@ bool String::MakeExternalWithWrapper(
   this->set_map(isolate, new_map, kReleaseStore);
 
   Tagged<ExternalTwoByteString> self = Cast<ExternalTwoByteString>(this);
-  wrapper->SetResource(resource);
+  wrapper->SetResource(isolate, resource);
   self->SetResourceWrapper(isolate, wrapper);
   isolate->heap()->RegisterExternalString(this);
   // Force regeneration of the hash value.
@@ -353,8 +353,8 @@ bool String::MakeExternalWithWrapper(
 
   // Externalizing twice leaks the external resource, so it's
   // prohibited by the API.
-  DCHECK(
-      this->SupportsExternalization(v8::String::Encoding::ONE_BYTE_ENCODING));
+  DCHECK(this->SupportsExternalization(
+      isolate, v8::String::Encoding::ONE_BYTE_ENCODING));
   DCHECK(resource->IsCacheable());
 #ifdef ENABLE_SLOW_DCHECKS
   if (v8_flags.enable_slow_asserts) {
@@ -427,7 +427,7 @@ bool String::MakeExternalWithWrapper(
   this->set_map(isolate, new_map, kReleaseStore);
 
   Tagged<ExternalOneByteString> self = Cast<ExternalOneByteString>(this);
-  wrapper->SetResource(resource);
+  wrapper->SetResource(isolate, resource);
   self->SetResourceWrapper(isolate, wrapper);
   isolate->heap()->RegisterExternalString(this);
   // Force regeneration of the hash value.
@@ -435,9 +435,18 @@ bool String::MakeExternalWithWrapper(
   return true;
 }
 
-bool String::SupportsExternalization(v8::String::Encoding encoding) {
-  if (Is<ThinString>(this)) {
-    return Cast<ThinString>(this)->actual()->SupportsExternalization(encoding);
+bool String::SupportsExternalization(const Isolate* isolate,
+                                     v8::String::Encoding encoding) {
+  if (isolate->is_executing_api_interrupt()) {
+    // Disallow externalizing strings during API interrupts. In-place
+    // externalization shrinks SeqStrings and changes their representation,
+    // which would invalidate cached StringPrepareForGetCodeUnit pointers in
+    // compiled Wasm loops.
+    return false;
+  }
+
+  if (Tagged<ThinString> thin; TryCast(Tagged(this), &thin)) {
+    return thin->actual()->SupportsExternalization(isolate, encoding);
   }
 
   // RO_SPACE strings cannot be externalized.
@@ -459,16 +468,7 @@ bool String::SupportsExternalization(v8::String::Encoding encoding) {
     return false;
   }
 
-  BasePage* page =
-      MemoryChunk::FromHeapObject(Tagged(this))->MetadataNoIsolateCheck();
-  if (page->is_writable_shared()) {
-    return false;
-  }
-  if (Isolate::FromHeap(page->heap())->is_executing_api_interrupt()) {
-    // Disallow externalizing strings during API interrupts. In-place
-    // externalization shrinks SeqStrings and changes their representation,
-    // which would invalidate cached StringPrepareForGetCodeUnit pointers in
-    // compiled Wasm loops.
+  if (TrustedHeapLayout::InWritableSharedSpace(isolate, Tagged(this))) {
     return false;
   }
 
@@ -2112,16 +2112,30 @@ ExternalStringResourceWrapper* ExternalStringResourceWrapper::New(
       isolate->heap()->v8_cpp_heap()->GetAllocationHandle());
 }
 
+void ExternalStringResourceWrapper::SetResource(
+    Isolate* isolate, v8::String::ExternalStringResourceBase* resource) {
+  DCHECK_NOT_NULL(resource);
+  DCHECK_NULL(resource_);
+  DCHECK_EQ(isolate, Heap::IsolateForCppHeapFinalizers(this));
+  resource_ = resource;
+  // ByteLength() calls the embedder's length(), which must not allocate.
+  DisallowGarbageCollection no_gc;
+  isolate->heap()->IncrementExternalStringBytes(resource->ByteLength());
+}
+
 ExternalStringResourceWrapper::~ExternalStringResourceWrapper() {
-  v8::String::ExternalStringResourceBase* resource = ReleaseResource();
-  if (!resource) return;
+  // No-op if a resource was never attached.
+  if (!resource_) return;
   // Null once the CppHeap is detached, e.g. in its final GC during the
   // isolate's teardown.
   Isolate* isolate = Heap::IsolateForCppHeapFinalizers(this);
   // The embedder callbacks must not allocate on the V8 heap.
   DisallowGarbageCollection no_gc;
-  resource->Unaccount(reinterpret_cast<v8::Isolate*>(isolate));
-  resource->Dispose();
+  if (isolate) {
+    isolate->heap()->DecrementExternalStringBytes(resource_->ByteLength());
+  }
+  resource_->Unaccount(reinterpret_cast<v8::Isolate*>(isolate));
+  resource_->Dispose();
 }
 
 int ExternalString::ExternalPayloadSize() const {

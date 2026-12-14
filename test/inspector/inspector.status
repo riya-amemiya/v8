@@ -117,6 +117,7 @@
 ##############################################################################
 # TODO(v8:7777): Change this once wasm is supported in jitless mode.
 ['not has_webassembly or variant == jitless', {
+  'debugger/regress-593837311-flat-wasm': [SKIP],
   'debugger/restart-frame/wasm-*': [SKIP],
   'debugger/wasm-*': [SKIP],
   'cpu-profiler/console-profile-wasm': [SKIP],
@@ -147,6 +148,7 @@
   'regress/regress-578381963': [SKIP],
   'regress/regress-580839926': [SKIP],
   'regress/regress-581361633': [SKIP],
+  'regress/regress-593904876': [SKIP],
   'regress/regress-crbug-1032042': [SKIP],
   'regress/regress-crbug-349248170': [SKIP],
   'regress/regress-crbug-840288': [SKIP],
@@ -302,6 +304,17 @@
 }],  # variant == always_sparkplug or variant == always_sparkplug_and_stress_regexp_jit or variant == sparkplug_reg_cache
 
 ##############################################################################
+['variant == slow_path', {
+  # --force-slow-path intentionally takes AddConstructorEntriesFromIterable,
+  # which invokes the prototype add/set functions.
+  'debugger/regress-593837311-entry-break': [SKIP],
+  # --force-slow-path forces Array.prototype.flat onto FlattenIntoArraySlow
+  # (bypassing TryFastFlat), which times out on 40,000-element OOM loops.
+  'debugger/regress-593837311-flat': [SKIP],
+  'debugger/regress-593837311-flat-wasm': [SKIP],
+}],  # variant == slow_path
+
+##############################################################################
 ['variant == stress_concurrent_allocation', {
   '*': [SKIP],
 }], # stress_concurrent_allocation
@@ -343,7 +356,9 @@
   'debugger/debug-optimize': [SKIP],
   'debugger/evaluate-on-call-frame-nonsimple-arguments-param': [SKIP],
   'debugger/restart-frame/restart-inlined-frame': [SKIP],
+  'debugger/restart-frame/restart-inlined-frame-with-constructor': [SKIP],
   'debugger/value-unavailable-scopes': [SKIP],
+  'debugger/wasm-deopt-dead-locals': [SKIP],
   'debugger/wasm-inlined-breakpoints': [SKIP],
   'regress/regress-578381963': [SKIP],
   'regress/regress-586444654': [SKIP],
@@ -405,6 +420,12 @@
   'debugger/debug-stepout-scope-part7': [SKIP],
   'debugger/debug-stepout-scope-part8': [SKIP],
 }],  # 'arch == arm and mode == debug'
+
+##############################################################################
+['arch in [mips64, ppc64, s390x]', {
+  # --wasm-deopt implementation not ported to all architectures yet.
+  'debugger/wasm-deopt-dead-locals': [SKIP],
+}],
 
 ##############################################################################
 ['arch in (ia32, arm, riscv32)', {

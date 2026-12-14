@@ -75,20 +75,6 @@ class V8_EXPORT_PRIVATE MaglevGraphOptimizer {
 
   void AttachExceptionHandlerInfo(NodeBase* node);
 
-  // Called by the reducer for every node emitted while lowering. Such nodes
-  // (e.g. the specific call a generic call is reduced to) bypass
-  // PostProcessNode, so mirror its allocation-folding barrier here: a
-  // side-effecting node must stop folding into the current allocation block.
-  template <typename NodeT>
-  void MarkPossibleSideEffect(NodeT* node) {
-    if constexpr (Node::opcode_of<NodeT> != Opcode::kAllocationBlock &&
-                  (NodeT::kProperties.can_allocate() ||
-                   NodeT::kProperties.can_deopt() ||
-                   NodeT::kProperties.can_throw())) {
-      reducer_.ClearCurrentAllocationBlock();
-    }
-  }
-
   ProcessResult DeoptAndTruncate(DeoptimizeReason reason) {
     ReduceResult result = reducer_.EmitUnconditionalDeopt(reason);
     CHECK(result.IsDoneWithAbort());
@@ -163,7 +149,8 @@ class V8_EXPORT_PRIVATE MaglevGraphOptimizer {
       std::optional<NodeType> assumed_input_type);
 
   // Returns true if reusing the cached conversion 'alt' safely preserves all
-  // required type checks for 'node'.
+  // required type checks for 'node'. Caller must rule out an empty type on
+  // 'node' when 'assumed_input_type' is set.
   bool CanReuseAlternative(ValueNode* node, ValueNode* alt,
                            UseRepresentation repr,
                            std::optional<NodeType> assumed_input_type);
@@ -186,6 +173,8 @@ class V8_EXPORT_PRIVATE MaglevGraphOptimizer {
                            AbortReason reason = AbortReason::kUnreachable);
 
   ProcessResult OverwriteWith(Opcode opcode);
+  ProcessResult OverwriteWithIfType(ValueNode* value, NodeType type,
+                                    Opcode opcode);
 
   ProcessResult ReplaceWith(ValueNode* node);
 
@@ -199,6 +188,8 @@ class V8_EXPORT_PRIVATE MaglevGraphOptimizer {
   std::optional<ProcessResult> TryFoldInt32Operation(ValueNode* node);
   template <Operation kOperation>
   std::optional<ProcessResult> TryFoldFloat64Operation(ValueNode* node);
+  std::optional<ProcessResult> TryReduceInt32ModulusToBitwiseAnd(
+      ValueNode* node);
 
   template <typename NodeT>
   ProcessResult ProcessLoadContextSlot(NodeT* node);

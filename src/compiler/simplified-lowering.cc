@@ -1131,6 +1131,20 @@ class RepresentationSelector {
     ProcessRemainingInputs<T>(node, first_effect_index);
 
     if (lower<T>()) {
+      if (NodeProperties::IsTyped(node) && TypeOf(node).IsNone()) {
+        // Nodes with Type::None() may still be referenced by DeadValue nodes
+        // during lowering even if their truncation is unused (e.g., when a
+        // downstream user propagated UseInfo::None() based on static types and
+        // later turned into DeadValue(node)). Turn effectful dead nodes into
+        // DeadValue(Unreachable) instead of replacing them with Plug, which
+        // would sever DeadValue's dependency on the deopting/unreachable
+        // origin and let Plug survive into scheduling.
+        DCHECK_GT(node->op()->EffectInputCount(), 0);
+        DCHECK_GT(node->op()->ControlInputCount(), 0);
+        ChangeToDeadValue(node, NodeProperties::GetEffectInput(node),
+                          NodeProperties::GetControlInput(node));
+        return;
+      }
       TRACE("disconnecting unused #%d:%s\n", node->id(),
             node->op()->mnemonic());
       DisconnectFromEffectAndControl(node);
@@ -2622,8 +2636,13 @@ class RepresentationSelector {
     // uses with Dead), but at that point some node lowering might have
     // already taken the constant {node} from the cache (while it was not
     // yet killed) and we would afterwards replace that use with Dead as well.
+    // We also must not replace DeadValue or a Phi of Type::None() with Plug,
+    // because downstream users can become DeadValue(node) during lowering and
+    // depend on them.
     if (node->op()->ValueInputCount() > 0 &&
-        node->op()->HasProperty(Operator::kPure) && truncation.IsUnused()) {
+        node->op()->HasProperty(Operator::kPure) && truncation.IsUnused() &&
+        node->opcode() != IrOpcode::kDeadValue &&
+        (node->opcode() != IrOpcode::kPhi || !TypeOf(node).IsNone())) {
       return VisitUnused<T>(node);
     }
 
@@ -5501,7 +5520,8 @@ void SimplifiedLowering::DoJSToNumberOrNumericTruncatesToFloat64(
   Node* etrue0 = effect;
   Node* vtrue0;
   {
-    vtrue0 = graph()->NewNode(simplified()->ChangeTaggedSignedToInt32(), value);
+    vtrue0 = graph()->NewNode(simplified()->ChangeTaggedSignedToInt32(), value,
+                              if_true0);
     vtrue0 = graph()->NewNode(machine()->ChangeInt32ToFloat64(), vtrue0);
   }
 
@@ -5541,8 +5561,8 @@ void SimplifiedLowering::DoJSToNumberOrNumericTruncatesToFloat64(
     Node* etrue1 = efalse0;
     Node* vtrue1;
     {
-      vtrue1 =
-          graph()->NewNode(simplified()->ChangeTaggedSignedToInt32(), vfalse0);
+      vtrue1 = graph()->NewNode(simplified()->ChangeTaggedSignedToInt32(),
+                                vfalse0, if_true1);
       vtrue1 = graph()->NewNode(machine()->ChangeInt32ToFloat64(), vtrue1);
     }
 
@@ -5604,8 +5624,8 @@ void SimplifiedLowering::DoJSToNumberOrNumericTruncatesToWord32(
 
   Node* if_true0 = graph()->NewNode(common()->IfTrue(), branch0);
   Node* etrue0 = effect;
-  Node* vtrue0 =
-      graph()->NewNode(simplified()->ChangeTaggedSignedToInt32(), value);
+  Node* vtrue0 = graph()->NewNode(simplified()->ChangeTaggedSignedToInt32(),
+                                  value, if_true0);
 
   Node* if_false0 = graph()->NewNode(common()->IfFalse(), branch0);
   Node* efalse0 = effect;
@@ -5641,8 +5661,8 @@ void SimplifiedLowering::DoJSToNumberOrNumericTruncatesToWord32(
 
     Node* if_true1 = graph()->NewNode(common()->IfTrue(), branch1);
     Node* etrue1 = efalse0;
-    Node* vtrue1 =
-        graph()->NewNode(simplified()->ChangeTaggedSignedToInt32(), vfalse0);
+    Node* vtrue1 = graph()->NewNode(simplified()->ChangeTaggedSignedToInt32(),
+                                    vfalse0, if_true1);
 
     Node* if_false1 = graph()->NewNode(common()->IfFalse(), branch1);
     Node* efalse1 = efalse0;

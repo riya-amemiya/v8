@@ -174,10 +174,9 @@
   # b/434224293
   'intl402/DateTimeFormat/prototype/formatToParts/compare-to-temporal-lunisolar': [FAIL],
 
-  # https://crbug.com/494306044
-  'intl402/Temporal/ZonedDateTime/prototype/equals/equal-time-zones-matching-offsets': [FAIL],
-  'intl402/Temporal/ZonedDateTime/prototype/since/equal-time-zones-matching-durations': [FAIL],
-  'intl402/Temporal/ZonedDateTime/prototype/until/equal-time-zones-matching-durations': [FAIL],
+  # https://crbug.com/594760142 - TZDB 2026d+ split CST6CDT/EST5EDT/MST7MDT/PST8PDT
+  # into primary zones, but upstream test262 links.js still expects them as links.
+  'intl402/Temporal/ZonedDateTime/links': [FAIL],
 
   # End Temporal test expectations
 
@@ -268,12 +267,6 @@
 
   # https://crbug.com/414844450
   'intl402/DurationFormat/prototype/format/digital-style-with-hours-display-auto-with-zero-hour': [FAIL],
-
-  # https://crbug.com/459087297
-  'intl402/DateTimeFormat/constructor-options-calendar-islamic-fallback': [FAIL],
-
-  # https://crbug.com/461580669
-  'intl402/Intl/supportedValuesOf/calendars-required-by-intl-era-monthcode': [FAIL],
 
   # https://crbug.com/475214795
   'intl402/DateTimeFormat/timezone-legacy-non-iana': [FAIL],
@@ -626,14 +619,6 @@
 ####
 # Roll-watcher patch
 [ALWAYS, {
-  'intl402/DateTimeFormat/prototype/resolvedOptions/hourCycle-default': [SKIP],
-}],
-# End roll-watcher patch
-####
-
-####
-# Roll-watcher patch
-[ALWAYS, {
   'language/expressions/assignment/target-super-computed-reference': [SKIP],
 }],
 # End roll-watcher patch
@@ -647,16 +632,6 @@
 }],
 # End roll-watcher patch
 ####
-
-####
-# Roll-watcher patch
-[ALWAYS, {
-  # https://github.com/tc39/test262/pull/4146
-  'intl402/DateTimeFormat/offset-timezone-no-unicode-minus-sign': [SKIP],
-}],
-# End roll-watcher patch
-####
-
 
 ####
 # Roll-watcher patch
@@ -760,8 +735,6 @@
 ####
 # Roll-watcher patch
 [ALWAYS, {
-  'intl402/String/prototype/toLocaleLowerCase/validates-all-locale-identifiers': [SKIP],
-  'intl402/String/prototype/toLocaleUpperCase/validates-all-locale-identifiers': [SKIP],
   'staging/sm/DataView/get-set-index-range': [SKIP],
   'staging/sm/Math/acosh-exact': [SKIP],
   'staging/sm/Math/atanh-exact': [SKIP],

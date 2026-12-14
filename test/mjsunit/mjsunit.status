@@ -156,6 +156,14 @@
   # CRASH. See unittests.status for details (v8:13945).
   'verify-check-false': [FAIL, NO_VARIANTS, ['official_build', CRASH]],
   'verify-assert-false': [NO_VARIANTS, ['mode == release and dcheck_always_on == False', PASS], ['mode == debug', FAIL]],
+  # Verify d8 enforces Intel CET shadow stack with --force-cet-shadow-stack
+  # and fails on non-CET configurations.
+  'verify-cet-shadow-stack': [
+      NO_VARIANTS,
+      ['cet_shadow_stack_enabled', PASS],
+      ['not cet_shadow_stack_enabled', FAIL],
+      ['not cet_shadow_stack_enabled and official_build', CRASH],
+  ],
   # --hole-fuzzing is only available on Linux.
   'compiler/constant-field-hole-crash': [FAIL, NO_VARIANTS, ['official_build', CRASH], ['system != linux', SKIP]],
   'maglev/constant-field-hole-crash': [FAIL, NO_VARIANTS, ['official_build', CRASH], ['system != linux', SKIP]],
@@ -888,6 +896,9 @@
   'sandbox/regress/regress-585680021': [SKIP],
   'sandbox/regress/regress-590962346': [SKIP],
   'sandbox/regress/regress-591991751': [SKIP],
+  'sandbox/regress/regress-593281436': [SKIP],
+  'sandbox/regress/regress-593961016': [SKIP],
+  'sandbox/regress/regress-594076759': [SKIP],
   'sandbox/regress-537948358': [SKIP],
   'sandbox/regress-558640961': [SKIP],
   'sandbox/wasm-inlining-sigcheck': [SKIP],
@@ -947,6 +958,24 @@
   'sandbox/wasm-interpreter-reentrant-throw-overlap': [SKIP],
 }],  # not has_wasm_interpreter
 
+['has_wasm_interpreter and variant == jitless', {
+  # Opt modern EH tests into DrumBrake without changing the default-off gate.
+  'regress/wasm/regress-14689': ['--drumbrake-exnref'],
+  'regress/wasm/regress-1502837': ['--drumbrake-exnref'],
+  'regress/wasm/regress-1507743': ['--drumbrake-exnref'],
+  'regress/wasm/regress-336214779': ['--drumbrake-exnref'],
+  'regress/wasm/regress-372261626': ['--drumbrake-exnref'],
+  'regress/wasm/regress-377620832': ['--drumbrake-exnref'],
+  'regress/wasm/regress-410295354': ['--drumbrake-exnref'],
+  'regress/wasm/regress-563427048': ['--drumbrake-exnref'],
+  'wasm/exnref*': ['--drumbrake-exnref'],
+  'wasm/gc-casts-exnref': ['--drumbrake-exnref'],
+  'wasm/js-wrapper-typechecks': ['--drumbrake-exnref'],
+  'wasm/mixed-eh-invalid': ['--drumbrake-exnref'],
+  'wasm/turboshaft/regress-crbug-533179188': ['--drumbrake-exnref'],
+  'wasm/wasm-inlining-catch-unreachable': ['--drumbrake-exnref'],
+}],
+
 ['variant == jitless', {
   # Skip tests that require Wasm experimental features not supported by the
   # Wasm interpreter, or that explicitly require compilation.
@@ -994,24 +1023,12 @@
   'regress/wasm/regress-516102113': [SKIP],
   'regress/wasm/regress-518131466': [SKIP],
 
-  # exnref
-  'regress/wasm/regress-14689': [SKIP],
-  'regress/wasm/regress-1502837': [SKIP],
-  'regress/wasm/regress-1507743': [SKIP],
-  'regress/wasm/regress-336214779': [SKIP],
-  'regress/wasm/regress-372261626': [SKIP],
-  'regress/wasm/regress-377620832': [SKIP],
-  'regress/wasm/regress-410295354': [SKIP],
+  # Modern EH tests that also require unsupported Wasm features.
   'regress/wasm/regress-434008619': [SKIP],
-  'regress/wasm/regress-563427048': [SKIP],
-  'wasm/exnref*': [SKIP],
-  'wasm/gc-casts-exnref': [SKIP],
   'wasm/gc-casts-invalid': [SKIP],
-  'wasm/js-wrapper-typechecks': [SKIP],
+
+  # Requires wide arithmetic, implicitly enabled by --wasm-staging.
   'wasm/legacy-eh-new-features-invalid': [SKIP],
-  'wasm/mixed-eh-invalid': [SKIP],
-  'wasm/turboshaft/regress-crbug-533179188': [SKIP],
-  'wasm/wasm-inlining-catch-unreachable': [SKIP],
 
   #--wasm-ref-cast-nop
   'wasm/gc-experiments': [SKIP],
@@ -1174,6 +1191,7 @@
   'regress/wasm/regress-577318609': [SKIP],
   'regress/wasm/regress-579967867': [SKIP],
   'regress/wasm/regress-579967882': [SKIP],
+  'sandbox/regress/regress-594076759': [SKIP],
   'wasm/shared-everything/*': [SKIP],
   'wasm/subtyping-invalid': [SKIP],
 
@@ -1249,7 +1267,7 @@
   'regress/wasm/regress-513063392': [SKIP],
   'regress/wasm/regress-525437482': [SKIP],
   'regress/wasm/regress-561662099': [SKIP],
-  'regress/wasm/regress-563427048*': [SKIP],
+  'regress/wasm/regress-563427048-*': [SKIP],
   'regress/wasm/regress-567171844': [SKIP],
   'regress/wasm/regress-571812798': [SKIP],
   'regress/wasm/regress-572399718': [SKIP],
@@ -1278,6 +1296,7 @@
   # --wasm-wide-arithmetic
   'regress/wasm/regress-515525741': [SKIP],
   'regress/wasm/regress-516102112-1': [SKIP],
+  'regress/wasm/regress-524854780': [SKIP],
   'regress/wasm/regress-simd-520944504': [SKIP],
   'wasm/wide-add': [SKIP],
   'wasm/wide-arithmetic': [SKIP],
@@ -1336,9 +1355,6 @@
   # TODO(paolosev): Support Wasm to JS calls to JSApiObjects.
   'wasm/ffi': [SKIP],
 
-  # Interpreter subtype checks do not support this ref.test/ref.cast case yet.
-  'regress/wasm/regress-13826': [SKIP],
-
   # Disables the trap handler required by the interpreter on x64.
   'regress/wasm/regress-535659723': [SKIP],
 
@@ -1388,7 +1404,7 @@
   'regress/wasm/regress-590583446': [SKIP],
   'wasm/esm/module-import-source-jitless': [SKIP],
 
- }],  # has_wasm_interpreter and variant == jitless
+ }],  # variant == jitless
 
 ['has_wasm_interpreter and variant == jitless and arch == arm64', {
 
@@ -2162,6 +2178,7 @@
   'maglev/regress-590928508': [SKIP],
   'sandbox/regress/regress-575053489': [SKIP],
   'sandbox/regress/regress-585341230': [SKIP],
+  'sandbox/regress/regress-594607650': [SKIP],
   'turboshaft/regress-539984773': [SKIP],
   'turboshaft/regress-587014652': [SKIP],
 
@@ -2336,9 +2353,6 @@
   # Fails due to CWD changes in arguments processing.
   'd8/cwd/working_dir': [SKIP],
 
-  # https://crbug.com/556584687
-  'turboshaft/regress-508265328-*': [SKIP],
-
   # https://crbug.com/564743658
   # Flag implications override the flag setting in the test.
   'wasm/multiple-code-spaces': [SKIP],
@@ -2378,6 +2392,7 @@
 
   # Tests using a shared heap are inherently non-deterministic.
   'shared-memory/*': [SKIP],
+  'sandbox/regress/regress-594076759': [SKIP],
   'wasm/shared-everything/post-message': [SKIP],
   'wasm/shared-everything/spin-lock': [SKIP],
   'wasm/shared-everything/wait-queue': [SKIP],
@@ -2923,6 +2938,7 @@
 
 ##############################################################################
 ['no_simd_hardware == True', {
+  'wasm/deopt/deopt-dead-locals-s128': [SKIP],
   'wasm/deopt/deopt-many-params-many-locals-s128': [SKIP],
   'wasm/deopt/deopt-non-inlined-target': [SKIP],
   'wasm/deopt/deopt-untagged-parameters-s128': [SKIP],
@@ -3016,6 +3032,7 @@
   'regress/wasm/regress-570433240': [SKIP],
   'regress/wasm/regress-570433264': [SKIP],
   'regress/wasm/regress-577267579': [SKIP],
+  'regress/wasm/regress-594650882': [SKIP],
   'regress/wasm/regress-crbug-1338980': [SKIP],
   'regress/wasm/regress-crbug-1355070': [SKIP],
   'regress/wasm/regress-crbug-1356718': [SKIP],
@@ -3881,6 +3898,8 @@
 ['arch != x64 or simulator_run', {
   # --wasm-revectorize is a read-only false flag when
   # V8_ENABLE_WASM_SIMD256_REVEC is not defined.
+  'regress/wasm/regress-594650882': [SKIP],
+  'regress/wasm/regress-595635730': [SKIP],
   'regress/wasm/regress-simd-458024245': [SKIP],
   'regress/wasm/regress-simd-518058891': [SKIP],
   'regress/wasm/regress-simd-526303929': [SKIP],

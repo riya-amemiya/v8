@@ -43,6 +43,7 @@
 #include "experimental/redline/commands/selftest_checker.h"
 #include "experimental/redline/commands/selftest_modules.h"
 #include "experimental/redline/commands/selftest_selection.h"
+#include "experimental/redline/commands/selftest_self_diff.h"
 #include "experimental/redline/commands/selftest_v8_wasm_gen.h"
 #include "experimental/redline/commands/selftest_wasm_builtins.h"
 #include "experimental/redline/commands/selftest_wasm_control.h"
@@ -1192,31 +1193,54 @@ void RunCoverageCounterChecks(Checker* checker) {
                      weights->Of(85), weights->Of(91), weights->Of(101),
                      weights->Of(103), weights->Of(124)));
     // A focus on code edges 40 to 60. The focus edges, the target edges and
-    // the buckets of the targets are in the focus. Optimized code features are
-    // excluded by default and included when optimized_in_focus is true.
+    // the buckets of the targets are in the focus. Non-target optimized code
+    // features stay outside corpus admission. Without a focus or an optimized
+    // code region, FeatureWeights does not filter admission.
     std::unique_ptr<FeatureWeights> focused = FeatureWeights::Build(
         *map, params, {{5, 1.0}}, FeatureWeights::EdgeRanges{{40, 60}});
-    FeatureWeights::Params opt_params = params;
-    opt_params.optimized_in_focus = true;
-    std::unique_ptr<FeatureWeights> focused_opt = FeatureWeights::Build(
-        *map, opt_params, {{5, 1.0}}, FeatureWeights::EdgeRanges{{40, 60}});
-    std::unique_ptr<FeatureWeights> weights_opt =
-        FeatureWeights::Build(*map, opt_params, {{5, 1.0}, {50, 0.3}});
+    bool no_opt_ok = false;
+    std::string no_opt_err;
+    std::unique_ptr<CoverageMap> no_opt_map =
+        CoverageMap::Create(9998, &no_opt_err);
+    if (no_opt_map != nullptr) {
+      int no_opt_fd = shm_open(no_opt_map->shm_name().c_str(), O_RDWR, 0);
+      void* no_opt_mem = no_opt_fd < 0 ? MAP_FAILED
+                                       : mmap(nullptr, CoverageMap::kShmSize,
+                                              PROT_READ | PROT_WRITE,
+                                              MAP_SHARED, no_opt_fd, 0);
+      if (no_opt_fd >= 0) {
+        close(no_opt_fd);
+      }
+      if (no_opt_mem != MAP_FAILED) {
+        cov::Header no_opt_hdr = header;
+        no_opt_hdr.num_edges = 90;
+        no_opt_hdr.num_regions = 2;
+        memcpy(no_opt_mem, &no_opt_hdr, sizeof(no_opt_hdr));
+        if (no_opt_map->FinishInitialization(&no_opt_err)) {
+          std::unique_ptr<FeatureWeights> no_opt_weights =
+              FeatureWeights::Build(*no_opt_map, params, {{5, 1.0}});
+          no_opt_ok = !no_opt_weights->has_focus() &&
+                      !no_opt_weights->filters_admission() &&
+                      no_opt_weights->InFocus(10);
+        }
+        munmap(no_opt_mem, CoverageMap::kShmSize);
+      }
+    }
     checker->Check(
         "coverage counters: focus",
         focused->has_focus() && focused->filters_admission() &&
             focused->focus_edges() == 21 && focused->InFocus(40) &&
             focused->InFocus(60) && !focused->InFocus(61) &&
             focused->InFocus(5) && !focused->InFocus(95) &&
-            focused_opt->InFocus(95) && focused->InFocus(103) &&
-            !focused->InFocus(10) && !focused->InFocus(85) &&
-            near(focused->Of(10), 0.1) && near(focused->Of(50), 1.0) &&
-            near(focused->Of(85), 0.05) && near(focused->Of(5), 21.0) &&
-            !weights->has_focus() && weights->filters_admission() &&
-            weights->InFocus(10) && !weights->InFocus(95) &&
-            !weights_opt->filters_admission() && weights_opt->InFocus(95),
-        StringPrintf("focus edges %u, w(10) %g, w(85) %g",
-                     focused->focus_edges(), focused->Of(10), focused->Of(85)));
+            focused->InFocus(103) && !focused->InFocus(10) &&
+            !focused->InFocus(85) && near(focused->Of(10), 0.1) &&
+            near(focused->Of(50), 1.0) && near(focused->Of(85), 0.05) &&
+            near(focused->Of(5), 21.0) && !weights->has_focus() &&
+            weights->filters_admission() && weights->InFocus(10) &&
+            !weights->InFocus(95) && no_opt_ok,
+        StringPrintf("focus edges %u, w(10) %g, w(85) %g, no_opt %d (%s)",
+                     focused->focus_edges(), focused->Of(10), focused->Of(85),
+                     no_opt_ok, no_opt_err.c_str()));
     // Target features stay active in the rarity scheduler past rare_edge_limit.
     // Slow programs get less energy than fast ones, and partner picks favour
     // target programs in change-based fuzzing.
@@ -3873,7 +3897,17 @@ void RunRetentionChecks(Checker* checker) {
         config.opt_admit_workers_fraction == 0.25 && config.allow_no_dcheck &&
         dump.find("\"crash_rerun_timeout_factor\":3") != std::string::npos &&
         dump.find("\"opt_admit_workers_fraction\":0.25") != std::string::npos &&
+        dump.find("\"focus_optimized\"") == std::string::npos &&
         dump.find("\"allow_no_dcheck\":true") != std::string::npos;
+    const char* bad_focus_opt[] = {
+        "redline", "fuzz",
+        R"(--config={"coverage": {"focus_optimized": true}})"};
+    FuzzConfig bad_cfg;
+    std::string bad_error;
+    const bool focus_opt_rejected =
+        !FuzzConfig::Load(Flags::Parse(3, bad_focus_opt, 2), &bad_cfg,
+                          &bad_error, /*for_run=*/false) &&
+        bad_error.find("focus_optimized") != std::string::npos;
     const char* low[] = {
         "redline", "fuzz",
         R"(--config={"crash_rerun_timeout_factor": 0.5, "coverage": {"opt_admit_workers_fraction": 2}})"};
@@ -3885,12 +3919,13 @@ void RunRetentionChecks(Checker* checker) {
     checker->Check(
         "retention: crash rerun timeout factor and optcov admission load and "
         "dump",
-        ok && low_ok && clamped.crash_rerun_timeout_factor == 1.0 &&
+        ok && focus_opt_rejected && low_ok &&
+            clamped.crash_rerun_timeout_factor == 1.0 &&
             clamped.opt_admit_workers_fraction == 1.0 &&
             defaults.crash_rerun_timeout_factor == 2.0 &&
             defaults.opt_admit_workers_fraction == 0.0 &&
             !defaults.allow_no_dcheck,
-        error);
+        StringPrintf("%s | focus_opt: %s", error.c_str(), bad_error.c_str()));
   }
   {
     // The timeout of an instrumented run: `explore.timeout_factor` times
@@ -4316,7 +4351,6 @@ void RunImportAllFuzzPhaseCheck(Checker* checker) {
           "--seed=1",
           "--no-introspect",
           "--quiet",
-          "--no-save-corpus",
           "--no-component-stats",
           "--allow-no-dcheck",
           "--prelude=none",
@@ -4351,11 +4385,28 @@ void RunImportAllFuzzPhaseCheck(Checker* checker) {
           const uint64_t imp = fuzzer.stats().imports_added.load();
           const uint64_t cands = fuzzer.stats().candidates.load();
           const uint64_t added = fuzzer.stats().corpus_added.load();
-          ok = imp == 2 && cands >= 1 && added == imp;
-          detail = StringPrintf("imports=%llu cands=%llu corpus_added=%llu",
-                                static_cast<unsigned long long>(imp),
-                                static_cast<unsigned long long>(cands),
-                                static_cast<unsigned long long>(added));
+          const std::string corpus_dir = dir + "/out/corpus";
+          const std::vector<std::string> js_files =
+              ListFiles(corpus_dir, ".js");
+          const std::vector<std::string> tmp_files =
+              ListFiles(corpus_dir, ".tmp");
+          bool headers_ok =
+              js_files.size() == added && added >= 1 && tmp_files.empty();
+          for (const std::string& path : js_files) {
+            std::string content;
+            std::string read_err;
+            if (!ReadFileToString(path, &content, &read_err) ||
+                !content.starts_with("// redline corpus #")) {
+              headers_ok = false;
+            }
+          }
+          ok = imp == 2 && cands >= 1 && added == imp && headers_ok;
+          detail = StringPrintf(
+              "imports=%llu cands=%llu corpus_added=%llu files=%zu tmp=%zu",
+              static_cast<unsigned long long>(imp),
+              static_cast<unsigned long long>(cands),
+              static_cast<unsigned long long>(added), js_files.size(),
+              tmp_files.size());
         } else {
           detail = err.empty() ? "run failed" : err;
         }
@@ -6401,6 +6452,8 @@ void RunTestFlagChecks(Checker* checker) {
       !IsAllowedTestFlag("--js-float16") &&
       !IsAllowedTestFlag("--icu-data-file=x") &&
       !IsAllowedTestFlag("--sandbox-fuzzing") &&
+      !IsAllowedTestFlag("--sandbox-trap-fuzzing") &&
+      !IsAllowedTestFlag("--hole-fuzzing") &&
       !IsAllowedTestFlag("--no-allow-natives-syntax") &&
       !IsAllowedTestFlag("--noexpose-gc") && !IsAllowedTestFlag("--") &&
       !IsAllowedTestFlag("--single-threaded") && !IsAllowedTestFlag("--help") &&
@@ -7089,7 +7142,7 @@ void RunMaterialChecks(Checker* checker) {
              "// Flags: --harmony-shipping --js-staging "
              "--allow-natives-syntax\nvar flagged = 1;\n");
   write_file("/bank/test262/safe/a.js", "var t262_safe = 1;\n");
-  // 27 skipped entries (names, directories, size cap, flags, module, empty).
+  // 29 skipped entries (names, directories, size cap, flags, module, empty).
   write_file("/bank/d8-os.js", "var s = 1;\n");
   write_file("/bank/unicode-test.js", "var s = 1;\n");
   write_file("/bank/modules_a.js", "var s = 1;\n");
@@ -7112,6 +7165,9 @@ void RunMaterialChecks(Checker* checker) {
              "// Flags: --sandbox-testing\nvar s = 1;\n");
   write_file("/bank/flag_fuzzing.js",
              "// Flags: --sandbox-fuzzing\nvar s = 1;\n");
+  write_file("/bank/flag_sandbox_trap.js",
+             "// Flags: --sandbox-trap-fuzzing\nvar s = 1;\n");
+  write_file("/bank/flag_hole.js", "// Flags: --hole-fuzzing\nvar s = 1;\n");
   write_file("/bank/flag_trigger.js",
              "// Flags: --expose-trigger-failure\nvar s = 1;\n");
   write_file("/bank/flag_harmony.js",
@@ -7150,6 +7206,8 @@ void RunMaterialChecks(Checker* checker) {
                 dir + "/bank/too_big.js",
                 dir + "/bank/flag_sandbox.js",
                 dir + "/bank/flag_fuzzing.js",
+                dir + "/bank/flag_sandbox_trap.js",
+                dir + "/bank/flag_hole.js",
                 dir + "/bank/flag_trigger.js",
                 dir + "/bank/flag_harmony.js",
                 dir + "/bank/flag_js.js",
@@ -7181,8 +7239,8 @@ void RunMaterialChecks(Checker* checker) {
   ProgramPtr picked = bank.Pick(pick_rng);
   checker->Check(
       "material: MaterialBank applies filters, size cap, flags, and inlining",
-      files_ok && stats.scanned == 33 && stats.loaded == 5 &&
-          stats.skipped == 27 && stats.errors == 1 && bank.size() == 5 &&
+      files_ok && stats.scanned == 35 && stats.loaded == 5 &&
+          stats.skipped == 29 && stats.errors == 1 && bank.size() == 5 &&
           inlined_helper && loaded_safe_t262 && !loaded_early_t262 &&
           picked != nullptr,
       StringPrintf("scanned=%zu loaded=%zu skipped=%zu errors=%zu",
@@ -7593,6 +7651,7 @@ int RunSelftest(const Flags& flags) {
     RunSelectionChecks(&checker, testdata,
                        flags.GetBool("write-golden", false));
   }
+  RunSelfDiffChecks(&checker);
   RunWasmTypingBlockedResetCheck(&checker);
   if (flags.GetBool("offline", false)) {
     printf("selftest: %d passed, %d failed\n", checker.passed(),
@@ -8033,6 +8092,7 @@ int RunSelftest(const Flags& flags) {
   RunWasmControlExecutionChecks(&checker, runner.get());
   RunWasmJsDriveExecutionChecks(&checker, runner.get());
   RunV8WasmGenExecutionChecks(&checker, runner.get());
+  RunSelfDiffExecutionChecks(&checker, runner.get());
   runner.reset();
   RunCrashReproCheck(&checker, target, fuzzilli_target);
   RunCrashOnDemandCheck(&checker, target, fuzzilli_target);
@@ -8045,6 +8105,7 @@ int RunSelftest(const Flags& flags) {
   RunImportTimeoutTargetCheck(&checker, target);
   RunModulesExecutionChecks(&checker, target);
   RunReplayPreludeTargetCheck(&checker, target);
+  RunSelfDiffCommandChecks(&checker, target);
 
   printf("selftest: %d passed, %d failed\n", checker.passed(),
          checker.failed());

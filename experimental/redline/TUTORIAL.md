@@ -456,7 +456,8 @@ cat experimental/redline/presets/maglev.json
   "stages": {"mutate": {"focus_chain": 0.3}},
   "selection": {"seeds": {"strategy": "rarity"}, "partners": {"strategy": "rarity-partner"}, "mutators": {"strategy": "adaptive", "params": {"weights": {"JitCompound": 0.5}}},
     "generators": {"strategy": "adaptive", "params": {"weights": {
-      "JitOptimize": 8, "JitTricky": 4, "Deopt": 3, "LazyDeopt": 3, "OsrLoop": 3, "ElementsKind": 4, "ShapeChange": 3}}}}
+      "JitOptimize": 8, "JitTricky": 4, "Deopt": 3, "LazyDeopt": 3, "OsrLoop": 3, "ElementsKind": 4, "ShapeChange": 3}}}},
+  "tunables": {"prelude.on_demand": 1, "explore.timeout_factor": 1, "salvage.chance": 0}
 }
 ```
 
@@ -467,6 +468,7 @@ cat experimental/redline/presets/maglev.json
   `d8_trials` (`--d8-trials=PATH`) also draws the d8 trials of a trials file of ClusterFuzz, for example `tools/clusterfuzz/trials/clusterfuzz_trials_config.json`.
 - `stages.mutate.focus_chain` focuses that share of mutation chains on one function body.
 - `selection` sets the strategies. `weights` sets the base weight of the named mutators and generators. The other components keep their default weights.
+- `tunables` sets `prelude.on_demand` to 1 (only needed prelude statements), `explore.timeout_factor` to 1 (target timeout for probe runs) and `salvage.chance` to 0 (no exception salvage retries).
 
 `--preset=maglev` loads `presets/maglev.json`. `--preset=FILE.json` loads any file.
 
@@ -543,7 +545,7 @@ Write this file to `/tmp/redline-tutorial/typedarray.json`:
     "generators": {"strategy": "adaptive", "params": {"weights": {
       "TypedArrayDecl": 6, "TypedArrayOps": 8, "JitOptimize": 6, "Deopt": 2}}}
   },
-  "tunables": {"generators.TypedArrayOps.max_args": 3}
+  "tunables": {"prelude.on_demand": 1, "explore.timeout_factor": 1, "salvage.chance": 0, "generators.TypedArrayOps.max_args": 3}
 }
 ```
 
@@ -920,10 +922,12 @@ out/redline/redline selftest --offline
 ```text
 ...
 PASS  presets: typedarray.json loads
+PASS  presets: typedarray.json sets prelude.on_demand=1, explore.timeout_factor=1 and salvage.chance=0
 ...
 ```
 
 `selftest --offline` loads every file of the presets directory, as `fuzz --preset` does.
+It also checks that each built-in preset sets `prelude.on_demand` to 1, `explore.timeout_factor` to 1 and `salvage.chance` to 0.
 Then use the name of the preset:
 
 ```shell
@@ -932,6 +936,32 @@ out/redline/redline fuzz --d8=out/fuzzbuild/d8 --preset=typedarray --jobs=4 --ou
 
 A preset is the second layer. Thus, a `--config` file and the flags can still change it.
 If you want to share your preset with other V8 developers, read [CONTRIBUTE.md](CONTRIBUTE.md) before you upload it.
+
+### 7.11 Differential fuzzing (`redline selfdiff`)
+
+Run `redline selfdiff` on the corpus directory of a running `redline fuzz` session (for example, the Maglev session in [README.md](README.md)) to find differences between unoptimized and optimized runs:
+
+```shell
+out/redline/redline selfdiff --d8=out/fuzzbuild/d8 --preset=maglev \
+    --corpus=/tmp/redline-maglev/corpus --jobs=2 --duration=600 \
+    --out=/tmp/redline-selfdiff
+```
+
+Do not use the output directory of a `redline fuzz` session, because `redline selfdiff` starts a new `OUT/events.jsonl`.
+With `--duration=0`, `redline selfdiff` sweeps the current corpus files and exits.
+With `--duration` above 0, it watches `--corpus` for new or changed files and mutates pure programs between sweeps.
+Press Ctrl-C or send `SIGTERM` to stop cleanly and write the `end` event, as in section 7.6.
+`redline selfdiff` saves candidate differences to `/tmp/redline-selfdiff/selfdiff/diff_*.js` and writes events to `/tmp/redline-selfdiff/events.jsonl`.
+
+Check the saved candidates in plain `d8` processes:
+
+```shell
+python3 experimental/redline/tools/confirm_self_diff.py \
+    --d8=out/fuzzbuild/d8 --out=/tmp/redline-selfdiff --det=3
+```
+
+The script classifies each file and writes one line for each report to `/tmp/redline-selfdiff/selfdiff/confirmed.jsonl`.
+Add `--watch` to check files while `redline selfdiff` runs, and `--bisect` to find optimization flags that remove a `CONFIRMED_DIFF` report.
 
 ## 8. Fuzz WebAssembly
 

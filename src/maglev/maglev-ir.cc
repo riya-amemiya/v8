@@ -94,13 +94,12 @@ CONVERSION_NODE_LIST(ASSERT_IS_CONV)
 
 void ValueNode::AddDeoptUse() {
   DCHECK(!Is<VirtualObject>());
-  if (InlinedAllocation* alloc = TryCast<InlinedAllocation>()) {
-    // After escape analysis, any remaining InlinedAllocation has escaped and
+  if (Allocation* alloc = TryCast<Allocation>()) {
+    // After escape analysis, any remaining Allocation has escaped and
     // its VirtualObject is no longer used for deopt.
     if (!alloc->HasBeenAnalysed()) {
       alloc->object()->AddDeoptUse();
     }
-    alloc->AddNonEscapingUses(1);
     alloc->add_use();
   } else {
     add_use();
@@ -111,8 +110,7 @@ void VirtualObject::AddDeoptUse() {
   // Only called on initial VirtualObjects before escape analysis, which are
   // never mutated after creation and therefore cannot contain cycles.
   ForEachSlot([&](ValueNode* value, vobj::Field desc) -> bool {
-    if (InlinedAllocation* nested_allocation =
-            value->TryCast<InlinedAllocation>()) {
+    if (Allocation* nested_allocation = value->TryCast<Allocation>()) {
       DCHECK(!nested_allocation->HasBeenAnalysed());
       nested_allocation->object()->AddDeoptUse();
     } else if (!IsConstantNode(value->opcode()) &&
@@ -152,7 +150,6 @@ void NodeBase::CheckCanOverwriteWith(Opcode new_opcode,
   int old_input_count = input_count();
   int new_input_count = StaticInputCountForOpcode(new_opcode);
 
-  DCHECK_LE(new_input_count, old_input_count);
   DCHECK_IMPLIES(new_properties.can_lazy_deopt(),
                  old_properties.can_lazy_deopt());
   DCHECK_IMPLIES(new_properties.has_eager_deopt_info(),
@@ -162,6 +159,16 @@ void NodeBase::CheckCanOverwriteWith(Opcode new_opcode,
   DCHECK_IMPLIES(new_properties.can_throw(), old_properties.can_throw());
 
   if (old_input_count != new_input_count) {
+    // Allow growing inputs only when all prefix metadata is dropped and the
+    // new inputs fit within the originally allocated prefix bytes (e.g.,
+    // trading RegisterSnapshot space for a single base-allocation input).
+    size_t old_prefix_size = ExceptionHandlerInfoSize(old_properties) +
+                             RegisterSnapshotSize(old_properties) +
+                             EagerDeoptInfoSize(old_properties) +
+                             LazyDeoptInfoSize(old_properties) +
+                             old_input_count * sizeof(ValueNode*);
+    size_t new_prefix_size = new_input_count * sizeof(ValueNode*);
+    DCHECK_LE(new_prefix_size, old_prefix_size);
     DCHECK(!new_properties.can_lazy_deopt());
     DCHECK(!new_properties.has_eager_deopt_info());
     DCHECK(!new_properties.needs_register_snapshot());
@@ -201,6 +208,8 @@ std::ostream& operator<<(std::ostream& os, UseRepresentation repr) {
       return os << "HoleyFloat64";
     case UseRepresentation::kNonTruncated:
       return os << "NonTruncated";
+    case UseRepresentation::kAnyUntagged:
+      return os << "AnyUntagged";
   }
   UNREACHABLE();
 }
@@ -315,8 +324,8 @@ namespace {
 bool IsStoreToNonEscapedObject(const NodeBase* node) {
   if (CanBeStoreToNonEscapedObject(node->opcode())) {
     DCHECK_GT(node->input_count(), 0);
-    if (const InlinedAllocation* alloc =
-            node->input(0).node()->template TryCast<InlinedAllocation>()) {
+    if (const Allocation* alloc =
+            node->input(0).node()->template TryCast<Allocation>()) {
       return alloc->HasBeenAnalysed() && alloc->HasBeenElided();
     }
   }
@@ -359,14 +368,15 @@ void PrintResult(std::ostream& os, const ValueNode* node,
       os << "🪦";
     } else {
       os << ", " << node->use_count() << " uses";
-      if (const InlinedAllocation* alloc = node->TryCast<InlinedAllocation>()) {
-        os << " (" << alloc->non_escaping_use_count() << " non escaping uses)";
+      if (const Allocation* alloc = node->TryCast<Allocation>()) {
+        if (alloc->forced_escaping()) {
+          os << " (forced escaping)";
+        }
         if (alloc->HasBeenAnalysed() && alloc->HasBeenElided()) {
           os << " 🪦";
         }
       } else if (!node->is_used()) {
-        if (node->opcode() != Opcode::kAllocationBlock &&
-            node->properties().is_required_when_unused()) {
+        if (node->properties().is_required_when_unused()) {
           os << ", but required";
         } else {
           os << " 🪦";
@@ -801,38 +811,31 @@ Range GetStaticRangeFor(const NodeT* node) {
 }  // namespace
 
 NodeType ValueNode::GetStaticType(compiler::JSHeapBroker* broker) {
-  switch (properties().value_representation()) {
+  ValueRepresentation repr = properties().value_representation();
+  switch (repr) {
     case ValueRepresentation::kInt32:
     case ValueRepresentation::kUint32:
     case ValueRepresentation::kFloat64:
     case ValueRepresentation::kIntPtr:
-      return NodeType::kNumber;
-    case ValueRepresentation::kHoleyFloat64:
-      switch (opcode()) {
-        case Opcode::kHoleyFloat64Constant:
-          return Cast<HoleyFloat64Constant>()
-                         ->value()
-                         .is_undefined_or_hole_nan()
-                     ? NodeType::kUndefined
-                     : NodeType::kNumber;
-        case Opcode::kChangeInt32ToHoleyFloat64:
-        case Opcode::kChangeUint32ToHoleyFloat64:
-        case Opcode::kChangeFloat64ToHoleyFloat64:
-          return NodeType::kNumber;
-        case Opcode::kPhi: {
-          // Do not read Phi::type_ for HoleyFloat64 phis: type_ was computed
-          // while tagged and may exclude kSmi even though re-tagging can
-          // canonicalize to Smi.
-          Phi* phi = Cast<Phi>();
-          if (phi->is_unwrappable_single_input()) {
-            return IntersectType(NodeType::kNumberOrOddball,
-                                 phi->input_node(0)->GetStaticType(broker));
-          }
-          return NodeType::kNumberOrOddball;
+    case ValueRepresentation::kHoleyFloat64: {
+      NodeType type = NodeType::kNumber;
+      if (repr == ValueRepresentation::kHoleyFloat64) {
+        if (const HoleyFloat64Constant* cst = TryCast<HoleyFloat64Constant>()) {
+          return cst->value().is_undefined_or_hole_nan() ? NodeType::kUndefined
+                                                         : NodeType::kNumber;
         }
-        default:
-          return NodeType::kNumberOrOddball;
+        type = NodeType::kNumberOrOddball;
       }
+      if (is_conversion()) {
+        ValueNode* input = input_node(0)->UnwrapAliases();
+        if (!input->is_tagged()) {
+          return IntersectType(type, input->GetStaticType(broker));
+        }
+      } else if (IsAlias()) {
+        return IntersectType(type, UnwrapAliases()->GetStaticType(broker));
+      }
+      return type;
+    }
     case ValueRepresentation::kTagged:
       break;
     case ValueRepresentation::kNone:
@@ -925,17 +928,10 @@ Tribool ValueNode::IsHole(RootIndex hole_index) const {
     return UnwrapAliases()->IsHole(hole_index);
   }
   if (const Phi* phi = TryCast<Phi>()) {
-    if (!phi->is_loop_phi() && !phi->is_exception_phi()) {
-      bool can_be_the_hole = false;
-      for (ConstInput input : phi->inputs()) {
-        if (input.node()->IsHole(hole_index) != Tribool::kFalse) {
-          can_be_the_hole = true;
-          break;
-        }
-      }
-      if (!can_be_the_hole) {
-        return Tribool::kFalse;
-      }
+    // Holes are tagged and have NodeType::kOtherHeapObject.
+    if (!phi->is_tagged() ||
+        !NodeTypeCanBe(phi->type(), NodeType::kOtherHeapObject)) {
+      return Tribool::kFalse;
     }
   }
   return Tribool::kMaybe;
@@ -1122,11 +1118,6 @@ void StoreTaggedFieldNoWriteBarrier::VerifyInputs() const {
   // here.
 }
 
-void InlinedAllocation::VerifyInputs() const {
-  Base::VerifyInputs();
-  CheckInputIs(0, Opcode::kAllocationBlock);
-}
-
 void CallKnownJSFunction::VerifyInputs() const {
   Base::VerifyInputs();
 #if V8_ENABLE_WEBASSEMBLY
@@ -1159,14 +1150,6 @@ void InitializeFixedHoleyDoubleArrayElement::VerifyInputs() const {
   CHECK(value->Is<HoleyFloat64Constant>() || !value->MayBeHoleOrUndefinedNan());
 }
 
-AllocationBlock* InlinedAllocation::allocation_block() {
-  return AllocationBlockInput().node()->Cast<AllocationBlock>();
-}
-
-const AllocationBlock* InlinedAllocation::allocation_block() const {
-  return AllocationBlockInput().node()->Cast<AllocationBlock>();
-}
-
 StoreMap::StoreMap(uint64_t bitfield, compiler::MapRef map, Kind kind)
     : Base(bitfield | KindField::encode(kind) |
            MapInReadOnlySpaceField::encode(
@@ -1175,12 +1158,21 @@ StoreMap::StoreMap(uint64_t bitfield, compiler::MapRef map, Kind kind)
 
 bool StoreMap::NoWriteBarrier() const {
   if (MapInReadOnlySpaceField::decode(bitfield())) return true;
-  return kind() == Kind::kInlinedAllocation &&
-         ValueInput()
-                 .node()
-                 ->Cast<InlinedAllocation>()
-                 ->allocation_block()
-                 ->allocation_type() == AllocationType::kYoung;
+  if (kind() != Kind::kInlinedAllocation) return false;
+  const ValueNode* object = ValueInput().node();
+  switch (object->opcode()) {
+    case Opcode::kAllocation:
+      return object->Cast<Allocation>()->allocation_type() ==
+             AllocationType::kYoung;
+    case Opcode::kFoldedAllocation:
+      return object->Cast<FoldedAllocation>()->allocation_type() ==
+             AllocationType::kYoung;
+    case Opcode::kSubAllocation:
+      return object->Cast<SubAllocation>()->allocation_type() ==
+             AllocationType::kYoung;
+    default:
+      UNREACHABLE();
+  }
 }
 
 // ---
@@ -1427,6 +1419,7 @@ TURBOLEV_NON_VALUE_NODE_LIST(TURBOLEV_UNREACHABLE_NODE)
 
 TURBOLEV_UNREACHABLE_NODE(AssertRangeInt32)
 TURBOLEV_UNREACHABLE_NODE(AssertRangeFloat64)
+TURBOLEV_UNREACHABLE_NODE(Int32Modulus)
 
 #undef TURBOLEV_UNREACHABLE_NODE
 
@@ -5103,12 +5096,19 @@ void CreateShallowObjectLiteral::GenerateCode(MaglevAssembler* masm,
   masm->DefineExceptionHandlerAndLazyDeoptPoint(this);
 }
 
-void AllocationBlock::SetValueLocationConstraints() { DefineAsRegister(this); }
+void Allocation::SetValueLocationConstraints() { DefineAsRegister(this); }
 
-void AllocationBlock::GenerateCode(MaglevAssembler* masm,
-                                   const ProcessingState& state) {
-  __ Allocate(register_snapshot(), ToRegister(result()), size(),
-              allocation_type());
+void Allocation::GenerateCode(MaglevAssembler* masm,
+                              const ProcessingState& state) {
+  __ Allocate(register_snapshot(), ToRegister(result()), bump_size(),
+              reservation_size(), allocation_type());
+}
+
+void FoldedAllocation::SetValueLocationConstraints() { DefineAsRegister(this); }
+
+void FoldedAllocation::GenerateCode(MaglevAssembler* masm,
+                                    const ProcessingState& state) {
+  __ AllocateFolded(ToRegister(result()), bump_size(), allocation_type());
 }
 
 int CreateClosure::MaxCallStackArgs() const {
@@ -9264,6 +9264,27 @@ void TestUndetectable::GenerateCode(MaglevAssembler* masm,
   __ bind(&done);
 }
 
+void BranchIfTypeOf::SetValueLocationConstraints() {
+  UseRegister(ConditionInput());
+#ifdef V8_TARGET_ARCH_ARM
+  set_temporaries_needed(1);
+#endif
+}
+void BranchIfTypeOf::GenerateCode(MaglevAssembler* masm,
+                                  const ProcessingState& state) {
+#ifdef V8_TARGET_ARCH_ARM
+  // Arm32 needs one extra scratch register for TestTypeOf, so take a maglev
+  // temporary and allow it to be used as a macro assembler scratch register.
+  MaglevAssembler::TemporaryRegisterScope temps(masm);
+  temps.IncludeScratch(temps.Acquire());
+#endif
+  Register object = ToRegister(ConditionInput());
+  BasicBlock* next_block = state.next_block();
+  __ TestTypeOf(object, literal(), if_true()->label(), Label::kFar,
+                next_block == if_true(), if_false()->label(), Label::kFar,
+                next_block == if_false());
+}
+
 void BranchIfJSReceiver::SetValueLocationConstraints() {
   UseRegister(ConditionInput());
 }
@@ -9454,16 +9475,21 @@ void CreateClosure::PrintParams(std::ostream& os) const {
      << feedback_cell().object() << ")";
 }
 
-void AllocationBlock::PrintParams(std::ostream& os) const {
-  os << "(" << allocation_type() << ")";
-}
-
-void InlinedAllocation::PrintParams(std::ostream& os) const {
-  os << "(object";
+void Allocation::PrintParams(std::ostream& os) const {
+  os << "(" << allocation_type() << ", bump=" << bump_size()
+     << ", reserved=" << reservation_size();
   if (object()->has_static_map()) {
-    os << " " << *object()->map()->object();
+    os << ", " << *object()->map()->object();
   }
   os << ")";
+}
+
+void FoldedAllocation::PrintParams(std::ostream& os) const {
+  os << "(" << allocation_type() << ", bump=" << bump_size() << ")";
+}
+
+void SubAllocation::PrintParams(std::ostream& os) const {
+  os << "(" << allocation_type() << ", offset=" << offset() << ")";
 }
 
 void VirtualObject::PrintParams(std::ostream& os) const {
@@ -9924,6 +9950,10 @@ void Throw::PrintParams(std::ostream& os) const {
 
 void BranchIfRootConstant::PrintParams(std::ostream& os) const {
   os << "(" << RootsTable::name(root_index()) << ")";
+}
+
+void BranchIfTypeOf::PrintParams(std::ostream& os) const {
+  os << "(" << literal() << ")";
 }
 
 void BranchIfFloat64Compare::PrintParams(std::ostream& os) const {

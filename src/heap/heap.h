@@ -58,6 +58,7 @@
 #include "src/sandbox/external-pointer-table.h"
 #include "src/sandbox/js-dispatch-table.h"
 #include "src/sandbox/trusted-pointer-table.h"
+#include "src/tasks/cancelable-task.h"
 #include "src/utils/allocation.h"
 #include "testing/gtest/include/gtest/gtest_prod.h"  // nogncheck
 
@@ -565,6 +566,7 @@ class Heap final {
   }
 
   bool IsGCWithMainThreadStack() const;
+  V8_EXPORT_PRIVATE bool CanCollectCppHeapWithStack() const;
 
   // This method is only safe to use in a safepoint.
   V8_EXPORT_PRIVATE bool IsGCWithStack() const;
@@ -1203,6 +1205,17 @@ class Heap final {
   // Registers an external string.
   inline void RegisterExternalString(Tagged<String> string);
 
+  // Accounts the payload of an external string's resource.
+  void IncrementExternalStringBytes(size_t bytes) {
+    external_string_bytes_ += bytes;
+  }
+
+  // Unaccounts the payload of an external string's resource.
+  void DecrementExternalStringBytes(size_t bytes) {
+    DCHECK_GE(external_string_bytes_, bytes);
+    external_string_bytes_ -= bytes;
+  }
+
   // ===========================================================================
   // Methods checking/returning the space of a given object/address. ===========
   // ===========================================================================
@@ -1286,8 +1299,6 @@ class Heap final {
   // GC statistics. ============================================================
   // ===========================================================================
 
-  // Returns the maximum amount of memory reserved for the heap.
-  V8_EXPORT_PRIVATE size_t MaxReserved() const;
   size_t MaxSemiSpaceSize() { return max_semi_space_size_; }
   size_t InitialSemiSpaceSize() { return initial_semispace_size_; }
   V8_EXPORT_PRIVATE size_t MaxOldGenerationSize();
@@ -1467,7 +1478,7 @@ class Heap final {
   V8_EXPORT_PRIVATE size_t OldGenerationAllocationLimitForTesting() const;
   V8_EXPORT_PRIVATE size_t GlobalAllocationLimitForTesting() const;
 
-  V8_EXPORT_PRIVATE size_t GetExternalStrinBytesForTesting() const;
+  V8_EXPORT_PRIVATE uint64_t GetExternalStringBytesForTesting() const;
 
   // We allow incremental marking to overshoot the V8 and global allocation
   // limit for performance reasons. If the overshoot is too large then we are
@@ -1722,14 +1733,11 @@ class Heap final {
     void UpdateReferences(
         Heap::ExternalStringTableUpdaterCallback updater_func);
 
-    size_t GetBytes() const { return bytes_; }
-
    private:
     void Verify();
 
     Heap* const heap_;
 
-    size_t bytes_{0};
     std::vector<TaggedBase> old_strings_;
     // Used to protect access with --shared-string-table.
     base::Mutex mutex_;
@@ -1855,7 +1863,7 @@ class Heap final {
 
   void CompleteArrayBufferSweeping();
 
-  bool InvokeNearHeapLimitCallback();
+  V8_EXPORT_PRIVATE bool InvokeNearHeapLimitCallback();
 
   void InvokeIncrementalMarkingPrologueCallbacks();
   void InvokeIncrementalMarkingEpilogueCallbacks();
@@ -1958,6 +1966,11 @@ class Heap final {
 
   std::pair<IncrementalMarkingLimit, const char*>
   IncrementalMarkingLimitReached();
+
+  // Checks whether an atomic major GC should be triggered because the old
+  // generation or global allocation limit was reached (used when incremental
+  // marking is disabled).
+  bool ShouldTriggerAtomicMajorGCOnAllocationLimit();
 
   bool ShouldStressCompaction() const;
 
@@ -2149,8 +2162,17 @@ class Heap final {
   // This is tracked when specifying --fuzzer-gc-analysis.
   std::atomic<double> max_marking_limit_reached_ = 0.0;
 
+  class StacklessMajorGCTask;
+
+  void ScheduleStacklessMajorGCTaskIfNeeded(GCFlags gc_flags);
+  void CancelStacklessMajorGCTaskIfScheduled();
+
   // How many mark-sweep collections happened.
   uint32_t ms_count_ = 0;
+
+  CancelableTaskManager::Id stackless_major_gc_task_id_ =
+      CancelableTaskManager::kInvalidTaskId;
+  GCFlags deferred_stackless_gc_flags_ = GCFlag::kNoFlags;
 
   // How many gc happened.
   GCEpoch gc_count_ = kInitialGCEpoch;
@@ -2306,6 +2328,8 @@ class Heap final {
       GarbageCollector::SCAVENGER;
 
   ExternalStringTable external_string_table_;
+  // Total payload size of all external string resources.
+  uint64_t external_string_bytes_ = 0;
 
   const AllocationType allocation_type_for_in_place_internalizable_strings_;
 
@@ -2423,7 +2447,7 @@ class Heap final {
   friend class NormalPage;
   friend class ObjectStatsCollector;
   friend class PagedSpaceAllocatorPolicy;
-  friend class PagedSpaceBase;
+  friend class PagedSpace;
   friend class PauseAllocationObserversScope;
   friend class ReadOnlyRoots;
   friend class DisableConservativeStackScanningScopeForTesting;
@@ -2528,6 +2552,7 @@ using TraceRingBuffer = char[Heap::kTraceRingBufferSize + 1];
   V(ByteSize, memory_allocator_capacity)    \
   V(ByteSize, malloced_memory)              \
   V(ByteSize, malloced_peak_memory)         \
+  V(ByteSize, max_old_generation_size)      \
   V(size_t, isolate_count)                  \
   V(size_t, native_context_count)           \
   V(size_t, last_os_error)                  \

@@ -35,6 +35,13 @@ enum class V8_NODISCARD EnsureTypeResult {
   kTypeUpdated,
   kContradiction
 };
+// Result of KnownNodeAspects::CheckType. kEmpty means the node's known type is
+// NodeType::kNone (unreachable code) and the caller must abort.
+enum class V8_NODISCARD CheckTypeResult {
+  kTrue,
+  kFalse,
+  kEmpty,
+};
 using UpdateTypeOnContradiction =
     base::StrongAlias<struct UpdateTypeOnContradictionTag, bool>;
 
@@ -191,6 +198,7 @@ class NodeInfo {
           return holey_float64();
         case UseRepresentation::kUint32:
         case UseRepresentation::kNonTruncated:
+        case UseRepresentation::kAnyUntagged:
           UNREACHABLE();
       }
       UNREACHABLE();
@@ -531,21 +539,29 @@ class KnownNodeAspects {
     return {};
   }
 
-  V8_NODISCARD bool CheckType(compiler::JSHeapBroker* broker, ValueNode* node,
-                              NodeType type,
-                              NodeType* current_type = nullptr) const {
-    if (!current_type && node->StaticTypeIs(broker, type)) return true;
+  CheckTypeResult CheckType(compiler::JSHeapBroker* broker, ValueNode* node,
+                            NodeType type,
+                            NodeType* current_type = nullptr) const {
     NodeType known_type = GetTypeUnchecked(broker, node);
     if (current_type) *current_type = known_type;
-    return NodeTypeIs(known_type, type);
+    if (IsEmptyNodeType(known_type)) return CheckTypeResult::kEmpty;
+    return NodeTypeIs(known_type, type, NodeTypeIsVariant::kDefault)
+               ? CheckTypeResult::kTrue
+               : CheckTypeResult::kFalse;
   }
 
+  // Returns the first matching type in {types}, NodeType::kUnknown if none
+  // match, or NodeType::kNone if the node's known type is empty (caller must
+  // abort).
   V8_NODISCARD NodeType
   CheckTypes(compiler::JSHeapBroker* broker, ValueNode* node,
              std::initializer_list<NodeType> types) const {
     NodeType known_type = GetTypeUnchecked(broker, node);
+    if (IsEmptyNodeType(known_type)) return NodeType::kNone;
     for (NodeType type : types) {
-      if (NodeTypeIs(known_type, type)) return type;
+      if (NodeTypeIs(known_type, type, NodeTypeIsVariant::kDefault)) {
+        return type;
+      }
     }
     return NodeType::kUnknown;
   }
@@ -996,13 +1012,15 @@ class KnownNodeAspects {
                             ValueNode* node) const {
     // We first check the KnownNodeAspects in order to return the most precise
     // type possible.
+    NodeType static_type = node->GetStaticType(broker);
+    DCHECK(NodeTypeIs(static_type, GetCanonical(node)->GetStaticType(broker)));
     const NodeInfo* info = TryGetInfoFor(node);
     if (info == nullptr) {
       // If this node has no NodeInfo (or not known type in its NodeInfo), we
       // fall back to its static type.
-      return node->GetStaticType(broker);
+      return static_type;
     }
-    return IntersectType(info->type(), node->GetStaticType(broker));
+    return IntersectType(info->type(), static_type);
   }
 
   KNAPool* pool_;

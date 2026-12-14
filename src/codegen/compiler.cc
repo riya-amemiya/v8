@@ -1037,21 +1037,26 @@ bool CompileTurbofan_NotConcurrent(Isolate* isolate,
   }
 
   // Success!
-  job->RecordCompilationStats(ConcurrencyMode::kSynchronous, isolate);
-  DCHECK(!isolate->has_exception());
-  if (V8_LIKELY(!compilation_info->discard_result_for_testing())) {
-    if (job->compilation_info()->is_osr()) {
-      OptimizedOSRCodeCache::Insert(
-          isolate, *compilation_info->closure(), compilation_info->osr_offset(),
-          *compilation_info->code(),
-          compilation_info->function_context_specializing());
-    } else {
-      if (!compilation_info->function_context_specializing()) {
-        compilation_info->shared_info()
-            ->set_function_context_independent_compiled(true);
+  {
+    // Disallow GC until the finalized code is installed so a GC cannot
+    // deoptimize and clear it before linking into JSDispatchTable or OSR cache.
+    DisallowGarbageCollection no_gc;
+    job->RecordCompilationStats(ConcurrencyMode::kSynchronous, isolate);
+    DCHECK(!isolate->has_exception());
+    if (V8_LIKELY(!compilation_info->discard_result_for_testing())) {
+      if (job->compilation_info()->is_osr()) {
+        OptimizedOSRCodeCache::Insert(
+            isolate, *compilation_info->closure(),
+            compilation_info->osr_offset(), *compilation_info->code(),
+            compilation_info->function_context_specializing());
+      } else {
+        if (!compilation_info->function_context_specializing()) {
+          compilation_info->shared_info()
+              ->set_function_context_independent_compiled(true);
+        }
+        compilation_info->closure()->UpdateOptimizedCode(
+            isolate, *compilation_info->code());
       }
-      compilation_info->closure()->UpdateOptimizedCode(
-          isolate, *compilation_info->code());
     }
   }
   job->RecordFunctionCompilation(LogEventListener::CodeTag::kFunction, isolate);
@@ -2132,9 +2137,13 @@ class ConstantPoolPointerForwarder {
     kMissingOwnScopeInfo,
   };
 
-  explicit ConstantPoolPointerForwarder(LocalHeap* local_heap,
-                                        DirectHandle<Script> old_script)
-      : local_heap_(local_heap), old_script_(old_script) {}
+  explicit ConstantPoolPointerForwarder(
+      LocalHeap* local_heap, DirectHandle<Script> old_script,
+      std::vector<BackgroundMergeTask::PendingScopeReuse>*
+          pending_scope_reuses = nullptr)
+      : local_heap_(local_heap),
+        old_script_(old_script),
+        pending_scope_reuses_(pending_scope_reuses) {}
 
   void AddBytecodeArray(Tagged<BytecodeArray> bytecode_array) {
     CHECK(IsBytecodeArray(bytecode_array));
@@ -2226,17 +2235,44 @@ class ConstantPoolPointerForwarder {
            !scope_infos_to_update_.empty();
   }
 
+  static void ReuseScopeInfoForMerge(Tagged<Script> old_script,
+                                     Tagged<SharedFunctionInfo> sfi,
+                                     Tagged<ScopeInfo> canonical) {
+    // Only backfill unset sentinel/undefined name slots when no live cached SFI
+    // owns `canonical` (e.g. leaked via a child SFI's outer_scope_info from an
+    // aborted parallel compile). If a live cached SFI already owns `canonical`,
+    // mutating `FunctionName` would desync its `function_map_index` when `sfi`
+    // is discarded or `CopyFrom` is skipped.
+    Tagged<MaybeObject> old_slot =
+        old_script->infos()->get(sfi->function_literal_id(kRelaxedLoad));
+    Tagged<HeapObject> old_obj;
+    bool old_sfi_owns_scope = old_slot.GetHeapObjectIfWeak(&old_obj) &&
+                              Cast<SharedFunctionInfo>(old_obj)->HasScopeInfo();
+    sfi->ReuseScopeInfo(
+        canonical, SharedFunctionInfo::BackfillUnsetNames{!old_sfi_owns_scope});
+  }
+
   // Find an own scope info for the sfi based on the UniqueIdInScript that the
   // own scope info would have. This works even if the SFI doesn't yet have a
   // scope info attached by computing UniqueIdInScript from the SFI position.
-  //
-  // This should only directly be used for SFIs that already existed on the
-  // script. Their outer scope info will already be correct.
   bool InstallOwnScopeInfo(Tagged<SharedFunctionInfo> sfi) {
     auto it = scope_infos_to_update_.find(sfi->UniqueIdInScript());
     if (it == scope_infos_to_update_.end()) return false;
-    if (sfi->scope_info() != *it->second) {
-      sfi->SetScopeInfo(*it->second);
+    Tagged<ScopeInfo> canonical = *it->second;
+    if (sfi->scope_info() != canonical) {
+      if (sfi->HasScopeInfo()) {
+        VerifyScopeInfo(sfi->scope_info(), canonical);
+      }
+      if (pending_scope_reuses_ != nullptr) {
+        // Defer own-ScopeInfo reuse to foreground `no_gc` so a new_script SFI
+        // does not share a live cached ScopeInfo across safepoints where
+        // concurrent `v8::Function::SetName` could desync `function_map_index`.
+        pending_scope_reuses_->push_back(
+            {local_heap_->NewPersistentHandle(sfi),
+             local_heap_->NewPersistentHandle(canonical)});
+      } else {
+        ReuseScopeInfoForMerge(*old_script_, sfi, canonical);
+      }
     }
     return true;
   }
@@ -2422,6 +2458,7 @@ class ConstantPoolPointerForwarder {
 
   LocalHeap* local_heap_;
   DirectHandle<Script> old_script_;
+  std::vector<BackgroundMergeTask::PendingScopeReuse>* pending_scope_reuses_;
   std::vector<IndirectHandle<BytecodeArray>> bytecode_arrays_to_update_;
 
   // Indicates whether we have any shared function info to forward.
@@ -2605,7 +2642,8 @@ void BackgroundMergeTask::BeginMergeInBackground(
   local_heap->AttachPersistentHandles(std::move(persistent_handles_));
   LocalHandleScope handle_scope(local_heap);
   DirectHandle<Script> old_script = cached_script_.ToHandleChecked();
-  ConstantPoolPointerForwarder forwarder(local_heap, old_script);
+  ConstantPoolPointerForwarder forwarder(local_heap, old_script,
+                                         &pending_scope_reuses_);
   std::vector<std::pair<uint32_t, IndirectHandle<ScopeInfo>>> new_scope_infos;
 
   MERGE_MODEL_STEP_WITH_SAFEPOINT(BG_INIT_TOPLEVEL);
@@ -2665,16 +2703,11 @@ void BackgroundMergeTask::BeginMergeInBackground(
         } else if (new_sfi->HasBytecodeArray()) {
           MERGE_MODEL_STEP(BG_RECORD_COMPILED_DATA);
           // Also push the old_sfi to make sure it stays alive / isn't replaced.
+          // Pass 2 forwards `new_sfi`'s own ScopeInfo (deferred to FG no-GC via
+          // `pending_scope_reuses_`) or outer ScopeInfo chain with
+          // `VerifyScopeInfo`.
           new_compiled_data_for_cached_sfis_.push_back(
               {old_sfi_handle, local_heap->NewPersistentHandle(new_sfi)});
-          if (old_sfi->HasScopeInfo()) {
-            new_sfi->SetScopeInfo(old_sfi->scope_info());
-          } else {
-            Tagged<ScopeInfo> outer_info = old_sfi->TryGetOuterScopeInfo();
-            if (!outer_info->IsEmpty()) {
-              new_sfi->scope_info()->set_outer_scope_info(outer_info);
-            }
-          }
           forwarder.AddBytecodeArray(new_sfi->GetBytecodeArray(isolate));
         }
       } else {
@@ -2825,6 +2858,33 @@ Handle<SharedFunctionInfo> BackgroundMergeTask::CompleteMergeInForeground(
       forwarder.IterateAndForwardPointers(no_gc);
     }
 
+    // Apply deferred own-ScopeInfo reuses from BeginMergeInBackground on the
+    // main thread inside `no_gc`. Must run after FG Pass 2 above so
+    // `UpdateScopeInfo` never sees an already-reused cached ScopeInfo on a new
+    // SFI, and inside `no_gc` so no GC can observe a shared ScopeInfo on a
+    // not-yet-published or discarded SFI.
+    for (const PendingScopeReuse& reuse : pending_scope_reuses_) {
+      ConstantPoolPointerForwarder::ReuseScopeInfoForMerge(
+          *old_script, *reuse.new_sfi, *reuse.scope_info);
+    }
+
+    auto merge_and_discard_new_sfi = [isolate](
+                                         Tagged<SharedFunctionInfo> old_sfi,
+                                         Tagged<SharedFunctionInfo> new_sfi) {
+      // Updating existing DebugInfos is not supported; skip merging compiled
+      // data when an uncompiled SFI already has DebugInfo.
+      if (!old_sfi->is_compiled() && !old_sfi->HasDebugInfo(isolate) &&
+          new_sfi->is_compiled()) {
+        MERGE_MODEL_STEP(FG_COPY_FROM);
+        old_sfi->CopyFrom(new_sfi, isolate);
+      }
+      // `new_sfi` is not published into `old_script->infos()[i]`. Detach its
+      // compiled data, outer/feedback metadata, and ScopeInfo so neither a
+      // later GC bytecode flush nor `v8::Function::SetName` on the surviving
+      // SFI can corrupt shared state or desync `function_map_index`.
+      new_sfi->ClearOnDiscard();
+    };
+
     auto compiled_data_it = new_compiled_data_for_cached_sfis_.rbegin();
 
     // Release the compiled data backwards to make sure that subtrees are always
@@ -2847,14 +2907,8 @@ Handle<SharedFunctionInfo> BackgroundMergeTask::CompleteMergeInForeground(
           CHECK_EQ(
               compiled_data_it->cached_sfi->function_literal_id(kRelaxedLoad),
               i);
-          Tagged<SharedFunctionInfo> sfi = *compiled_data_it->cached_sfi;
-          if (!sfi->is_compiled() && !sfi->HasDebugInfo(isolate) &&
-              compiled_data_it->new_sfi->is_compiled()) {
-            // Updating existing DebugInfos is not supported; skip merging
-            // compiled data when an uncompiled SFI already has DebugInfo.
-            MERGE_MODEL_STEP(FG_COPY_FROM);
-            sfi->CopyFrom(*compiled_data_it->new_sfi, isolate);
-          }
+          merge_and_discard_new_sfi(*compiled_data_it->cached_sfi,
+                                    *compiled_data_it->new_sfi);
           compiled_data_it++;
         }
       } else if (!maybe_old_info.IsWeak()) {
@@ -2868,8 +2922,18 @@ Handle<SharedFunctionInfo> BackgroundMergeTask::CompleteMergeInForeground(
         }
         MERGE_MODEL_STEP(FG_PUBLISH_NEW_SFI);
         old_script->infos()->set(i, maybe_new_info, kReleaseStore);
+      } else if (Tagged<HeapObject> new_obj;
+                 maybe_new_info.GetHeapObjectIfWeak(&new_obj) &&
+                 Is<SharedFunctionInfo>(new_obj)) {
+        // Concurrent compilation populated old_script->infos()[i] after the
+        // background pass queued this new SFI in used_new_sfis_ (which keeps
+        // this weak slot alive).
+        merge_and_discard_new_sfi(
+            Cast<SharedFunctionInfo>(maybe_old_info.GetHeapObjectAssumeWeak()),
+            Cast<SharedFunctionInfo>(new_obj));
       }
     }
+    DCHECK(compiled_data_it == new_compiled_data_for_cached_sfis_.rend());
 
     Tagged<MaybeObject> maybe_toplevel_sfi =
         old_script->infos()->get(kFunctionLiteralIdTopLevel);
@@ -2901,6 +2965,16 @@ Handle<SharedFunctionInfo> BackgroundMergeTask::CompleteMergeInForeground(
 
 #undef MERGE_MODEL_STEP
 #undef MERGE_MODEL_STEP_WITH_SAFEPOINT
+
+namespace {
+MaybeDirectHandle<SharedFunctionInfo> CompileScriptOnMainThread(
+    const UnoptimizedCompileFlags flags, DirectHandle<String> source,
+    const ScriptDetails& script_details, NativesFlag natives,
+    v8::Extension* extension, Isolate* isolate,
+    MaybeHandle<Script> maybe_script, IsCompiledScope* is_compiled_scope,
+    CompileHintCallback compile_hint_callback = nullptr,
+    void* compile_hint_callback_data = nullptr);
+}  // namespace
 
 MaybeHandle<SharedFunctionInfo> BackgroundCompileTask::FinalizeScript(
     Isolate* isolate, DirectHandle<String> source,
@@ -2998,9 +3072,53 @@ MaybeHandle<SharedFunctionInfo> BackgroundCompileTask::FinalizeScript(
     return kNullMaybeHandle;
   }
 
+  // Keep the surviving top-level SFI compiled across
+  // FinalizeUnoptimizedScriptCompilation (even when CompleteMergeInForeground
+  // returned an already-compiled cached top-level SFI whose bytecode is not
+  // pinned by this task's is_compiled_scope_), and recompile on the main thread
+  // if CompleteMergeInForeground returned an uncompiled top-level SFI (e.g.
+  // when Pass 3 skipped CopyFrom due to DebugInfo or a GC flushed it).
+  IsCompiledScope is_compiled_scope = result->is_compiled_scope(isolate);
+  if (!is_compiled_scope.is_compiled()) {
+    UnoptimizedCompileState compile_state;
+    // Finalize merged inner functions (logging, coverage, source positions)
+    // with the empty `compile_state` so warnings are reported only once by
+    // `CompileScriptOnMainThread` below.
+    FinalizeUnoptimizedCompilation(isolate, script, flags_, &compile_state,
+                                   finalize_unoptimized_compilation_data_);
+
+    UnoptimizedCompileFlags flags =
+        UnoptimizedCompileFlags::ForScriptCompile(isolate, *script);
+    flags.set_outer_language_mode(stricter_language_mode(
+        flags.outer_language_mode(), flags_.outer_language_mode()));
+    flags.set_is_eager(flags_.is_eager());
+    if (!flags_.allow_lazy_compile()) {
+      flags.set_allow_lazy_parsing(false);
+      flags.set_allow_lazy_compile(false);
+    }
+    flags.set_produce_compile_hints(flags_.produce_compile_hints());
+    flags.set_compile_hints_magic_enabled(flags_.compile_hints_magic_enabled());
+    flags.set_compile_hints_per_function_magic_enabled(
+        flags_.compile_hints_per_function_magic_enabled());
+
+    // Omit compile_hint_callback_ / compile_hint_callback_data_: StartStreaming
+    // does not guarantee the user data outlives Run() or supports main-thread
+    // invocation.
+    DirectHandle<SharedFunctionInfo> compiled;
+    if (!CompileScriptOnMainThread(flags, source, script_details,
+                                   NOT_NATIVES_CODE, nullptr, isolate, script,
+                                   &is_compiled_scope)
+             .ToHandle(&compiled)) {
+      return kNullMaybeHandle;
+    }
+    return handle(*compiled, isolate);
+  }
+
   FinalizeUnoptimizedScriptCompilation(isolate, script, flags_, &compile_state_,
                                        finalize_unoptimized_compilation_data_);
 
+  DCHECK(is_compiled_scope.is_compiled());
+  DCHECK(result->HasScopeInfo());
   return handle(*result, isolate);
 }
 
@@ -3036,6 +3154,7 @@ bool BackgroundCompileTask::FinalizeFunction(
   // Move the compiled data from the placeholder SFI back to the real SFI.
   DCHECK_EQ(input_shared_info->script(), result->script());
   input_shared_info->CopyFrom(*result, isolate);
+  result->ClearOnDiscard();
 
   return true;
 }
@@ -3581,7 +3700,9 @@ MaybeDirectHandle<JSFunction> Compiler::GetFunctionFromEval(
     DebuggableStackFrameIterator it(isolate);
     if (!it.done() && it.is_javascript()) {
       FrameSummary summary = it.GetTopValidFrame();
-      if (summary.IsJavaScript()) {
+      if (summary.IsJavaScript() &&
+          summary.native_context()->HasSameSecurityTokenAs(
+              context->native_context())) {
         outer_info =
             direct_handle(summary.AsJavaScript().function()->shared(), isolate);
         eval_position = -summary.code_offset();
@@ -3754,67 +3875,177 @@ Maybe<bool> Compiler::ModifyCodeGenerationFromStrings(
   return Just(result.codegen_allowed);
 }
 
-// Run Embedder-mandated checks before generating code from a string.
-//
-// Returns Maybe<{source, unknown_object}>:
-// - {string, false}: compilation allowed with the string.
-// - {null, true}: compilation allowed, but the object is neither a string nor
-//   something the embedder knows how to handle.
-// - {null, false}: compilation blocked.
-// - Nothing: an exception was thrown, by the embedder callback or ToString.
+namespace {
 
-// static
-Maybe<std::pair<MaybeDirectHandle<String>, bool>>
-Compiler::ValidateDynamicCompilationSource(Isolate* isolate,
-                                           DirectHandle<NativeContext> context,
-                                           Handle<i::Object> original_source,
-                                           bool is_code_like) {
-  using Result = std::pair<MaybeDirectHandle<String>, bool>;
+// Run Embedder-mandated checks before generating code from a string on the
+// legacy ModifyCodeGenerationFromStringsCallback2 path.
+//
+// Returns std::nullopt if an exception was thrown by the embedder callback,
+// otherwise a ValidatedCompilationSource.
+std::optional<Compiler::ValidatedCompilationSource>
+ValidateDynamicCompilationSourceLegacy(Isolate* isolate,
+                                       DirectHandle<NativeContext> context,
+                                       Handle<i::Object> original_source,
+                                       bool is_code_like = false) {
+  DCHECK(isolate->modify_code_gen_callback());
   DCHECK(!isolate->has_exception());
   // Check if the context unconditionally allows code gen from strings.
   // allow_code_gen_from_strings can be many things, so we'll always check
   // against the 'false' literal, so that e.g. undefined and 'true' are treated
   // the same.
-  if (!IsFalse(context->allow_code_gen_from_strings()) &&
-      IsString(*original_source)) {
-    return Just(Result{Cast<String>(original_source), false});
+  if (Handle<String> source_string;
+      !IsFalse(context->allow_code_gen_from_strings()) &&
+      TryCast(original_source, &source_string)) {
+    return Compiler::ValidatedCompilationSource{source_string, false};
   }
 
   // Check if the context wants to block or modify this source object.
   // Double-check that we really have a string now.
-  // (Let modify_code_gen_callback decide, if it's been set.)
-  if (isolate->modify_code_gen_callback()) {
-    Handle<i::Object> modified_source = original_source;
-    bool codegen_allowed;
-    if (!ModifyCodeGenerationFromStrings(isolate, context, &modified_source,
-                                         is_code_like)
-             .To(&codegen_allowed)) {
-      return Nothing<Result>();
-    }
-    if (!codegen_allowed) {
-      return Just(Result{MaybeHandle<String>(), false});
-    }
-    if (!IsString(*modified_source)) {
-      return Just(Result{MaybeHandle<String>(), true});
-    }
-    return Just(Result{Cast<String>(modified_source), false});
+  Handle<i::Object> modified_source = original_source;
+  bool codegen_allowed;
+  if (!Compiler::ModifyCodeGenerationFromStrings(isolate, context,
+                                                 &modified_source, is_code_like)
+           .To(&codegen_allowed)) {
+    return std::nullopt;
   }
+  if (!codegen_allowed) {
+    return Compiler::ValidatedCompilationSource{{}, false};
+  }
+  if (Handle<String> modified_string;
+      TryCast(modified_source, &modified_string)) {
+    return Compiler::ValidatedCompilationSource{modified_string, false};
+  }
+  return Compiler::ValidatedCompilationSource{{}, true};
+}
 
+}  // namespace
+
+// static
+MaybeDirectHandle<UnionOf<String, Undefined>> Compiler::GetCodeForEval(
+    Isolate* isolate, DirectHandle<NativeContext> context,
+    DirectHandle<JSReceiver> argument) {
+  DCHECK(!isolate->has_exception());
+  if (auto callback = isolate->host_get_code_for_eval_callback()) {
+    STACK_CHECK_VALUE(isolate, {});
+    HandleScope scope(isolate);
+    v8::MaybeLocal<v8::String> maybe_code;
+    {
+      VMState<EXTERNAL> state(isolate);
+      RCS_SCOPE(isolate,
+                RuntimeCallCounterId::kCodeGenerationFromStringsCallbacks);
+      maybe_code = callback(Utils::ToLocal(context), Utils::ToLocal(argument));
+    }
+    if (isolate->has_exception()) return {};
+    STACK_CHECK_VALUE(isolate, {});
+    v8::Local<v8::String> code;
+    if (maybe_code.ToLocal(&code)) {
+      return scope.CloseAndEscape(Utils::OpenDirectHandle(*code));
+    }
+    return isolate->factory()->undefined_value();
+  }
   if (!IsFalse(context->allow_code_gen_from_strings()) &&
-      Object::IsCodeLike(*original_source, isolate)) {
-    // Codegen is unconditionally allowed, and we're been given a CodeLike
-    // object. Stringify.
-    DirectHandle<String> stringified_source;
-    if (!Object::ToString(isolate, original_source)
-             .ToHandle(&stringified_source)) {
-      return Nothing<Result>();
+      Object::IsCodeLike(*argument, isolate)) {
+    DirectHandle<String> stringified;
+    ASSIGN_RETURN_ON_EXCEPTION(isolate, stringified,
+                               Object::ToString(isolate, argument));
+    return stringified;
+  }
+  return isolate->factory()->undefined_value();
+}
+
+// static
+bool Compiler::EnsureCanCompileStrings(
+    Isolate* isolate, DirectHandle<NativeContext> callee_context,
+    std::span<const DirectHandle<String>> parameter_strings,
+    DirectHandle<String> body_string, DirectHandle<String> code_string,
+    v8::CodeCompilationType compilation_type,
+    std::span<const DirectHandle<Object>> parameter_args,
+    DirectHandle<Object> body_arg) {
+  DCHECK(!isolate->has_exception());
+  if (!IsFalse(callee_context->allow_code_gen_from_strings())) {
+    return true;
+  }
+  if (auto callback = isolate->host_ensure_can_compile_strings_callback()) {
+    STACK_CHECK_VALUE(isolate, false);
+    HandleScope scope(isolate);
+    v8::Isolate* v8_isolate = reinterpret_cast<v8::Isolate*>(isolate);
+    v8::LocalVector<v8::String> v8_parameter_strings(v8_isolate);
+    v8_parameter_strings.reserve(parameter_strings.size());
+    for (DirectHandle<String> param : parameter_strings) {
+      v8_parameter_strings.push_back(Utils::ToLocal(param));
     }
-    return Just(Result{stringified_source, false});
+    v8::LocalVector<v8::Value> v8_parameter_args(v8_isolate);
+    v8_parameter_args.reserve(parameter_args.size());
+    for (DirectHandle<Object> arg : parameter_args) {
+      v8_parameter_args.push_back(Utils::ToLocal(arg));
+    }
+
+    bool allowed = false;
+    {
+      VMState<EXTERNAL> state(isolate);
+      RCS_SCOPE(isolate,
+                RuntimeCallCounterId::kCodeGenerationFromStringsCallbacks);
+      allowed =
+          callback(Utils::ToLocal(callee_context),
+                   {v8_parameter_strings.data(), v8_parameter_strings.size()},
+                   Utils::ToLocal(body_string), Utils::ToLocal(code_string),
+                   compilation_type,
+                   {v8_parameter_args.data(), v8_parameter_args.size()},
+                   Utils::ToLocal(body_arg));
+    }
+    if (isolate->has_exception()) {
+      return false;
+    }
+    STACK_CHECK_VALUE(isolate, false);
+    if (allowed) {
+      return true;
+    }
+  }
+  // Reaching here means allow_code_gen_from_strings was explicitly set to
+  // false on callee_context (either the callback returned false or no callback
+  // is registered, matching Context::AllowCodeGenerationFromStrings(false)).
+  DirectHandle<Object> error_message =
+      callee_context->ErrorMessageForCodeGenerationFromStrings();
+  THROW_NEW_ERROR_RETURN_VALUE(
+      isolate,
+      NewEvalError(MessageTemplate::kCodeGenFromStrings, error_message), false);
+}
+
+// static
+std::optional<Compiler::ValidatedCompilationSource>
+Compiler::ValidateDynamicCompilationSourceForEval(
+    Isolate* isolate, DirectHandle<NativeContext> callee_context,
+    Handle<i::Object> source_object, v8::CodeCompilationType compilation_type) {
+  DCHECK(!isolate->has_exception());
+  if (isolate->modify_code_gen_callback()) {
+    return ValidateDynamicCompilationSourceLegacy(isolate, callee_context,
+                                                  source_object);
+  }
+  DCHECK_EQ(isolate->host_ensure_can_compile_strings_callback() != nullptr,
+            isolate->host_get_code_for_eval_callback() != nullptr);
+
+  DirectHandle<String> code_string;
+  if (Handle<String> source_string; TryCast(source_object, &source_string)) {
+    code_string = source_string;
+  } else if (Handle<JSReceiver> receiver; TryCast(source_object, &receiver)) {
+    DirectHandle<UnionOf<String, Undefined>> code_or_undefined;
+    if (!GetCodeForEval(isolate, callee_context, receiver)
+             .ToHandle(&code_or_undefined)) {
+      return std::nullopt;
+    }
+    if (!TryCast(code_or_undefined, &code_string)) {
+      return ValidatedCompilationSource{{}, /*unhandled_object=*/true};
+    }
+  } else {
+    return ValidatedCompilationSource{{}, /*unhandled_object=*/true};
   }
 
-  // If unconditional codegen was disabled, and no callback defined, we block
-  // strings and allow all other objects.
-  return Just(Result{MaybeHandle<String>(), !IsString(*original_source)});
+  if (!EnsureCanCompileStrings(isolate, callee_context, {}, code_string,
+                               code_string, compilation_type, {},
+                               source_object)) {
+    return std::nullopt;
+  }
+  return ValidatedCompilationSource{code_string, /*unhandled_object=*/false};
 }
 
 // static
@@ -3844,12 +4075,14 @@ MaybeDirectHandle<JSFunction> Compiler::GetFunctionFromValidatedString(
 MaybeDirectHandle<JSFunction> Compiler::GetFunctionFromString(
     Isolate* isolate, DirectHandle<NativeContext> context,
     Handle<Object> source, int parameters_end_pos, bool is_code_like) {
-  std::pair<MaybeDirectHandle<String>, bool> validated;
-  if (!ValidateDynamicCompilationSource(isolate, context, source, is_code_like)
-           .To(&validated)) {
+  DCHECK(isolate->modify_code_gen_callback());
+  std::optional<ValidatedCompilationSource> validated =
+      ValidateDynamicCompilationSourceLegacy(isolate, context, source,
+                                             is_code_like);
+  if (!validated) {
     return {};
   }
-  return GetFunctionFromValidatedString(isolate, context, validated.first,
+  return GetFunctionFromValidatedString(isolate, context, validated->source,
                                         ONLY_SINGLE_FUNCTION_LITERAL,
                                         parameters_end_pos);
 }
@@ -4081,8 +4314,8 @@ MaybeDirectHandle<SharedFunctionInfo> CompileScriptOnMainThread(
     const ScriptDetails& script_details, NativesFlag natives,
     v8::Extension* extension, Isolate* isolate,
     MaybeHandle<Script> maybe_script, IsCompiledScope* is_compiled_scope,
-    CompileHintCallback compile_hint_callback = nullptr,
-    void* compile_hint_callback_data = nullptr) {
+    CompileHintCallback compile_hint_callback,
+    void* compile_hint_callback_data) {
   NestedTimedHistogramScope main_thread_timer(
       isolate->counters()->compile_script_main_thread());
   NestedTimedHistogramScope main_thread_script_type_timer(
@@ -4373,10 +4606,21 @@ MaybeDirectHandle<SharedFunctionInfo> GetSharedFunctionInfoForScriptImpl(
           consuming_code_cache_succeeded = true;
           // Promote to per-isolate compilation cache.
           compilation_cache->PutScript(source, language_mode, result);
+        } else {
+          // The deserialized (or merged) top-level SFI is uncompiled (e.g. a
+          // flushed code cache or an incomplete concurrent compilation). Reuse
+          // its Script on the normal main-thread compile fallback below so any
+          // deserialized/merged inner functions are kept (note that the testing
+          // flag `--stress-background-compile` intentionally runs a fresh
+          // background compile instead).
+          maybe_script = handle(Cast<Script>(result->script()), isolate);
+          maybe_result = {};
         }
       }
       if (!consuming_code_cache_succeeded) {
-        // Deserializer failed. Fall through to compile.
+        // Code cache could not supply a compiled top-level function. Fall
+        // through to compile on the main thread, reusing `maybe_script` so any
+        // deserialized/merged inner functions are kept.
         compile_timer.set_consuming_code_cache_failed();
       }
     }
@@ -4431,6 +4675,9 @@ MaybeDirectHandle<SharedFunctionInfo> GetSharedFunctionInfoForScriptImpl(
     Cast<Script>(result->script())->set_produce_compile_hints(true);
   }
 
+  DCHECK_IMPLIES(!maybe_result.is_null(), is_compiled_scope.is_compiled());
+  DCHECK_IMPLIES(!maybe_result.is_null(),
+                 maybe_result.ToHandleChecked()->HasScopeInfo());
   return maybe_result;
 }
 
@@ -4559,10 +4806,14 @@ MaybeDirectHandle<JSFunction> Compiler::GetWrappedFunction(
         consuming_code_cache_succeeded = true;
         // Promote to per-isolate compilation cache.
         compilation_cache->PutScript(source, language_mode, result);
+      } else {
+        result = {};
+        maybe_result = {};
       }
     }
     if (!consuming_code_cache_succeeded) {
-      // Deserializer failed. Fall through to compile.
+      // Code cache could not supply a compiled function. Fall through to
+      // compile.
       compile_timer.set_consuming_code_cache_failed();
     }
   }
@@ -4709,6 +4960,8 @@ Compiler::GetSharedFunctionInfoForStreamedScript(
       // (including the persistent handles owned by its IsCompiledScope) are
       // released.
       *is_compiled_scope = result->is_compiled_scope(isolate);
+      DCHECK(is_compiled_scope->is_compiled());
+      DCHECK(result->HasScopeInfo());
 
       if (task->flags().produce_compile_hints()) {
         Cast<Script>(result->script())->set_produce_compile_hints(true);
@@ -4865,28 +5118,35 @@ void Compiler::FinalizeTurbofanCompilationJob(TurbofanCompilationJob* job,
     if (shared->optimization_disabled(CodeKind::TURBOFAN_JS)) {
       job->RetryOptimization(shared->disabled_optimization_reason());
     } else if (job->FinalizeJob(isolate) == CompilationJob::SUCCEEDED) {
-      job->RecordCompilationStats(ConcurrencyMode::kConcurrent, isolate);
-      job->RecordFunctionCompilation(LogEventListener::CodeTag::kFunction,
-                                     isolate);
-      if (V8_LIKELY(use_result)) {
-        function->SetTieringInProgress(isolate, false,
-                                       job->compilation_info()->osr_offset());
-        if (IsOSR(osr_offset)) {
-          OptimizedOSRCodeCache::Insert(
-              isolate, *compilation_info->closure(),
-              compilation_info->osr_offset(), *compilation_info->code(),
-              compilation_info->function_context_specializing());
-        } else if (!compilation_info->function_context_specializing()) {
-          shared->set_function_context_independent_compiled(true);
-        }
-        CompilerTracer::TraceCompletedJob(isolate, compilation_info);
-        if (IsOSR(osr_offset)) {
-          CompilerTracer::TraceOptimizeOSRFinished(isolate, function,
-                                                   osr_offset);
-        } else {
-          function->UpdateOptimizedCode(isolate, *compilation_info->code());
+      {
+        DisallowGarbageCollection no_gc;
+        job->RecordCompilationStats(ConcurrencyMode::kConcurrent, isolate);
+        if (V8_LIKELY(use_result)) {
+          function->SetTieringInProgress(isolate, false,
+                                         job->compilation_info()->osr_offset());
+          if (IsOSR(osr_offset)) {
+            OptimizedOSRCodeCache::Insert(
+                isolate, *compilation_info->closure(),
+                compilation_info->osr_offset(), *compilation_info->code(),
+                compilation_info->function_context_specializing());
+          } else if (!compilation_info->function_context_specializing()) {
+            shared->set_function_context_independent_compiled(true);
+          }
+          CompilerTracer::TraceCompletedJob(isolate, compilation_info);
+          if (IsOSR(osr_offset)) {
+            CompilerTracer::TraceOptimizeOSRFinished(isolate, function,
+                                                     osr_offset);
+          } else {
+            function->UpdateOptimizedCode(isolate, *compilation_info->code());
+          }
         }
       }
+      // RecordFunctionCompilation may allocate and trigger GC, so it must run
+      // after installing the code (matching CompileTurbofan_NotConcurrent and
+      // FinalizeMaglevCompilationJob) so a GC cannot deoptimize and clear the
+      // code before it is linked into the JSDispatchTable or OSR cache.
+      job->RecordFunctionCompilation(LogEventListener::CodeTag::kFunction,
+                                     isolate);
       return;
     }
   }
@@ -4949,26 +5209,30 @@ void Compiler::FinalizeMaglevCompilationJob(maglev::MaglevCompilationJob* job,
 
   if (status == CompilationJob::SUCCEEDED) {
     DirectHandle<SharedFunctionInfo> shared(function->shared(), isolate);
-    if (shared->HasBreakInfo(isolate) ||
-        (IsOSR(osr_offset) && HasInstrumentedBytecodeArray(isolate, *shared))) {
-      DisposeMaglevCompilationJob(job, isolate);
-      return;
-    }
-
-    // Note the finalized InstructionStream object has already been installed on
-    // the function by MaglevCompilationJob::FinalizeJobImpl.
-
     DirectHandle<Code> code = job->code().ToHandleChecked();
-    if (!job->is_osr()) {
-      job->function()->UpdateOptimizedCode(isolate, *code);
-    }
+    {
+      // Disallow GC until the finalized code is installed so a GC cannot
+      // deoptimize and clear it before linking into JSDispatchTable or OSR
+      // cache.
+      DisallowGarbageCollection no_gc;
+      if (shared->HasBreakInfo(isolate) ||
+          (IsOSR(osr_offset) &&
+           HasInstrumentedBytecodeArray(isolate, *shared))) {
+        DisposeMaglevCompilationJob(job, isolate);
+        return;
+      }
 
-    DCHECK(code->is_maglevved());
-    if (IsOSR(osr_offset)) {
-      OptimizedOSRCodeCache::Insert(isolate, *function, osr_offset, *code,
-                                    job->specialize_to_function_context());
-    } else if (!job->specialize_to_function_context()) {
-      shared->set_function_context_independent_compiled(true);
+      if (!job->is_osr()) {
+        job->function()->UpdateOptimizedCode(isolate, *code);
+      }
+
+      DCHECK(code->is_maglevved());
+      if (IsOSR(osr_offset)) {
+        OptimizedOSRCodeCache::Insert(isolate, *function, osr_offset, *code,
+                                      job->specialize_to_function_context());
+      } else if (!job->specialize_to_function_context()) {
+        shared->set_function_context_independent_compiled(true);
+      }
     }
 
     RecordMaglevFunctionCompilation(isolate, function,

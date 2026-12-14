@@ -110,9 +110,13 @@
 #endif  // V8_ENABLE_SPARKPLUG
 
 #ifdef V8_ENABLE_PARTITION_ALLOC
+#include "third_party/partition_alloc/src/partition_alloc/partition_address_space.h"
 #include "third_party/partition_alloc/src/partition_alloc/partition_alloc.h"
 #include "third_party/partition_alloc/src/partition_alloc/partition_root.h"
 #include "third_party/partition_alloc/src/partition_alloc/shim/allocator_shim_default_dispatch_to_partition_alloc.h"
+#if PA_BUILDFLAG(IS_FUCHSIA)
+#include <lib/zx/vmar.h>
+#endif  // PA_BUILDFLAG(IS_FUCHSIA)
 #endif  // V8_ENABLE_PARTITION_ALLOC
 
 #if V8_OS_POSIX
@@ -469,10 +473,15 @@ class PAInSandboxAllocator final : public v8::Allocator {
     // region start is initialized and the configurable pool allocations do have
     // out-of-line metadata.
     partition_alloc::internal::PartitionAddressSpace::Init();
-    partition_alloc::internal::PartitionAddressSpace::InitConfigurablePool(
-        pool_base, pool_size,
-        sandbox->address_space()->ActiveMemoryProtectionKey().value_or(
-            partition_alloc::internal::kInvalidPkey));
+    partition_alloc::internal::PartitionAddressSpace::InitConfigurablePool({
+        .pool_base = pool_base,
+        .size = pool_size,
+        .pkey = sandbox->address_space()->ActiveMemoryProtectionKey().value_or(
+            partition_alloc::internal::kInvalidPkey),
+#if PA_BUILDFLAG(IS_FUCHSIA)
+        .vmar = zx::unowned_vmar(sandbox->address_space()->GetVmarHandle()),
+#endif  // PA_BUILDFLAG(IS_FUCHSIA)
+    });
 
     partition_alloc::PartitionOptions opts;
     opts.backup_ref_ptr = partition_alloc::PartitionOptions::kDisabled;
@@ -2662,10 +2671,13 @@ int PerIsolateData::RealmIndexOrThrow(
 }
 
 // GetTimestamp() returns a time stamp as double, measured in milliseconds.
+// When v8_flags.correctness_fuzzer_suppressions is enabled it returns 0.
 // When v8_flags.predictable mode is enabled it returns result of
 // v8::Platform::MonotonicallyIncreasingTime().
 double Shell::GetTimestamp() {
-  if (i::v8_flags.predictable) {
+  if (i::v8_flags.correctness_fuzzer_suppressions) {
+    return 0;
+  } else if (i::v8_flags.predictable) {
     return g_platform->MonotonicallyIncreasingTime();
   } else {
     base::TimeDelta delta = base::TimeTicks::Now() - kInitialTicks;
@@ -3804,7 +3816,6 @@ void Shell::ResetIsolateStateForReprl(Isolate* isolate) {
 #ifdef V8_ENABLE_ALLOCATION_TIMEOUT
   i_isolate->heap()->ResetAllocationTimeouts();
 #endif  // V8_ENABLE_ALLOCATION_TIMEOUT
-  i_isolate->heap()->reset_stress_compaction_gc_count();
 #ifdef DEBUG
   if (i::v8_flags.inline_new) {
     i_isolate->heap()->EnableInlineAllocation();
@@ -3828,6 +3839,17 @@ void Shell::ResetIsolateStateForReprl(Isolate* isolate) {
   // Clear code-install interrupts set by the discarded jobs.
   i_isolate->stack_guard()->ClearInstallCode();
   i_isolate->stack_guard()->ClearInstallMaglevCode();
+  // Drain any remaining interrupts (e.g. %ScheduleGCInStackCheck()), looping
+  // in case handling an interrupt requests another (e.g. WASM_CODE_GC).
+  while (i_isolate->stack_guard()->HasPendingInterrupts()) {
+    HandleScope handle_scope(isolate);
+    i::Tagged<i::Object> result = i_isolate->stack_guard()->HandleInterrupts();
+    DCHECK(!i::IsExceptionHole(result));
+    DCHECK(!i_isolate->has_exception());
+    USE(result);
+  }
+  // Reset after draining interrupts in case an interrupt triggered a GC.
+  i_isolate->heap()->reset_stress_compaction_gc_count();
 
   i::Protectors::ResetForReprl(i_isolate);
 }
@@ -4192,8 +4214,7 @@ class RequestAnimationFrameTask : public v8::Task {
     Local<Context> context = context_.Get(isolate_);
     if (!ShouldRunTimers(context)) return;
     // Frame callbacks receive the frame's timestamp.
-    Local<Value> timestamp =
-        v8::Number::New(isolate_, Shell::MillisecondsSinceStart());
+    Local<Value> timestamp = v8::Number::New(isolate_, Shell::GetTimestamp());
     CallTimerCallback(isolate_, context, callback_.Get(isolate_), 1,
                       &timestamp);
   }
@@ -4869,6 +4890,7 @@ void Shell::ReportException(Isolate* isolate, Local<v8::Message> message,
     context = Local<Context>::New(isolate, evaluation_context_);
     context_scope.emplace(context);
   }
+  if (Utils::OpenDirectHandle(*context)->IsDetached()) return;
 
   // Exception reporting shouldn't recursively trigger exception reporting, so
   // wrap in a TryCatch.
@@ -4908,6 +4930,7 @@ void Shell::ReportException(Isolate* isolate, Local<v8::Message> message,
   }
 
   if (isolate->IsExecutionTerminating()) return;
+  try_catch.Reset();
 
   // Converts a V8 value to a C string.
   auto ToCString = [](const v8::String::Utf8Value& value) {
@@ -8020,9 +8043,10 @@ int Shell::RunMain(v8::Isolate* isolate, bool last_run,
 }
 
 // Runs each script part of a bundle in the same way as the REPRL loop of a
-// fuzzer runs one testcase: reset the isolate state, then run the part in a new
-// context. Thus a crash that occurs only after the earlier testcases of a REPRL
-// session can be reproduced from one file. Returns the result of the last part.
+// fuzzer runs one testcase: run the part in a new context, then reset the
+// isolate state. Thus a crash that occurs only after the earlier testcases of a
+// REPRL session (including during post-execution cleanup) can be reproduced
+// from one file. Returns the result of the last part.
 int Shell::RunBundleReprl(v8::Isolate* isolate) {
   std::vector<std::string> scripts;
   bool read_ok = options.isolate_sources[0].ReadBundleReprlScripts(&scripts);
@@ -8030,9 +8054,12 @@ int Shell::RunBundleReprl(v8::Isolate* isolate) {
   set_script_executed();
   if (!read_ok) return 1;
   int result = 0;
-  for (const std::string& script : scripts) {
-    ResetIsolateStateForReprl(isolate);
-    result = RunMain(isolate, /*last_run=*/true, script);
+  for (size_t i = 0; i < scripts.size(); ++i) {
+    result = RunMain(isolate, /*last_run=*/true, scripts[i]);
+    // Keep the last context's isolate state intact if entering --shell.
+    if (i + 1 < scripts.size() || !use_interactive_shell()) {
+      ResetIsolateStateForReprl(isolate);
+    }
   }
   return result;
 }
@@ -8963,7 +8990,6 @@ int Shell::Main(int argc, char* argv[]) {
           reinterpret_cast<v8::internal::Isolate*>(isolate);
 #endif  // V8_DUMPLING
 #if defined(V8_FUZZILLI) || defined(V8_REDLINE)
-      ResetIsolateStateForReprl(isolate);
       if (fuzzilli_reprl) {
         unsigned action = 0;
         ssize_t nread = read(REPRL_CRFD, &action, 4);
@@ -9126,6 +9152,11 @@ int Shell::Main(int argc, char* argv[]) {
       }
       // Send result to parent (fuzzilli) and reset edge guards.
       if (fuzzilli_reprl) {
+        // Reset isolate state and join leftover background jobs before flushing
+        // coverage, flushing output, notifying the parent, and re-arming edge
+        // guards.
+        ResetIsolateStateForReprl(isolate);
+
         int status = result << 8;
 
         size_t num_optimized_code_edges = 0;

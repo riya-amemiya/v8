@@ -49,6 +49,7 @@
 #include "src/compiler/turboshaft/variable-reducer.h"
 #include "src/compiler/write-barrier-kind.h"
 #include "src/deoptimizer/deoptimize-reason.h"
+#include "src/deoptimizer/translated-state.h"
 #include "src/handles/global-handles-inl.h"
 #include "src/handles/handles.h"
 #include "src/interpreter/bytecode-register.h"
@@ -3101,31 +3102,21 @@ class GraphBuildingNodeProcessor {
     return maglev::ProcessResult::kContinue;
   }
 
-  maglev::ProcessResult Process(maglev::AllocationBlock* node,
-                                const maglev::ProcessingState& state) {
-    DCHECK(
-        node->is_used());  // Should have been dead-code eliminated otherwise.
-    int size = 0;
-    for (auto alloc : node->allocation_list()) {
-      if (!alloc->HasBeenAnalysed() || alloc->HasEscaped()) {
-        alloc->set_offset(size);
-        size += alloc->size();
-      }
-    }
-    DCHECK_NE(size, 0);
-    node->set_size(size);
-    SetMap(node, __ FinishInitialization(__ Allocate<HeapObject>(
-                     size, node->allocation_type(), kTaggedAligned)));
-    return maglev::ProcessResult::kContinue;
-  }
-  maglev::ProcessResult Process(maglev::InlinedAllocation* node,
+  maglev::ProcessResult Process(maglev::Allocation* node,
                                 const maglev::ProcessingState& state) {
     DCHECK(!node->HasBeenAnalysed() ||
            !node->HasBeenElided());  // Would have been removed otherwise.
-    V<HeapObject> alloc = Map(node->allocation_block());
-    SetMap(node, __ BitcastWordPtrToHeapObject(__ WordPtrAdd(
-                     __ BitcastHeapObjectToWordPtr(alloc), node->offset())));
+    SetMap(node, __ FinishInitialization(__ Allocate<HeapObject>(
+                     node->size(), node->allocation_type(), kTaggedAligned)));
     return maglev::ProcessResult::kContinue;
+  }
+  maglev::ProcessResult Process(maglev::FoldedAllocation* node,
+                                const maglev::ProcessingState& state) {
+    UNREACHABLE();
+  }
+  maglev::ProcessResult Process(maglev::SubAllocation* node,
+                                const maglev::ProcessingState& state) {
+    UNREACHABLE();
   }
 
   maglev::ProcessResult Process(maglev::EnsureWritableFastElements* node,
@@ -4282,66 +4273,49 @@ class GraphBuildingNodeProcessor {
                                  ObjectIsOp::Kind::kUndetectable, assumption)));
     return maglev::ProcessResult::kContinue;
   }
-  maglev::ProcessResult Process(maglev::TestTypeOf* node,
-                                const maglev::ProcessingState& state) {
-    V<Object> input = Map(node->ValueInput());
-    V<Boolean> result;
-    switch (node->literal()) {
-      case interpreter::TestTypeOfFlags::LiteralFlag::kNumber:
-        result = ConvertWord32ToJSBool(
-            __ ObjectIs(input, ObjectIsOp::Kind::kNumber,
-                        ObjectIsOp::InputAssumptions::kNone));
-        break;
-      case interpreter::TestTypeOfFlags::LiteralFlag::kString:
-        result = ConvertWord32ToJSBool(
-            __ ObjectIs(input, ObjectIsOp::Kind::kString,
-                        ObjectIsOp::InputAssumptions::kNone));
-        break;
-      case interpreter::TestTypeOfFlags::LiteralFlag::kSymbol:
-        result = ConvertWord32ToJSBool(
-            __ ObjectIs(input, ObjectIsOp::Kind::kSymbol,
-                        ObjectIsOp::InputAssumptions::kNone));
-        break;
-      case interpreter::TestTypeOfFlags::LiteralFlag::kBigInt:
-        result = ConvertWord32ToJSBool(
-            __ ObjectIs(input, ObjectIsOp::Kind::kBigInt,
-                        ObjectIsOp::InputAssumptions::kNone));
-        break;
-      case interpreter::TestTypeOfFlags::LiteralFlag::kFunction:
-        result = ConvertWord32ToJSBool(
-            __ ObjectIs(input, ObjectIsOp::Kind::kDetectableCallable,
-                        ObjectIsOp::InputAssumptions::kNone));
-        break;
-      case interpreter::TestTypeOfFlags::LiteralFlag::kBoolean:
-        result = __ Select(__ RootEqual(input, RootIndex::kTrueValue, isolate_),
-                           __ HeapConstant(local_factory_->true_value()),
-                           ConvertWord32ToJSBool(__ RootEqual(
-                               input, RootIndex::kFalseValue, isolate_)),
-                           RegisterRepresentation::Tagged(), BranchHint::kNone,
-                           SelectOp::Implementation::kForceBranch);
-        break;
-      case interpreter::TestTypeOfFlags::LiteralFlag::kUndefined:
-        result = __ Select(__ RootEqual(input, RootIndex::kNullValue, isolate_),
-                           __ HeapConstant(local_factory_->false_value()),
-                           ConvertWord32ToJSBool(__ ObjectIs(
-                               input, ObjectIsOp::Kind::kUndetectable,
-                               ObjectIsOp::InputAssumptions::kNone)),
-                           RegisterRepresentation::Tagged(), BranchHint::kNone,
-                           SelectOp::Implementation::kForceBranch);
-        break;
-      case interpreter::TestTypeOfFlags::LiteralFlag::kObject:
-        result = __ Select(__ ObjectIs(input, ObjectIsOp::Kind::kNonCallable,
-                                       ObjectIsOp::InputAssumptions::kNone),
-                           __ HeapConstant(local_factory_->true_value()),
-                           ConvertWord32ToJSBool(__ RootEqual(
-                               input, RootIndex::kNullValue, isolate_)),
-                           RegisterRepresentation::Tagged(), BranchHint::kNone,
-                           SelectOp::Implementation::kForceBranch);
-        break;
-      case interpreter::TestTypeOfFlags::LiteralFlag::kOther:
+  // Evaluates `typeof input === literal`, invoking `callback(early_cond,
+  // result)` for early exits and returning the final Word32 condition.
+  template <typename Function>
+  V<Word32> BuildTestTypeOf(V<Object> input,
+                            interpreter::TestTypeOfFlags::LiteralFlag literal,
+                            Function&& callback) {
+    using LiteralFlag = interpreter::TestTypeOfFlags::LiteralFlag;
+    switch (literal) {
+      case LiteralFlag::kNumber:
+        return __ ObjectIsNumber(input);
+      case LiteralFlag::kString:
+        return __ ObjectIsString(input);
+      case LiteralFlag::kSymbol:
+        return __ ObjectIsSymbol(input);
+      case LiteralFlag::kBigInt:
+        return __ ObjectIsBigInt(input);
+      case LiteralFlag::kFunction:
+        return __ ObjectIsDetectableCallable(input);
+      case LiteralFlag::kBoolean:
+        callback(__ RootEqual(input, RootIndex::kTrueValue, isolate_), true);
+        return __ RootEqual(input, RootIndex::kFalseValue, isolate_);
+      case LiteralFlag::kUndefined:
+        callback(__ RootEqual(input, RootIndex::kNullValue, isolate_), false);
+        return __ ObjectIsUndetectable(input);
+      case LiteralFlag::kObject:
+        callback(__ ObjectIsNonCallable(input), true);
+        return __ RootEqual(input, RootIndex::kNullValue, isolate_);
+      case LiteralFlag::kOther:
         UNREACHABLE();  // Should never be emitted.
     }
+  }
 
+  maglev::ProcessResult Process(maglev::TestTypeOf* node,
+                                const maglev::ProcessingState& state) {
+    Label<Boolean> done(this);
+    V<Word32> cond = BuildTestTypeOf(
+        Map(node->ValueInput()), node->literal(),
+        [&](V<Word32> early_cond, bool result) {
+          GOTO_IF(early_cond, done,
+                  __ HeapConstant(local_factory_->ToBoolean(result)));
+        });
+    GOTO(done, ConvertWord32ToJSBool(cond));
+    BIND(done, result);
     SetMap(node, result);
     return maglev::ProcessResult::kContinue;
   }
@@ -4533,6 +4507,18 @@ class GraphBuildingNodeProcessor {
                                 const maglev::ProcessingState& state) {
     __ Branch(__ IsSmi(Map(node->ConditionInput())), Map(node->if_true()),
               Map(node->if_false()));
+    return maglev::ProcessResult::kContinue;
+  }
+  maglev::ProcessResult Process(maglev::BranchIfTypeOf* node,
+                                const maglev::ProcessingState& state) {
+    Block* if_true = Map(node->if_true());
+    Block* if_false = Map(node->if_false());
+    V<Word32> cond =
+        BuildTestTypeOf(Map(node->ConditionInput()), node->literal(),
+                        [&](V<Word32> early_cond, bool result) {
+                          __ GotoIf(early_cond, result ? if_true : if_false);
+                        });
+    __ Branch(cond, if_true, if_false);
     return maglev::ProcessResult::kContinue;
   }
   maglev::ProcessResult Process(maglev::BranchIfJSReceiver* node,
@@ -4760,6 +4746,12 @@ class GraphBuildingNodeProcessor {
       result = __ Int32Div(lhs, rhs);
     }
     SetMap(node, result);
+    return maglev::ProcessResult::kContinue;
+  }
+  maglev::ProcessResult Process(maglev::Int32Modulus* node,
+                                const maglev::ProcessingState& state) {
+    SetMap(node, __ Word32SignedModTruncating(Map(node->LeftInput()),
+                                              Map(node->RightInput())));
     return maglev::ProcessResult::kContinue;
   }
   maglev::ProcessResult Process(maglev::Int32MultiplyOverflownBits* node,
@@ -6483,8 +6475,7 @@ class GraphBuildingNodeProcessor {
       AddVirtualObjectInput(builder, vobj);
       return;
     }
-    if (const maglev::InlinedAllocation* alloc =
-            node->TryCast<maglev::InlinedAllocation>();
+    if (const maglev::Allocation* alloc = node->TryCast<maglev::Allocation>();
         alloc && alloc->HasBeenAnalysed() && alloc->HasBeenElided()) {
       // TurbolevEscapeAnalysis replaces elided allocations with snapshot
       // VirtualObjects, so this is only reached with Maglev escape analysis.
@@ -6891,10 +6882,14 @@ class GraphBuildingNodeProcessor {
     V<Float64> as_float64 = __ ChangeInt32ToFloat64(as_int32);
     __ Assert(__ Float64Equal(value, as_float64));
 
-    // 2. Verify Smi range bounds
-    V<Tuple<Word32, Word32>> add = __ Int32AddCheckOverflow(as_int32, as_int32);
-    V<Word32> overflow = __ template Projection<1>(add);
-    __ Assert(__ Word32Equal(overflow, 0));
+    // 2. Verify Smi range bounds (on 32-bit Smi architectures, step 1 already
+    // guarantees the value fits in a Smi).
+    if constexpr (SmiValuesAre31Bits()) {
+      V<Tuple<Word32, Word32>> add =
+          __ Int32AddCheckOverflow(as_int32, as_int32);
+      V<Word32> overflow = __ template Projection<1>(add);
+      __ Assert(__ Word32Equal(overflow, 0));
+    }
 
     // 3. Verify not minus zero
     __ Assert(__ Word32Equal(__ Float64Is(value, NumericKind::kMinusZero), 0));

@@ -61,7 +61,10 @@ std::optional<Builtin> TryGetBuiltinId(const ConstantOp* target,
 }
 
 void CallOp::PrintOptions(std::ostream& os) const {
-  os << '[' << *descriptor->descriptor << ']';
+  os << '[' << *descriptor->descriptor;
+  if (descriptor->can_throw) os << ", can throw";
+  if (descriptor->lazy_deopt_on_throw) os << ", lazy deopt on throw";
+  os << ']';
 }
 
 void TailCallOp::PrintOptions(std::ostream& os) const {
@@ -116,6 +119,14 @@ void ValidateOpInputRep(
                                  RegisterRepresentation::WordPtr())) {
         return;
       }
+    }
+    if (const ConstantOp* constant = input_op.TryCast<ConstantOp>();
+        constant != nullptr &&
+        constant->kind == ConstantOp::Kind::kTrustedHeapObject) {
+      // A trusted heap constant is a WordPtr in the graph, but the instruction
+      // selector marks it as tagged. It can thus also be passed where a tagged
+      // value is expected, e.g. to a builtin that takes a trusted object.
+      if (expected_rep == RegisterRepresentation::Tagged()) return;
     }
     if (input_rep.AllowImplicitRepresentationChangeTo(
             expected_rep, graph.IsCreatedFromTurbofan(), graph.IsTurbolev())) {
@@ -567,7 +578,8 @@ void ConstantOp::PrintOptions(std::ostream& os) const {
       os << "smi: " << smi();
       break;
     case Kind::kNumber:
-      os << "number: " << number().get_scalar();
+      os << "number: " << number().get_scalar() << " (0x" << std::hex
+         << number().get_bits() << std::dec << ')';
       break;
     case Kind::kTaggedIndex:
       os << "tagged index: " << tagged_index();
@@ -577,16 +589,13 @@ void ConstantOp::PrintOptions(std::ostream& os) const {
       if (float64().is_hole_nan()) {
         os << " (hole nan: 0x" << std::hex << float64().get_bits() << std::dec
            << ')';
-      } else if (float64().is_nan()) {
+      } else {
         os << " (0x" << std::hex << float64().get_bits() << std::dec << ')';
       }
       break;
     case Kind::kFloat32:
-      os << "float32: " << float32().get_scalar();
-      if (float32().is_nan()) {
-        os << " (0x" << std::hex << base::bit_cast<uint32_t>(storage.float32)
-           << std::dec << ')';
-      }
+      os << "float32: " << float32().get_scalar() << " (0x" << std::hex
+         << float32().get_bits() << std::dec << ')';
       break;
     case Kind::kExternal:
       os << "external: " << external_reference();
@@ -672,6 +681,7 @@ void LoadOp::PrintOptions(std::ostream& os) const {
     os << ", element size: 2^" << int{element_size_log2};
   }
   if (offset != 0) os << ", offset: " << offset;
+  if (!kind.load_eliminable) os << ", not load eliminable";
   if (kind.shared_base) os << ", shared_base";
   os << ']';
 }
@@ -691,7 +701,9 @@ void AtomicRMWOp::PrintInputs(std::ostream& os,
 
 void AtomicRMWOp::PrintOptions(std::ostream& os) const {
   os << '[' << "binop: " << bin_op << ", in_out_rep: " << in_out_rep
-     << ", memory_rep: " << memory_rep << ", base_rep: " << base_rep << ']';
+     << ", memory_rep: " << memory_rep
+     << ", access_kind: " << memory_access_kind << ", base_rep: " << base_rep
+     << ']';
 }
 
 void AtomicWord32PairOp::PrintInputs(std::ostream& os,
@@ -717,7 +729,9 @@ void AtomicWord32PairOp::PrintInputs(std::ostream& os,
 }
 
 void AtomicWord32PairOp::PrintOptions(std::ostream& os) const {
-  os << "[opkind: " << kind << ']';
+  os << "[opkind: " << kind;
+  if (offset != 0) os << ", offset: " << offset;
+  os << ']';
 }
 
 #ifdef V8_ENABLE_SANDBOX_HARDWARE_SUPPORT
@@ -768,6 +782,7 @@ void StoreOp::PrintOptions(std::ostream& os) const {
   if (trusted_pointer_tag() != kTrustedPointerNullTag) {
     os << ", trusted pointer tag: " << trusted_pointer_tag();
   }
+  if (!kind.load_eliminable) os << ", not load eliminable";
   os << ']';
 }
 
@@ -1275,6 +1290,7 @@ std::ostream& operator<<(std::ostream& os, OpEffects effects) {
   os << "\u2003";  // em space
   os << (effects.can_create_identity ? 'i' : '_');
   os << ' ' << (effects.can_allocate ? 'a' : '_');
+  os << ' ' << (effects.required_when_unused ? 'r' : '_');
   return os;
 }
 

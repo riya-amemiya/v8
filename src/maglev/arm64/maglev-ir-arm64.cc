@@ -18,7 +18,6 @@
 #include "src/objects/instance-type.h"
 #include "src/objects/js-function.h"
 #include "src/objects/property-details.h"
-#include "src/objects/swiss-name-dictionary.h"
 
 namespace v8 {
 namespace internal {
@@ -179,20 +178,14 @@ void BuiltinStringFromCharCode::GenerateCode(MaglevAssembler* masm,
   }
 }
 
-void InlinedAllocation::SetValueLocationConstraints() {
-  UseRegister(AllocationBlockInput());
-  if (offset() == 0) {
-    DefineSameAsFirst(this);
-  } else {
-    DefineAsRegister(this);
-  }
+void SubAllocation::SetValueLocationConstraints() {
+  UseRegister(BaseAllocationInput());
+  DefineAsRegister(this);
 }
 
-void InlinedAllocation::GenerateCode(MaglevAssembler* masm,
-                                     const ProcessingState& state) {
-  if (offset() != 0) {
-    __ Add(ToRegister(result()), ToRegister(AllocationBlockInput()), offset());
-  }
+void SubAllocation::GenerateCode(MaglevAssembler* masm,
+                                 const ProcessingState& state) {
+  __ Add(ToRegister(result()), ToRegister(BaseAllocationInput()), offset());
 }
 
 void ArgumentsLength::SetValueLocationConstraints() { DefineAsRegister(this); }
@@ -396,10 +389,10 @@ void Int32Min::GenerateCode(MaglevAssembler* masm,
                             const ProcessingState& state) {
   Register left = ToRegister(LeftInput()).W();
   Register out = ToRegister(result()).W();
-  if (!RightInput().operand().IsRegister()) {
-    DCHECK_EQ(*TryGetInt32ConstantInput(kRightIndex), 0);
-    __ Cmp(left, 0);
-    __ Csel(out, left, wzr, lt);
+  if (auto right_const = TryGetInt32ConstantInput(kRightIndex);
+      right_const && *right_const == 0) {
+    // left >> 31 is all ones for a negative left and 0 otherwise.
+    __ And(out, left, Operand(left, ASR, 31));
   } else {
     Register right = ToRegister(RightInput()).W();
     __ Cmp(left, right);
@@ -422,10 +415,10 @@ void Int32Max::GenerateCode(MaglevAssembler* masm,
                             const ProcessingState& state) {
   Register left = ToRegister(LeftInput()).W();
   Register out = ToRegister(result()).W();
-  if (!RightInput().operand().IsRegister()) {
-    DCHECK_EQ(*TryGetInt32ConstantInput(kRightIndex), 0);
-    __ Cmp(left, 0);
-    __ Csel(out, left, wzr, gt);
+  if (auto right_const = TryGetInt32ConstantInput(kRightIndex);
+      right_const && *right_const == 0) {
+    // left >> 31 is all ones for a negative left and 0 otherwise.
+    __ Bic(out, left, Operand(left, ASR, 31));
   } else {
     Register right = ToRegister(RightInput()).W();
     __ Cmp(left, right);
@@ -1299,43 +1292,39 @@ void LoadDictionaryField::GenerateCode(MaglevAssembler* masm,
   __ LoadTaggedField(properties, object,
                      offsetof(JSReceiver, properties_or_hash_));
 
-  if (!V8_ENABLE_SWISS_NAME_DICTIONARY_BOOL) {
-    int entry_index = NameDictionary::kElementsStartIndex +
-                      dictionary_index() * NameDictionary::kEntrySize;
-    int max_index = entry_index + NameDictionary::kEntrySize - 1;
+  int entry_index = NameDictionary::kElementsStartIndex +
+                    dictionary_index() * NameDictionary::kEntrySize;
+  int max_index = entry_index + NameDictionary::kEntrySize - 1;
 
-    Register length = temps.Acquire();
-    __ Ldr(length.W(),
-           FieldMemOperand(properties, FixedArrayBase::kLengthOffset));
-    __ Cmp(length.W(), Immediate(max_index));
-    __ JumpIf(ls, deferred_fallback);
+  Register length = temps.Acquire();
+  __ Ldr(length.W(),
+         FieldMemOperand(properties, FixedArrayBase::kLengthOffset));
+  __ Cmp(length.W(), Immediate(max_index));
+  __ JumpIf(ls, deferred_fallback);
 
-    Register scratch = length;
-    int key_offset = NameDictionary::OffsetOfElementAt(
-        entry_index + NameDictionary::kEntryKeyIndex);
-    __ LoadTaggedField(scratch, properties, key_offset);
-    __ CompareTaggedAndJumpIf(scratch, name().object(), kNotEqual,
-                              deferred_fallback);
+  Register scratch = length;
+  int key_offset = NameDictionary::OffsetOfElementAt(
+      entry_index + NameDictionary::kEntryKeyIndex);
+  __ LoadTaggedField(scratch, properties, key_offset);
+  __ CompareTaggedAndJumpIf(scratch, name().object(), kNotEqual,
+                            deferred_fallback);
 
-    // PropertyDetails is stored as a Smi, so we can test the KindField bit in
-    // place without decompressing or untagging. This works for both 31-bit and
-    // 32-bit Smis because LoadTaggedFieldWithoutDecompressing loads the full
-    // tagged width and kSmiShift accounts for the Smi tag offset.
-    static_assert(PropertyDetails::KindField::kSize == 1);
-    static_assert(static_cast<int>(PropertyKind::kData) == 0);
-    __ LoadTaggedFieldWithoutDecompressing(
-        scratch, properties,
-        NameDictionary::OffsetOfElementAt(entry_index +
-                                          NameDictionary::kEntryDetailsIndex));
-    __ Tbnz(scratch, kSmiShift + PropertyDetails::KindField::kShift,
-            deferred_fallback);
+  // PropertyDetails is stored as a Smi, so we can test the KindField bit in
+  // place without decompressing or untagging. This works for both 31-bit and
+  // 32-bit Smis because LoadTaggedFieldWithoutDecompressing loads the full
+  // tagged width and kSmiShift accounts for the Smi tag offset.
+  static_assert(PropertyDetails::KindField::kSize == 1);
+  static_assert(static_cast<int>(PropertyKind::kData) == 0);
+  __ LoadTaggedFieldWithoutDecompressing(
+      scratch, properties,
+      NameDictionary::OffsetOfElementAt(entry_index +
+                                        NameDictionary::kEntryDetailsIndex));
+  __ Tbnz(scratch, kSmiShift + PropertyDetails::KindField::kShift,
+          deferred_fallback);
 
-    __ LoadTaggedField(result_reg, properties,
-                       NameDictionary::OffsetOfElementAt(
-                           entry_index + NameDictionary::kEntryValueIndex));
-  } else {
-    UNREACHABLE();
-  }
+  __ LoadTaggedField(result_reg, properties,
+                     NameDictionary::OffsetOfElementAt(
+                         entry_index + NameDictionary::kEntryValueIndex));
 
   __ bind(*done);
 }

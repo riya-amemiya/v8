@@ -4725,18 +4725,35 @@ TEST_F(InterpreterTest, InterpreterGetBytecodeHandler) {
   CHECK_EQ(add_wide_handler->builtin_id(), Builtin::kAddWideHandler);
 }
 
+namespace {
+
+// Returns the function that |source| evaluates to, compiled lazily, i.e. not
+// together with the top-level code.
+DirectHandle<JSFunction> CompileLazyFunction(Isolate* isolate,
+                                             const char* source) {
+  DirectHandle<JSFunction> function =
+      Cast<JSFunction>(v8::Utils::OpenDirectHandle(
+          *v8::Local<v8::Function>::Cast(CompileRun(source))));
+  CHECK(!function->shared()->is_compiled());
+  IsCompiledScope is_compiled_scope;
+  CHECK(Compiler::Compile(isolate, function, Compiler::CLEAR_EXCEPTION,
+                          &is_compiled_scope));
+  return function;
+}
+
+}  // namespace
+
 TEST_F(InterpreterTest, InterpreterCollectSourcePositions) {
   v8_flags.enable_lazy_source_positions.Set(true);
   v8_flags.stress_lazy_source_positions.Set(false);
 
   const char* source =
-      "(function () {\n"
+      "function f() {\n"
       "  return 1;\n"
-      "})";
+      "}\n"
+      "f";
 
-  DirectHandle<JSFunction> function =
-      Cast<JSFunction>(v8::Utils::OpenDirectHandle(
-          *v8::Local<v8::Function>::Cast(CompileRun(source))));
+  DirectHandle<JSFunction> function = CompileLazyFunction(i_isolate(), source);
 
   DirectHandle<SharedFunctionInfo> sfi(function->shared(), i_isolate());
   DirectHandle<BytecodeArray> bytecode_array(sfi->GetBytecodeArray(i_isolate()),
@@ -4756,13 +4773,12 @@ TEST_F(InterpreterTest, InterpreterCollectSourcePositions_StackOverflow) {
   v8_flags.stress_lazy_source_positions.Set(false);
 
   const char* source =
-      "(function () {\n"
+      "function f() {\n"
       "  return 1;\n"
-      "})";
+      "}\n"
+      "f";
 
-  DirectHandle<JSFunction> function =
-      Cast<JSFunction>(v8::Utils::OpenDirectHandle(
-          *v8::Local<v8::Function>::Cast(CompileRun(source))));
+  DirectHandle<JSFunction> function = CompileLazyFunction(i_isolate(), source);
 
   DirectHandle<SharedFunctionInfo> sfi(function->shared(), i_isolate());
   DirectHandle<BytecodeArray> bytecode_array(sfi->GetBytecodeArray(i_isolate()),
@@ -4794,16 +4810,15 @@ TEST_F(InterpreterTest, InterpreterCollectSourcePositions_ThrowFrom1stFrame) {
 
   const char* source =
       R"javascript(
-      (function () {
+      function f() {
         throw new Error();
-      });
+      }
+      f;
       )javascript";
 
-  DirectHandle<JSFunction> function = Cast<JSFunction>(v8::Utils::OpenHandle(
-      *v8::Local<v8::Function>::Cast(CompileRun(source))));
+  DirectHandle<JSFunction> function = CompileLazyFunction(i_isolate(), source);
 
   DirectHandle<SharedFunctionInfo> sfi(function->shared(), i_isolate());
-  // This is the bytecode for the top-level iife.
   DirectHandle<BytecodeArray> bytecode_array(sfi->GetBytecodeArray(i_isolate()),
                                              i_isolate());
   CHECK(!bytecode_array->HasSourcePositionTable());
@@ -4827,18 +4842,17 @@ TEST_F(InterpreterTest, InterpreterCollectSourcePositions_ThrowFrom2ndFrame) {
 
   const char* source =
       R"javascript(
-      (function () {
+      function f() {
         (function () {
           throw new Error();
         })();
-      });
+      }
+      f;
       )javascript";
 
-  DirectHandle<JSFunction> function = Cast<JSFunction>(v8::Utils::OpenHandle(
-      *v8::Local<v8::Function>::Cast(CompileRun(source))));
+  DirectHandle<JSFunction> function = CompileLazyFunction(i_isolate(), source);
 
   DirectHandle<SharedFunctionInfo> sfi(function->shared(), i_isolate());
-  // This is the bytecode for the top-level iife.
   DirectHandle<BytecodeArray> bytecode_array(sfi->GetBytecodeArray(i_isolate()),
                                              i_isolate());
   CHECK(!bytecode_array->HasSourcePositionTable());
@@ -4854,6 +4868,43 @@ TEST_F(InterpreterTest, InterpreterCollectSourcePositions_ThrowFrom2ndFrame) {
   // The exception was caught but source positions were not retrieved from it so
   // there should be no source position table.
   CHECK(!bytecode_array->HasSourcePositionTable());
+}
+
+TEST_F(InterpreterTest, InterpreterEagerSourcePositionsForRunOnceCode) {
+  v8_flags.enable_lazy_source_positions.Set(true);
+  v8_flags.stress_lazy_source_positions.Set(false);
+
+  // Top-level code.
+  {
+    v8::Local<v8::Script> script =
+        v8::Script::Compile(context(), NewString("function f() {} f();"))
+            .ToLocalChecked();
+    DirectHandle<JSFunction> toplevel =
+        Cast<JSFunction>(v8::Utils::OpenDirectHandle(*script));
+    CHECK(toplevel->shared()
+              ->GetBytecodeArray(i_isolate())
+              ->HasSourcePositionTable());
+  }
+
+  // A function compiled together with the top-level code.
+  {
+    DirectHandle<JSFunction> function = Cast<JSFunction>(
+        v8::Utils::OpenDirectHandle(*v8::Local<v8::Function>::Cast(
+            CompileRun("(function () { return 1; })"))));
+    CHECK(function->shared()->is_compiled());
+    CHECK(function->shared()
+              ->GetBytecodeArray(i_isolate())
+              ->HasSourcePositionTable());
+  }
+
+  // A function compiled on its own.
+  {
+    DirectHandle<JSFunction> function =
+        CompileLazyFunction(i_isolate(), "function g() { return 1; } g");
+    CHECK(!function->shared()
+               ->GetBytecodeArray(i_isolate())
+               ->HasSourcePositionTable());
+  }
 }
 
 namespace {
@@ -4881,17 +4932,17 @@ TEST_F(InterpreterTest, InterpreterCollectSourcePositions_GenerateStackTrace) {
 
   const char* source =
       R"javascript(
-      (function () {
+      function f() {
         try {
           throw new Error();
         } catch (e) {
           return e.stack;
         }
-      });
+      }
+      f;
       )javascript";
 
-  DirectHandle<JSFunction> function = Cast<JSFunction>(v8::Utils::OpenHandle(
-      *v8::Local<v8::Function>::Cast(CompileRun(source))));
+  DirectHandle<JSFunction> function = CompileLazyFunction(i_isolate(), source);
 
   DirectHandle<SharedFunctionInfo> sfi(function->shared(), i_isolate());
   DirectHandle<BytecodeArray> bytecode_array(sfi->GetBytecodeArray(i_isolate()),
@@ -4903,7 +4954,7 @@ TEST_F(InterpreterTest, InterpreterCollectSourcePositions_GenerateStackTrace) {
         Execution::Call(i_isolate(), function,
                         i_isolate()->factory()->undefined_value(), {})
             .ToHandleChecked();
-    CheckStringEqual("Error\n    at <anonymous>:4:17", result);
+    CheckStringEqual("Error\n    at f (<anonymous>:4:17)", result);
   }
 
   CHECK(bytecode_array->HasSourcePositionTable());
@@ -5055,6 +5106,120 @@ TEST_F(InterpreterTest, UnoptimizedFrameSlotAlignment) {
         .ToHandleChecked();
   }
   CHECK_EQ(callback_count, static_cast<int>(arraysize(sources) * 2));
+}
+
+TEST_F(InterpreterTest, JumpLoopOsrToBaselineClobbersAccumulator) {
+  if (v8_flags.jitless) return;
+  SaveFlags save_flags;
+  v8_flags.always_sparkplug.Set(false);
+  v8_flags.sparkplug.Set(true);
+  v8_flags.use_osr.Set(true);
+  v8_flags.ignition_reo.Set(false);
+  v8_flags.ignition_elide_noneffectful_bytecodes.Set(false);
+
+  static int call_count = 0;
+  v8::Isolate* v8_isolate = reinterpret_cast<v8::Isolate*>(i_isolate());
+  v8::Local<v8::FunctionTemplate> check_osr_and_gc_tmpl =
+      v8::FunctionTemplate::New(
+          v8_isolate, [](const v8::FunctionCallbackInfo<v8::Value>& info) {
+            Isolate* isolate = reinterpret_cast<Isolate*>(info.GetIsolate());
+            JavaScriptStackFrameIterator it(isolate);
+            CHECK(!it.done());
+            if (call_count == 0) {
+              // Iteration 0 must execute in Ignition; compile Sparkplug now so
+              // the upcoming JumpLoop OSRs via
+              // InterpreterOnStackReplacement_ToBaseline.
+              CHECK_EQ(it.frame()->type(), StackFrame::INTERPRETED);
+              DirectHandle<JSFunction> func(it.frame()->function(), isolate);
+              IsCompiledScope is_compiled_scope(
+                  func->shared()->is_compiled_scope(isolate));
+              CHECK(Compiler::CompileBaseline(isolate, func,
+                                              Compiler::CLEAR_EXCEPTION,
+                                              &is_compiled_scope));
+            } else {
+              // Iteration 1 must execute in Sparkplug after OSR. Trigger a
+              // young-gen GC while the captured accumulator is live in the
+              // baseline frame's register file.
+              CHECK_EQ(it.frame()->type(), StackFrame::BASELINE);
+              isolate->heap()->CollectGarbage(
+                  NEW_SPACE, GarbageCollectionReason::kTesting);
+            }
+            call_count++;
+          });
+  Handle<JSFunction> callback = Cast<JSFunction>(v8::Utils::OpenHandle(
+      *check_osr_and_gc_tmpl->GetFunction(context()).ToLocalChecked()));
+
+  for (OperandScale expected_scale :
+       {OperandScale::kSingle, OperandScale::kDouble}) {
+    FeedbackVectorSpec feedback_spec(zone());
+    FeedbackSlot call_slot = feedback_spec.AddCallICSlot();
+    if (expected_scale == OperandScale::kDouble) {
+      // Pad feedback slots so JumpLoop's feedback slot index > 255 and emits a
+      // Wide prefix, exercising prefix-skipping in AssertBytecodeEqual.
+      for (int i = 0; i < 256; ++i) {
+        feedback_spec.AddJumpLoopSlot();
+      }
+    }
+    FeedbackSlot jump_loop_slot = feedback_spec.AddJumpLoopSlot();
+    Handle<i::FeedbackMetadata> metadata =
+        FeedbackMetadata::New(i_isolate(), &feedback_spec);
+
+    // On iteration 0 (Ignition), callback compiles Sparkplug code and JumpLoop
+    // OSRs to it at loop_header. On iteration 1 (Sparkplug), loop_header
+    // immediately captures the accumulator, calls callback (which verifies the
+    // BASELINE frame and triggers Scavenge), and returns the captured value.
+    BytecodeArrayBuilder builder(zone(), 2, 2, &feedback_spec);
+    Register counter(0);
+    Register captured_acc(1);
+    Register callback_arg = builder.Parameter(0);
+    BytecodeLoopHeader loop_header;
+    BytecodeLabel done;
+
+    builder.LoadLiteral(Smi::zero())
+        .StoreAccumulatorInRegister(counter)
+        .LoadLiteral(Smi::FromInt(42))
+        .Bind(&loop_header)
+        .StoreAccumulatorInRegister(captured_acc)
+        .CallUndefinedReceiver(callback_arg, RegisterList(),
+                               GetIndex(call_slot))
+        .LoadAccumulatorWithRegister(counter)
+        .UnaryOperation(Token::kInc)
+        .StoreAccumulatorInRegister(counter)
+        .LoadLiteral(Smi::FromInt(2))
+        .CompareReference(counter)
+        .JumpIfTrue(BytecodeArrayBuilder::ToBooleanMode::kAlreadyBoolean, &done)
+        // Use an odd loop_depth so an unclobbered raw loop_depth in the
+        // accumulator looks like a tagged HeapObject and crashes Scavenge.
+        .JumpLoop(&loop_header, 1, 0, GetIndex(jump_loop_slot))
+        .Bind(&done)
+        .LoadAccumulatorWithRegister(captured_acc)
+        .Return();
+
+    Handle<BytecodeArray> bytecode_array = builder.ToBytecodeArray(i_isolate());
+
+    // Verify that JumpLoop was emitted with the expected OperandScale.
+    {
+      BytecodeArrayIterator iterator(bytecode_array);
+      bool found_jump_loop = false;
+      while (!iterator.done()) {
+        if (iterator.current_bytecode() == Bytecode::kJumpLoop) {
+          CHECK_EQ(iterator.current_operand_scale(), expected_scale);
+          found_jump_loop = true;
+          break;
+        }
+        iterator.Advance();
+      }
+      CHECK(found_jump_loop);
+    }
+
+    InterpreterTester tester(i_isolate(), bytecode_array, metadata);
+    auto callable = tester.GetCallable<Handle<Object>>();
+
+    call_count = 0;
+    DirectHandle<Object> result = callable(callback).ToHandleChecked();
+    CHECK_EQ(call_count, 2);
+    CHECK(IsUndefined(*result));
+  }
 }
 #endif  // V8_ENABLE_SPARKPLUG
 

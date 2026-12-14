@@ -222,13 +222,6 @@ DebugEvaluate::ContextBuilder::ContextBuilder(Isolate* isolate,
     return;
   }
 
-  if (scope_iterator_.InInnerScope()) {
-    evaluation_context_ =
-        handle(frame_inspector_.GetFunction()->context(), isolate);
-  } else {
-    evaluation_context_ = scope_iterator_.EvaluationContext();
-  }
-
   // To evaluate as if we were running eval at the point of the debug break,
   // we reconstruct the context chain as follows:
   //  - To make stack-allocated variables visible, we materialize them and
@@ -277,6 +270,23 @@ DebugEvaluate::ContextBuilder::ContextBuilder(Isolate* isolate,
       context_chain_element.wrapped_context = scope_iterator_.CurrentContext();
     }
     context_chain_.push_back(context_chain_element);
+  }
+
+  Tagged<Context> function_context = frame_inspector_.GetFunction()->context();
+  if (scope_iterator_.InInnerScope() ||
+      (!context_chain_.empty() && (function_context->IsDebugEvaluateContext() ||
+                                   function_context->IsModuleContext()))) {
+    // Preserve the enclosing context when stopping early at ScopeTypeScript,
+    // the DebugEvaluateContext wrapper for closures created inside
+    // debug-evaluate (which ScopeIterator unwraps), and the ModuleContext for
+    // top-level module functions (which ScopeIterator::Next() steps past when
+    // leaving MODULE_SCOPE).
+    evaluation_context_ = handle(function_context, isolate);
+  } else {
+    // Use ScopeIterator's unwound enclosing context rather than
+    // JSFunction::context(), which cached recursive direct eval overwrites
+    // in place across activations.
+    evaluation_context_ = scope_iterator_.EvaluationContext();
   }
 
   DirectHandle<ScopeInfo> scope_info =
@@ -1049,6 +1059,8 @@ DebugInfo::SideEffectState BuiltinGetSideEffectState(Builtin id) {
     case Builtin::kSetPrototypeAdd:
     case Builtin::kSetPrototypeClear:
     case Builtin::kSetPrototypeDelete:
+    // WeakSet builtins.
+    case Builtin::kWeakSetPrototypeAdd:
     // Array builtins.
     case Builtin::kArrayIteratorPrototypeNext:
     case Builtin::kArrayPrototypeFill:
@@ -1065,6 +1077,8 @@ DebugInfo::SideEffectState BuiltinGetSideEffectState(Builtin id) {
     case Builtin::kMapPrototypeClear:
     case Builtin::kMapPrototypeDelete:
     case Builtin::kMapPrototypeSet:
+    // WeakMap builtins.
+    case Builtin::kWeakMapPrototypeSet:
     // Date builtins.
     case Builtin::kDatePrototypeSetDate:
     case Builtin::kDatePrototypeSetFullYear:
@@ -1506,6 +1520,7 @@ static bool TransitivelyCalledBuiltinHasNoSideEffect(Builtin caller,
     case Builtin::kGetProperty:
     case Builtin::kGetPropertyWithReceiver:
     case Builtin::kGroupByGeneric:
+    case Builtin::kHasOwnProperty:
     case Builtin::kHasProperty:
     case Builtin::kCreateHTML:
     case Builtin::kMapIteratorToList:
@@ -1559,6 +1574,18 @@ static bool TransitivelyCalledBuiltinHasNoSideEffect(Builtin caller,
 #endif  // V8_IS_TSAN
     case Builtin::kWeakMapLookupHashIndex:
       return true;
+    case Builtin::kMapSet:
+      return caller == Builtin::kMapConstructor;
+    case Builtin::kSetAdd:
+      return caller == Builtin::kSetConstructor;
+    case Builtin::kWeakCollectionSet:
+      switch (caller) {
+        case Builtin::kWeakMapConstructor:
+        case Builtin::kWeakSetConstructor:
+          return true;
+        default:
+          return false;
+      }
     case Builtin::kJoinStackPop:
     case Builtin::kJoinStackPush:
       switch (caller) {

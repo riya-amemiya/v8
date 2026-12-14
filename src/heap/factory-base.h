@@ -18,11 +18,10 @@
 #include "src/objects/instance-type.h"
 #include "src/roots/roots.h"
 #ifndef V8_METAGEN_GENERATION_PASS
-// Forward declarations only, and generated after the metagen harvest
-// parses this header. The harvest reads class definitions, so nothing
-// it collects comes from here. The checked-in copy under src/gen/ if
-// v8_use_checked_in_generated_headers, the generated header otherwise.
-// See src/gen/README.md.
+// Generated after metagen parses this header. It only contains forward
+// declarations, which metagen does not need. The checked-in copy under
+// src/gen/ if v8_use_checked_in_generated_headers, the generated header
+// otherwise. See src/gen/README.md.
 #ifdef V8_USE_CHECKED_IN_GENERATED_HEADERS
 #include "src/gen/intl-wasm/class-forward-declarations.h"  // IWYU pragma: export
 #else
@@ -428,13 +427,6 @@ class FactoryBase {
   );
 
   Handle<ClassPositions> NewClassPositions(int start, int end);
-
-  Handle<SwissNameDictionary> NewSwissNameDictionary(
-      uint32_t at_least_space_for = kSwissNameDictionaryInitialCapacity,
-      AllocationType allocation = AllocationType::kYoung);
-
-  Handle<SwissNameDictionary> NewSwissNameDictionaryWithCapacity(
-      uint32_t capacity, AllocationType allocation);
 
   DirectHandle<FunctionTemplateRareData> NewFunctionTemplateRareData();
 

@@ -278,9 +278,6 @@ VisitorId Map::GetVisitorId(Tagged<Map> map) {
     case SMALL_ORDERED_NAME_DICTIONARY_TYPE:
       return kVisitSmallOrderedNameDictionary;
 
-    case SWISS_NAME_DICTIONARY_TYPE:
-      return kVisitSwissNameDictionary;
-
     case SHARED_FUNCTION_INFO_TYPE:
       return kVisitSharedFunctionInfo;
 
@@ -1299,9 +1296,12 @@ bool Map::ShouldCheckForReadOnlyElementsInPrototypeChain(Isolate* isolate) {
 
     Tagged<JSObject> current = iter.GetCurrent<JSObject>();
     ElementsKind elements_kind = current->GetElementsKind();
-    // If this prototype has TypedArray elements kind, we won't look any further
-    // in the prototype chain, so we can return early.
-    if (IsTypedArrayElementsKind(elements_kind)) return false;
+    // TypedArray prototypes intercept integer-indexed stores and swallow
+    // out-of-bounds or detached-buffer writes instead of letting the receiver
+    // define an own element.
+    if (IsTypedArrayOrRabGsabTypedArrayElementsKind(elements_kind)) {
+      return true;
+    }
     if (IsFrozenElementsKind(elements_kind)) return true;
 
     if (IsDictionaryElementsKind(elements_kind) &&

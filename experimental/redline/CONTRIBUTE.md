@@ -123,7 +123,7 @@ const int calls = 1 + r.SmallCount(kAtomicsOpsMaxCalls.AsInt() - 1);
 Rules:
 
 - Every probability, count and limit in a component is a tunable. Do not write a number in the code.
-- The name starts with the owner: `generators.<Generator>.`, `mutators.<Mutator>.`, `codegen.<helper>.`, `minimizer.<reducer>.`, `material.`, `selection.swarm.`, `salvage.`, `prelude.`, `explore.`, `target.`, `wasm.typing.`, `wasm.synth.` or `flags.` (d8 flags). The `flags.` tunables set probabilities for `maglev`, `turbolev` and `runtime`. The `fuzzilli` profile keeps the fixed numbers of Fuzzilli.
+- The name starts with the owner: `generators.<Generator>.`, `mutators.<Mutator>.`, `codegen.<helper>.`, `minimizer.<reducer>.`, `material.`, `selection.swarm.`, `salvage.`, `prelude.`, `explore.`, `selfdiff.`, `target.`, `wasm.typing.`, `wasm.synth.` or `flags.` (d8 flags). The `flags.` tunables set probabilities for `maglev`, `turbolev` and `runtime`. The `fuzzilli` profile keeps the fixed numbers of Fuzzilli.
 - New WebAssembly tunables follow one naming rule: probabilities use `*_chance`, weights use `*_weight` and upper bounds use `max_*`.
 - When you replace a number in existing code, the default is the old number. Then the behavior does not change.
 - `redline fuzz --help-tunables` lists all tunables. The flag `--tunable=NAME=VALUE` and the `tunables` block set them. The flag also works with `mutate` and `audit`.
@@ -169,7 +169,9 @@ A generator gets a `GenContext` (`generators/generator.h`):
 | Member | Use |
 |---|---|
 | `ctx.syntax` | the syntactic context at the insertion point: `strict`, `in_function`, `in_loop`, `in_async` and others |
-| `ctx.visible` | the variables that are visible and initialized at the insertion point, innermost first, each with a type guess (`JsType`) |
+| `ctx.visible` | the variables that are visible and initialized at the insertion point, innermost first, each with a type guess (`JsType`) and `is_namespace` flag |
+| `ctx.FindVisible(name)` | the innermost visible `Variable` with `name`, or `nullptr` |
+| `ctx.InfoOf(name)` | the `BindingInfo` facts for the innermost visible binding with `name`, keyed by declaration identifier |
 | `ctx.rng()` | the random generator of the worker. Use only this one: the same seed must give the same program. |
 | `ctx.tree()` | the tree that owns the new nodes (`T(ctx)` in `generators.cc`) |
 | `ctx.depth`, `ctx.max_depth` | the nesting depth of generated code |
@@ -850,7 +852,8 @@ $ cat experimental/redline/presets/maglev.json
   "stages": {"mutate": {"focus_chain": 0.3}},
   "selection": {"seeds": {"strategy": "rarity"}, "partners": {"strategy": "rarity-partner"}, "mutators": {"strategy": "adaptive", "params": {"weights": {"JitCompound": 0.5}}},
     "generators": {"strategy": "adaptive", "params": {"weights": {
-      "JitOptimize": 8, "JitTricky": 4, "Deopt": 3, "LazyDeopt": 3, "OsrLoop": 3, "ElementsKind": 4, "ShapeChange": 3}}}}
+      "JitOptimize": 8, "JitTricky": 4, "Deopt": 3, "LazyDeopt": 3, "OsrLoop": 3, "ElementsKind": 4, "ShapeChange": 3}}}},
+  "tunables": {"prelude.on_demand": 1, "explore.timeout_factor": 1, "salvage.chance": 0}
 }
 ```
 
@@ -859,6 +862,7 @@ $ cat experimental/redline/presets/maglev.json
 - `stages.mutate.focus_chain` focuses that share of mutation chains on one function body.
 - `selection` sets the strategies. All presets use the strategies of the latest A/B experiment: `rarity`, `rarity-partner` and `adaptive`.
 - `weights` replaces the base weight of the named mutators and generators. The other components keep their built-in weight.
+- `tunables` sets `prelude.on_demand` to 1, `explore.timeout_factor` to 1 and `salvage.chance` to 0.
 
 ### 8.2 Make your own preset
 
@@ -896,7 +900,8 @@ An unknown generator, tunable, strategy or key stops `redline fuzz` before any d
 
 - Do not raise the weight of a generator that resembles one known bug. The A/B results must stay valid for every preset.
 - Keep `WasmModule` at weight 0, except in the `wasm` preset. The A/B experiment compares JavaScript-only runs.
-- Measure a preset with section 10 before you commit it. A new preset also needs `redline selftest --offline`: it loads every preset.
+- Set `prelude.on_demand` to 1, `explore.timeout_factor` to 1 and `salvage.chance` to 0 in every built-in preset.
+- Measure a preset with section 10 before you commit it. A new preset also needs `redline selftest --offline`: it loads every preset and checks all three tunables.
 
 ---
 

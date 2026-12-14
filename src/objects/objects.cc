@@ -1292,42 +1292,6 @@ MaybeDirectHandle<Object> Object::GetLengthFromArrayLike(
   return Object::ToLength(isolate, val);
 }
 
-MaybeHandle<Object> Object::InstantiateIfLazyClosure(
-    LookupIterator* it, DirectHandle<Object> value) {
-  DirectHandle<SharedFunctionInfo> shared;
-  if (TryCast<SharedFunctionInfo>(value, &shared)) {
-    DirectHandle<JSObject> holder = it->GetHolder<JSObject>();
-    DCHECK(holder->map()->is_prototype_map());
-    if (Tagged<PrototypeSharedClosureInfo> closure_info;
-        holder->map()->TryGetPrototypeSharedClosureInfo(&closure_info)) {
-      int current_slot = shared->feedback_slot();
-
-      DirectHandle<FeedbackCell> feedback_cell(
-          closure_info->closure_feedback_cell_array()->get(current_slot),
-          it->isolate());
-      auto val = Factory::JSFunctionBuilder{it->isolate(), shared,
-                                            DirectHandle<Context>::New(
-                                                closure_info->context(),
-                                                it->isolate())}
-                     .set_feedback_cell(feedback_cell)
-                     .set_allocation_type(AllocationType::kYoung)
-                     .Build();
-      LookupIterator it2(it->isolate(), holder, it->GetName(),
-                         LookupIterator::OWN_SKIP_INTERCEPTOR);
-      DCHECK_EQ(it2.state(), LookupIterator::DATA);
-      bool result =
-          Object::SetProperty(&it2, val, StoreOrigin::kNamed).ToChecked();
-      CHECK(result);  // This store must not throw and must not fail.
-      return val;
-    } else {
-      // If there is still and SFI stored as property at this stage,
-      // there should be a closure info for it.
-      UNREACHABLE();
-    }
-  }
-  return MaybeHandle<Object>();
-}
-
 // static
 MaybeHandle<Object> Object::GetProperty(LookupIterator* it,
                                         bool is_global_reference) {
@@ -1387,20 +1351,8 @@ MaybeHandle<Object> Object::GetProperty(LookupIterator* it,
         return GetPropertyWithAccessor(it);
       case LookupIterator::TYPED_ARRAY_INDEX_NOT_FOUND:
         return it->isolate()->factory()->undefined_value();
-      case LookupIterator::DATA: {
-        if (!v8_flags.proto_assign_seq_lazy_func_opt) {
-          return it->GetDataValue();
-        } else {
-          DirectHandle<Object> value = it->GetDataValue();
-          MaybeHandle<Object> ret = InstantiateIfLazyClosure(it, value);
-          if (!ret.IsEmpty()) {
-            return ret;
-          }
-
-          return indirect_handle(value, it->isolate());
-        }
-      }
-
+      case LookupIterator::DATA:
+        return it->GetDataValue();
       case LookupIterator::STRING_LOOKUP_START_OBJECT:
         return it->GetStringPropertyValue();
       case LookupIterator::NOT_FOUND:
@@ -2131,10 +2083,6 @@ int HeapObject::SizeFromMapSlow(Tagged<Map> map) const {
     return SmallOrderedNameDictionary::SizeFor(
         UncheckedCast<SmallOrderedNameDictionary>(this)->Capacity());
   }
-  if (instance_type == SWISS_NAME_DICTIONARY_TYPE) {
-    return SwissNameDictionary::SizeFor(
-        UncheckedCast<SwissNameDictionary>(this)->Capacity());
-  }
   if (instance_type == PROPERTY_ARRAY_TYPE) {
     return PropertyArray::SizeFor(
         UncheckedCast<PropertyArray>(this)->length(kAcquireLoad).value());
@@ -2233,7 +2181,6 @@ bool HeapObject::NeedsRehashing(InstanceType instance_type) const {
     case SMALL_ORDERED_HASH_MAP_TYPE:
     case SMALL_ORDERED_HASH_SET_TYPE:
     case SMALL_ORDERED_NAME_DICTIONARY_TYPE:
-    case SWISS_NAME_DICTIONARY_TYPE:
     case JS_MAP_TYPE:
     case JS_SET_TYPE:
       return true;
@@ -2260,7 +2207,6 @@ bool HeapObject::CanBeRehashed() const {
     case GLOBAL_DICTIONARY_TYPE:
     case NUMBER_DICTIONARY_TYPE:
     case SIMPLE_NUMBER_DICTIONARY_TYPE:
-    case SWISS_NAME_DICTIONARY_TYPE:
       return true;
     case DESCRIPTOR_ARRAY_TYPE:
       return true;
@@ -2292,9 +2238,6 @@ void HeapObject::RehashBasedOnMap(IsolateT* isolate) {
       break;
     case REGISTERED_SYMBOL_TABLE_TYPE:
       Cast<RegisteredSymbolTable>(this)->Rehash(isolate);
-      break;
-    case SWISS_NAME_DICTIONARY_TYPE:
-      Cast<SwissNameDictionary>(this)->Rehash(isolate);
       break;
     case GLOBAL_DICTIONARY_TYPE:
       Cast<GlobalDictionary>(this)->Rehash(isolate);
@@ -2354,10 +2297,10 @@ void HeapObject::RehashBasedOnMap(IsolateT* isolate) {
 template void HeapObject::RehashBasedOnMap(Isolate* isolate);
 template void HeapObject::RehashBasedOnMap(LocalIsolate* isolate);
 
-bool HeapObject::CheckRequiredAlignment() const {
+bool HeapObject::CheckRequiredAlignment(const Isolate* isolate) const {
   const InSharedSpace in_shared_space{HeapLayout::InWritableSharedSpace(this)};
   const InTrustedSpace in_trusted_space{
-      TrustedHeapLayout::InTrustedSpace(this)};
+      TrustedHeapLayout::InTrustedSpace(isolate, this)};
   AllocationAlignment alignment =
       HeapObject::RequiredAlignment(in_shared_space, in_trusted_space, map());
   CHECK_EQ(0, MainAllocator::GetFillToAlign(address(), alignment));
@@ -3672,20 +3615,12 @@ Maybe<bool> JSProxy::SetPrivateSymbol(Isolate* isolate,
 
   PropertyDetails details(PropertyKind::kData, DONT_ENUM,
                           PropertyConstness::kMutable);
-  if constexpr (V8_ENABLE_SWISS_NAME_DICTIONARY_BOOL) {
-    DirectHandle<SwissNameDictionary> dict(proxy->property_dictionary_swiss(),
-                                           isolate);
-    DirectHandle<SwissNameDictionary> result =
-        SwissNameDictionary::Add(isolate, dict, private_name, value, details);
-    if (!dict.is_identical_to(result)) proxy->SetProperties(*result);
-  } else {
-    DirectHandle<NameDictionary> dict(proxy->property_dictionary(), isolate);
-    DirectHandle<NameDictionary> result;
-    ASSIGN_RETURN_ON_EXCEPTION(
-        isolate, result,
-        NameDictionary::Add(isolate, dict, private_name, value, details));
-    if (!dict.is_identical_to(result)) proxy->SetProperties(*result);
-  }
+  DirectHandle<NameDictionary> dict(proxy->property_dictionary(), isolate);
+  DirectHandle<NameDictionary> result;
+  ASSIGN_RETURN_ON_EXCEPTION(
+      isolate, result,
+      NameDictionary::Add(isolate, dict, private_name, value, details));
+  if (!dict.is_identical_to(result)) proxy->SetProperties(*result);
   return Just(true);
 }
 

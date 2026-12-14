@@ -35,6 +35,7 @@ namespace internal {
 namespace maglev {
 
 enum class V8_NODISCARD EnsureTypeResult;
+enum class V8_NODISCARD CheckTypeResult;
 struct MaglevCallSiteInfo;
 class MaglevGraphBuilder;
 template <typename BaseT>
@@ -105,7 +106,7 @@ inline bool IsSupported(CpuOperation op) {
   UNREACHABLE();
 }
 
-enum class BranchResult {
+enum class V8_NODISCARD BranchResult {
   kDefault,
   kAlwaysTrue,
   kAlwaysFalse,
@@ -373,6 +374,44 @@ inline ReduceResult MaybeReduceResult::Checked() { return ReduceResult(*this); }
     return BuildAbort(AbortReason::kUnreachable); \
   }
 
+// Aborts the current block if {result} is kEmpty; otherwise assigns {variable}
+// to (result == kTrue). Requires an unqualified BuildAbort in scope.
+#define CHECK_TYPE_OR_ABORT(variable, result)       \
+  do {                                              \
+    CheckTypeResult res = (result);                 \
+    if (res == CheckTypeResult::kEmpty) {           \
+      return BuildAbort(AbortReason::kUnreachable); \
+    }                                               \
+    variable = (res == CheckTypeResult::kTrue);     \
+  } while (false)
+
+// Like CHECK_TYPE_OR_ABORT, but returns {} (Fail) if {result} is kFalse.
+#define CHECK_TYPE_OR_BAIL(result)                    \
+  do {                                                \
+    switch (result) {                                 \
+      case CheckTypeResult::kEmpty:                   \
+        return BuildAbort(AbortReason::kUnreachable); \
+      case CheckTypeResult::kFalse:                   \
+        return {};                                    \
+      case CheckTypeResult::kTrue:                    \
+        break;                                        \
+    }                                                 \
+  } while (false)
+
+// Like CHECK_TYPE_OR_ABORT, but returns {value} if {result} is kTrue.
+// {value} is evaluated lazily (only when {result} is kTrue).
+#define RETURN_IF_CHECK_TYPE(result, value)           \
+  do {                                                \
+    switch (result) {                                 \
+      case CheckTypeResult::kEmpty:                   \
+        return BuildAbort(AbortReason::kUnreachable); \
+      case CheckTypeResult::kTrue:                    \
+        return value;                                 \
+      case CheckTypeResult::kFalse:                   \
+        break;                                        \
+    }                                                 \
+  } while (false)
+
 template <typename BaseT>
 concept ReducerBaseWithKNA = requires(BaseT* b) { b->known_node_aspects(); };
 
@@ -434,8 +473,6 @@ concept ReducerBaseWithAllocationTracking = requires(BaseT* b) {
   b->TryBuildLoadTaggedFieldFromAllocation(std::declval<ValueNode*>(),
                                            std::declval<int>());
   b->TryGetNonEscapingAllocation(std::declval<ValueNode*>());
-  b->TryElideWriteBarrierForAllocation(std::declval<ValueNode*>(),
-                                       std::declval<ValueNode*>());
 };
 
 enum class UseReprHintRecording { kRecord, kDoNotRecord };
@@ -992,6 +1029,7 @@ class MaglevReducer {
   ReduceResult BuildCheckSmi(ValueNode* object);
   ReduceResult BuildCheckString(ValueNode* object);
   MaybeReduceResult TryFoldCheckNotHole(ValueNode* node);
+  MaybeReduceResult TryFoldConvertHoleToUndefined(ValueNode* node);
 
   ReduceResult BuildTaggedEqual(ValueNode* lhs, ValueNode* rhs);
   ReduceResult BuildTaggedEqual(ValueNode* lhs, RootIndex rhs_index);
@@ -1182,14 +1220,6 @@ class MaglevReducer {
       AllocationType allocation_type = AllocationType::kYoung);
   ReduceResult BuildAndAllocateJSArrayIterator(ValueNode* array,
                                                IterationKind iteration_kind);
-  void ClearCurrentAllocationBlock();
-  void SetCurrentAllocationBlock(AllocationBlock* block) {
-    current_allocation_block_ = block;
-  }
-  void AddNonEscapingUses(InlinedAllocation* allocation, int use_count);
-  AllocationBlock* current_allocation_block() const {
-    return current_allocation_block_;
-  }
 
   MaybeAssignedFlag GetContextMaybeAssigned(compiler::ScopeInfoRef scope_info,
                                             int index, VariableMode* mode);
@@ -1424,33 +1454,43 @@ class MaglevReducer {
   bool IsOriginalRegExpPrototypeMethod(compiler::MapRef regexp_initial_map,
                                        compiler::NameRef name,
                                        compiler::JSFunctionRef original);
+  // Returns {regexp}.lastIndex as an Int32 if KNA already knows it holds a
+  // non-negative Smi constant, without emitting any loads or deopt checks.
+  // Aborts with kUnreachable if the known lastIndex has an empty type.
+  MaybeReduceResult TryGetKnownNonNegativeSmiRegExpLastIndex(ValueNode* regexp);
   // Deopts unless {regexp}.lastIndex is a non-negative Smi, which the fast
   // regexp builtins require, and returns it as an Int32.
   ReduceResult BuildCheckRegExpLastIndex(ValueNode* regexp);
   // Returns the RegExpData of {regexp} if it is a regexp literal that nothing
   // has used yet. Such a regexp still has its initial data and a lastIndex of
-  // 0, so it execs from index 0 whatever its flags.
-  ValueNode* TryGetFreshRegExpLiteralData(ValueNode* regexp);
+  // 0, so it execs from index 0 whatever its flags. {uses_last_index} is set
+  // to whether exec writes lastIndex, i.e. the literal is global or sticky.
+  ValueNode* TryGetFreshRegExpLiteralData(ValueNode* regexp,
+                                          bool* uses_last_index);
   // Calls a fast regexp builtin through {call_exec}, unless the quick check of
   // {regexp} shows that it cannot match {subject}; the result is then
   // {no_match_result}. {literal_data} is the result of
-  // TryGetFreshRegExpLiteralData for {regexp}. {mode} names the builtin's start
-  // index. Beyond the lastIndex reset that the quick check does, a failing call
-  // must have no side effects.
+  // TryGetFreshRegExpLiteralData for {regexp}. If {known_last_index} is
+  // non-null, it is an already-validated non-negative Smi value as Int32.
+  // {mode} names the builtin's start index. Beyond the lastIndex reset that
+  // the quick check does, a failing call must have no side effects.
   template <typename CallExec>
   ReduceResult BuildRegExpExecUnlessQuickCheckRejects(
       ValueNode* regexp, ValueNode* literal_data, ValueNode* subject,
       RegExpExecQuickCheckRejects::Mode mode, RootIndex no_match_result,
-      CallExec&& call_exec);
+      CallExec&& call_exec, ValueNode* known_last_index = nullptr);
   // Reduces a call to a RegExp.prototype method on a receiver with the initial
   // RegExp map to a fast builtin. {call_builtin} emits that call, given the
-  // native context, the regexp and the string argument. Pass {original_exec}
-  // for a method that looks up exec, which then must be unmodified.
-  template <typename CallBuiltin>
+  // native context, the regexp and the string argument. {call_data_builtin}
+  // does the same for a fresh literal that is neither global nor sticky, with
+  // the literal's RegExpData in place of the regexp. Pass {original_exec} for
+  // a method that looks up exec, which then must be unmodified.
+  template <typename CallBuiltin, typename CallDataBuiltin>
   MaybeReduceResult TryReduceFastRegExpPrototypeMethod(
-      CallArguments& args, std::string_view method_name,
+      compiler::JSFunctionRef target, CallArguments& args,
+      std::string_view method_name,
       compiler::OptionalJSFunctionRef original_exec, RootIndex no_match_result,
-      CallBuiltin&& call_builtin);
+      CallBuiltin&& call_builtin, CallDataBuiltin&& call_data_builtin);
 
   MaybeReduceResult TryBuildLoadJSCollectionTable(CallArguments& args,
                                                   InstanceType instance_type);
@@ -1537,6 +1577,8 @@ class MaglevReducer {
                                               StringAtOOBMode oob_mode);
   MaybeReduceResult GetConstantSingleCharacterStringFromCode(uint16_t code);
   ReduceResult BuildLoadStringLength(ValueNode* string);
+  ReduceResult BuildStringSubstring(ValueNode* string, ValueNode* from,
+                                    ValueNode* to);
   ReduceResult BuildGetCharCodeAt(ValueNode* string, ValueNode* index);
   MaybeReduceResult TryReduceStringPrototypeIndexOfIncludes(CallArguments& args,
                                                             bool is_includes);
@@ -1839,8 +1881,8 @@ class MaglevReducer {
   MaybeReduceResult TryFoldTestTypeOf(
       ValueNode* input, interpreter::TestTypeOfFlags::LiteralFlag literal);
 
-  V8_NODISCARD bool CheckType(ValueNode* node, NodeType type,
-                              NodeType* old = nullptr) {
+  CheckTypeResult CheckType(ValueNode* node, NodeType type,
+                            NodeType* old = nullptr) {
     return known_node_aspects().CheckType(broker(), node, type, old);
   }
   V8_NODISCARD NodeType CheckTypes(ValueNode* node,
@@ -2025,23 +2067,19 @@ class MaglevReducer {
 
   std::optional<ValueNode*> TryGetConstantAlternative(ValueNode* node);
 
-  InlinedAllocation* ExtendOrReallocateCurrentAllocationBlock(
-      AllocationType allocation_type, VirtualObject* value);
-
   // Converts a VirtualObject slot value to the ValueRepresentation expected by
   // BuildInitializeStore for `desc.type`.
   ReduceResult ConvertForField(ValueNode* value, const vobj::Field& desc);
   ReduceResult BuildInitializeStore(
-      vobj::Field desc, InlinedAllocation* alloc, ValueNode* value,
+      vobj::Field desc, Allocation* alloc, ValueNode* value,
       StoreTaggedMode store_mode,
       MaybeAssignedFlag maybe_assigned = kMaybeAssigned);
-  ReduceResult BuildInitializeStore_Tagged(vobj::Field desc,
-                                           InlinedAllocation* alloc,
+  ReduceResult BuildInitializeStore_Tagged(vobj::Field desc, Allocation* alloc,
                                            ValueNode* value,
                                            StoreTaggedMode store_mode,
                                            MaybeAssignedFlag maybe_assigned);
   ReduceResult BuildInitializeStore_TrustedPointer(vobj::Field desc,
-                                                   InlinedAllocation* alloc,
+                                                   Allocation* alloc,
                                                    ValueNode* value);
 
   template <typename T>
@@ -2079,8 +2117,6 @@ class MaglevReducer {
   BasicBlock* current_block_ = nullptr;
   BasicBlockPosition current_block_position_ = BasicBlockPosition::End();
   AddNewNodeMode add_new_node_mode_ = AddNewNodeMode::kBuffered;
-
-  AllocationBlock* current_allocation_block_ = nullptr;
 
 #ifdef DEBUG
   // This is used for dcheck purposes, it is the set of all nodes created in

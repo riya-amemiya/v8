@@ -326,14 +326,13 @@ ObjectEntriesValuesBuiltinsAssembler::FinalizeValuesOrEntriesJSArray(
   return array;
 }
 
-// https://tc39.es/ecma262/#sec-object.prototype.hasownproperty
-TF_BUILTIN(ObjectPrototypeHasOwnProperty, ObjectBuiltinsAssembler) {
-  auto object = Parameter<Object>(Descriptor::kReceiver);
+TF_BUILTIN(HasOwnProperty, ObjectBuiltinsAssembler) {
+  auto object = Parameter<Object>(Descriptor::kObject);
   auto key = Parameter<Object>(Descriptor::kKey);
   auto context = Parameter<Context>(Descriptor::kContext);
 
-  Label call_runtime(this), return_true(this), return_false(this),
-      to_primitive(this);
+  Label call_runtime(this, Label::kDeferred), return_true(this),
+      return_false(this), to_primitive(this, Label::kDeferred);
 
   // Smi receivers do not have own properties, just perform ToPrimitive on the
   // key.
@@ -350,8 +349,8 @@ TF_BUILTIN(ObjectPrototypeHasOwnProperty, ObjectBuiltinsAssembler) {
     TVARIABLE(IntPtrT, var_index);
     TVARIABLE(Name, var_unique);
 
-    Label if_index(this, &var_index), if_unique_name(this),
-        if_notunique_name(this);
+    Label if_index(this, &var_index, Label::kDeferred), if_unique_name(this),
+        if_notunique_name(this, Label::kDeferred);
     TryToName(key, &if_index, &var_index, &if_unique_name, &var_unique,
               &call_runtime, &if_notunique_name);
 
@@ -361,14 +360,22 @@ TF_BUILTIN(ObjectPrototypeHasOwnProperty, ObjectBuiltinsAssembler) {
 
     BIND(&if_index);
     {
+      Label index_found(this, Label::kDeferred),
+          index_not_found(this, Label::kDeferred);
       TryLookupElement(heap_object, map, instance_type, var_index.value(),
-                       &return_true, &return_false, &return_false,
+                       &index_found, &index_not_found, &index_not_found,
                        &call_runtime);
+
+      BIND(&index_found);
+      Return(TrueConstant());
+
+      BIND(&index_not_found);
+      Return(FalseConstant());
     }
 
     BIND(&if_notunique_name);
     {
-      Label not_in_string_table(this);
+      Label not_in_string_table(this, Label::kDeferred);
       TryInternalizeString(CAST(key), &if_index, &var_index, &if_unique_name,
                            &var_unique, &not_in_string_table, &call_runtime);
 
@@ -393,7 +400,16 @@ TF_BUILTIN(ObjectPrototypeHasOwnProperty, ObjectBuiltinsAssembler) {
   Return(FalseConstant());
 
   BIND(&call_runtime);
-  Return(CallRuntime(Runtime::kObjectHasOwnProperty, context, object, key));
+  TailCallRuntime(Runtime::kObjectHasOwnProperty, context, object, key);
+}
+
+// https://tc39.es/ecma262/#sec-object.prototype.hasownproperty
+TF_BUILTIN(ObjectPrototypeHasOwnProperty, ObjectBuiltinsAssembler) {
+  auto object = Parameter<Object>(Descriptor::kReceiver);
+  auto key = Parameter<Object>(Descriptor::kKey);
+  auto context = Parameter<Context>(Descriptor::kContext);
+
+  Return(CallBuiltin(Builtin::kHasOwnProperty, context, object, key));
 }
 
 // https://tc39.es/ecma262/#sec-object.assign
@@ -723,18 +739,16 @@ TF_BUILTIN(ObjectHasOwn, ObjectBuiltinsAssembler) {
   // 2. Let key be ? ToPropertyKey(P).
   // 3. Return ? HasOwnProperty(obj, key).
   //
-  // ObjectPrototypeHasOwnProperty has similar semantics with steps 1 and 2
-  // swapped. We check if ToObject can fail and delegate the rest of the
-  // execution to ObjectPrototypeHasOwnProperty.
+  // HasOwnProperty has similar semantics with steps 1 and 2 swapped. We check
+  // if ToObject can fail and delegate the rest of the execution to
+  // HasOwnProperty.
 
-  auto target = Parameter<Object>(Descriptor::kJSTarget);
-  auto new_target = Parameter<Object>(Descriptor::kJSNewTarget);
   auto object = Parameter<Object>(Descriptor::kObject);
   auto key = Parameter<Object>(Descriptor::kKey);
   auto context = Parameter<Context>(Descriptor::kContext);
 
   // ToObject can only fail when object is undefined or null.
-  Label undefined_or_null(this), not_undefined_nor_null(this);
+  Label undefined_or_null(this, Label::kDeferred), not_undefined_nor_null(this);
   Branch(IsNullOrUndefined(object), &undefined_or_null,
          &not_undefined_nor_null);
 
@@ -742,8 +756,7 @@ TF_BUILTIN(ObjectHasOwn, ObjectBuiltinsAssembler) {
   ThrowTypeError(context, MessageTemplate::kUndefinedOrNullToObject);
 
   BIND(&not_undefined_nor_null);
-  Return(CallJSBuiltin(Builtin::kObjectPrototypeHasOwnProperty, context, target,
-                       new_target, object, key));
+  Return(CallBuiltin(Builtin::kHasOwnProperty, context, object, key));
 }
 
 // https://tc39.es/ecma262/#sec-object.getOwnPropertyNames
@@ -1275,8 +1288,7 @@ TF_BUILTIN(ObjectCreate, ObjectBuiltinsAssembler) {
     BIND(&null_proto);
     {
       map = LoadSlowObjectWithNullPrototypeMap(native_context);
-      new_properties =
-          AllocatePropertyDictionary(PropertyDictionary::kInitialCapacity);
+      new_properties = AllocateNameDictionary(NameDictionary::kInitialCapacity);
       Goto(&instantiate_map);
     }
 
@@ -1581,8 +1593,8 @@ void ObjectBuiltinsAssembler::AddToDictionaryIf(
   Label done(this);
   GotoIfNot(condition, &done);
 
-  AddToDictionary<PropertyDictionary>(CAST(name_dictionary),
-                                      HeapConstantNoHole(name), value, bailout);
+  AddToDictionary<NameDictionary>(CAST(name_dictionary),
+                                  HeapConstantNoHole(name), value, bailout);
   Goto(&done);
 
   BIND(&done);
@@ -1640,7 +1652,7 @@ TNode<JSObject> ObjectBuiltinsAssembler::FromPropertyDescriptor(
         native_context, Context::SLOW_OBJECT_WITH_OBJECT_PROTOTYPE_MAP));
     // We want to preallocate the slots for value, writable, get, set,
     // enumerable and configurable - a total of 6
-    TNode<HeapObject> properties = AllocatePropertyDictionary(6);
+    TNode<HeapObject> properties = AllocateNameDictionary(6);
     TNode<JSObject> js_desc = AllocateJSObjectFromMap(map, properties);
 
     Label bailout(this, Label::kDeferred);

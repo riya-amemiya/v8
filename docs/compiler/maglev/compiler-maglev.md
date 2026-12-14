@@ -87,7 +87,7 @@ The complete mid-tier compilation pipeline is orchestrated by **`MaglevCompiler:
 5. **Deopt Frame Unwrapping, Returned Value Selection, and Use Marking**:
    * **`graph->UnwrapDeoptFrames()`**: Walks live nodes' eager and lazy deopt frames (deduplicating shared frame chains via `DeoptInfoVisitor::VisitDeduplicated`) and replaces any `Identity` node references (created by `MaglevPhiRepresentationSelector` or `MaglevGraphOptimizer`) with their underlying unwrapped `ValueNode*`.
    * **`ReturnedValueRepresentationSelector`**: Unwraps `ReturnedValue` nodes. (Note: `maglev::EscapeAnalysis::Run` in `src/maglev/turbolev-escape-analysis.cc`, gated by `--turbolev-escape-analysis`, runs only in `TurbolevFrontendPipeline`, not in standalone `MaglevCompiler::Compile`.)
-   * **`AnyUseMarkingProcessor`** and **`RegallocNodeInfoAllocationProcessor`**: Marks live nodes by walking inputs and deopt frames backward, drops dead `AllocationBlock` instructions, and allocates `RegallocValueNodeInfo` / `RegallocNodeInfo` on every remaining node.
+   * **`AnyUseMarkingProcessor`** and **`RegallocNodeInfoAllocationProcessor`**: Marks live nodes by walking inputs and deopt frames backward, runs Maglev escape analysis, and allocates `RegallocValueNodeInfo` / `RegallocNodeInfo` on every remaining node. When the graph contains `Allocation` nodes, **`AllocationFoldingProcessor`** runs between escape analysis and `RegallocNodeInfoAllocationProcessor` to fold allocations across checks and branches (`FoldedAllocation`), coalesce contiguous straight-line runs (`SubAllocation`), and elide write barriers for stores into the active young allocation group.
 6. **The 5 Pre-Regalloc Processors (`src/maglev/maglev-pre-regalloc-codegen-processors.h`)**:
    Combined into a single `GraphMultiProcessor` pass:
    * **`DeadNodeSweepingProcessor`**: Deletes nodes with `!is_required_when_unused() && !is_used()`.
@@ -139,6 +139,7 @@ Every `ValueNode` has a static type (`node->GetStaticType(broker)`) and an optio
   * `UnionType(left, right)`: Bitwise OR (`left | right`).
   * `NodeTypeIs(sub, super)`: Subset check (`(sub & ~super) == 0` and `sub != kNone`).
   * When `KnownNodeAspects::EnsureType(broker, node, required_type)` intersects a node's current type with `required_type` and produces `NodeType::kNone`, it returns `EnsureTypeResult::kContradiction`, allowing the graph builder or optimizer to immediately emit an unconditional deopt or mark the branch dead.
+  * Similarly, `KnownNodeAspects::CheckType` returns a three-state `CheckTypeResult` (`kTrue`, `kFalse`, `kEmpty`) and `CheckTypes` returns `NodeType::kNone` on empty types rather than vacuously matching every type, so callers abort unreachable blocks explicitly.
 
 ### 2. `NodeInfo`: `PossibleMaps` and `AlternativeNodes`
 For each tracked `ValueNode*`, `KnownNodeAspects::node_infos_` stores a **`NodeInfo`** (`src/maglev/maglev-known-node-aspects.h`) containing:

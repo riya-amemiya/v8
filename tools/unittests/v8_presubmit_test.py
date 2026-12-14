@@ -3,7 +3,9 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
+import contextlib
 import importlib.util
+import io
 import os
 import re
 import sys
@@ -16,7 +18,11 @@ TOOLS_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 V8_ROOT = os.path.dirname(TOOLS_ROOT)
 sys.path.append(TOOLS_ROOT)
 
-from v8_presubmit import FileContentsCache, CacheableSourceFileProcessor
+from v8_presubmit import (
+    CacheableSourceFileProcessor,
+    FileContentsCache,
+    SourceProcessor,
+)
 
 
 def _LoadTopLevelPresubmit():
@@ -105,17 +111,24 @@ class FileContentsCacheTest(unittest.TestCase):
 
 class _FakeAffectedFile:
 
-  def __init__(self, local_path, changed_lines=2):
+  def __init__(self, local_path, changed_lines=2, contents=None, abs_path=None):
     self._local_path = local_path
     self._changed_lines = changed_lines
+    self._contents = contents
+    self._abs_path = abs_path
 
   def LocalPath(self):
     return self._local_path
+
+  def AbsoluteLocalPath(self):
+    return self._abs_path or self._local_path
 
   def UnixLocalPath(self):
     return self._local_path.replace('\\', '/')
 
   def ChangedContents(self):
+    if self._contents is not None:
+      return list(enumerate(self._contents, start=1))
     return [(i, 'line') for i in range(1, self._changed_lines + 1)]
 
 
@@ -132,6 +145,9 @@ class _FakeChange:
 
 
 class _FakeInputApi:
+
+  DEFAULT_FILES_TO_CHECK = (r'.*',)
+  DEFAULT_FILES_TO_SKIP = ()
 
   def __init__(
       self,
@@ -150,7 +166,10 @@ class _FakeInputApi:
         issue=issue,
         author_email=author_email,
         bug=bug)
-    self._files = [_FakeAffectedFile(f) for f in (files or [])]
+    self._files = [
+        f if isinstance(f, _FakeAffectedFile) else _FakeAffectedFile(f)
+        for f in (files or [])
+    ]
     self.environ = dict(environ or {})
     self.is_committing = is_committing
     self.dry_run = dry_run
@@ -164,6 +183,32 @@ class _FakeInputApi:
     if file_filter:
       return [f for f in self._files if file_filter(f)]
     return list(self._files)
+
+  def FilterSourceFile(self,
+                       affected_file,
+                       files_to_check=None,
+                       files_to_skip=None):
+    if files_to_check is None:
+      files_to_check = self.DEFAULT_FILES_TO_CHECK
+    if files_to_skip is None:
+      files_to_skip = self.DEFAULT_FILES_TO_SKIP
+
+    def _Find(items):
+      local_path = affected_file.LocalPath()
+      unix_local_path = affected_file.UnixLocalPath()
+      for item in items:
+        if self.re.match(item, local_path):
+          return True
+        if self.re.match(item, unix_local_path):
+          return True
+      return False
+
+    return _Find(files_to_check) and not _Find(files_to_skip)
+
+  def AffectedSourceFiles(self, file_filter=None):
+    if not file_filter:
+      file_filter = self.FilterSourceFile
+    return [f for f in self._files if file_filter(f)]
 
   def UnixLocalPaths(self):
     return [f.UnixLocalPath() for f in self._files]
@@ -702,6 +747,138 @@ class AgentPresubmitChecksTest(unittest.TestCase):
     self.assertEqual(
         PRESUBMIT._CheckPriorityPrefix(commit_full_stripped, self.output_api),
         [])
+
+
+class PublicApiHeadersPresubmitTest(unittest.TestCase):
+
+  def setUp(self):
+    self.output_api = _FakeOutputApi()
+
+  def _CheckLine(self, local_path, line):
+    input_api = _FakeInputApi(
+        files=[_FakeAffectedFile(local_path, contents=[line])])
+    return PRESUBMIT._CheckPublicApiHeaders(input_api, self.output_api)
+
+  def testRejectsBannedStdlibIncludes(self):
+    banned_includes = [
+        '#include <fstream>',
+        '#include <iostream>',
+        '#include <regex>',
+        '#include <sstream>',
+        '#include "fstream"',
+        '#include "iostream"',
+        '#include "regex"',
+        '#include "sstream"',
+        '  #  include<iostream>  // comment',
+    ]
+    for path in ('include/v8.h', 'include/v8config.h', 'include/cppgc/heap.h'):
+      for line in banned_includes:
+        with self.subTest(path=path, line=line):
+          errors = self._CheckLine(path, line)
+          self.assertEqual(len(errors), 1)
+          self.assertTrue(errors[0].fatal)
+
+  def testAllowsNonBannedIncludesAndComments(self):
+    allowed_cases = [
+        ('include/v8.h', '#include <cstdint>'),
+        ('include/v8.h', '#include <iosfwd>'),
+        ('include/v8.h', '#include "v8-regexp.h"'),
+        ('include/v8.h', '// #include <iostream>'),
+        ('include/v8.h', '/* #include <iostream> */'),
+        ('include/v8config.h', '#ifdef DEBUG'),
+        ('src/d8/d8.cc', '#include <iostream>'),
+    ]
+    for path, line in allowed_cases:
+      with self.subTest(path=path, line=line):
+        self.assertEqual(self._CheckLine(path, line), [])
+
+  def testRejectsDebugMacroOutsideV8Config(self):
+    for line in ('#ifdef DEBUG', '#if defined(DEBUG)'):
+      with self.subTest(line=line):
+        errors = self._CheckLine('include/v8.h', line)
+        self.assertEqual(len(errors), 1)
+        self.assertTrue(errors[0].fatal)
+
+
+class SourceProcessorTest(unittest.TestCase):
+
+  def testMjsFilesAreProcessed(self):
+    processor = SourceProcessor()
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+      mjsunit_dir = os.path.join(tmpdir, 'test', 'mjsunit')
+      os.makedirs(mjsunit_dir)
+
+      valid_rel = os.path.join('test', 'mjsunit', 'valid_module.mjs')
+      valid_abs = os.path.join(tmpdir, valid_rel)
+      with open(valid_abs, 'w', newline='\n') as f:
+        f.write(
+            '// Copyright 2026 the V8 project authors. All rights reserved.\n'
+            '// Use of this source code is governed by a BSD-style license '
+            'that can be\n'
+            '// found in the LICENSE file.\n'
+            '\n'
+            '// Flags: --allow-natives-syntax\n'
+            '\n'
+            'export const x = 1;\n')
+
+      invalid_rel = os.path.join('test', 'mjsunit', 'invalid_flags.mjs')
+      invalid_abs = os.path.join(tmpdir, invalid_rel)
+      with open(invalid_abs, 'w', newline='\n') as f:
+        f.write(
+            '// Copyright 2026 the V8 project authors. All rights reserved.\n'
+            '// Use of this source code is governed by a BSD-style license '
+            'that can be\n'
+            '// found in the LICENSE file.\n'
+            '\n'
+            '// Flags: --allow_natives_syntax\n'
+            '\n'
+            'export const x = 1;\n')
+
+      self.assertTrue(processor.IsRelevant(valid_rel))
+
+      with contextlib.redirect_stdout(io.StringIO()):
+        self.assertTrue(
+            processor.RunOnFiles(
+                [_FakeAffectedFile(valid_rel, abs_path=valid_abs)]))
+        self.assertFalse(
+            processor.RunOnFiles(
+                [_FakeAffectedFile(invalid_rel, abs_path=invalid_abs)]))
+        self.assertFalse(processor.RunOnPath(tmpdir))
+
+  def testIgnoredCopyrightDirectoryStillChecksFormatting(self):
+    processor = SourceProcessor()
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+      mit_dir = os.path.join(tmpdir, 'test', 'mjsunit', 'harmony',
+                             'async-module-ordinal-reset')
+      os.makedirs(mit_dir)
+
+      valid_rel = os.path.join('test', 'mjsunit', 'harmony',
+                               'async-module-ordinal-reset', 'ok.mjs')
+      valid_abs = os.path.join(tmpdir, valid_rel)
+      with open(valid_abs, 'w', newline='\n') as f:
+        f.write('// Copyright 2024 Nathan Whitaker. All rights reserved. '
+                'MIT license.\n'
+                '\n'
+                'export const x = 1;\n')
+
+      bad_ws_rel = os.path.join('test', 'mjsunit', 'harmony',
+                                'async-module-ordinal-reset', 'bad.mjs')
+      bad_ws_abs = os.path.join(tmpdir, bad_ws_rel)
+      with open(bad_ws_abs, 'w', newline='\n') as f:
+        f.write('// Copyright 2024 Nathan Whitaker. All rights reserved. '
+                'MIT license.\n'
+                '\n'
+                'export const x = 1; \n')
+
+      with contextlib.redirect_stdout(io.StringIO()):
+        self.assertTrue(
+            processor.RunOnFiles(
+                [_FakeAffectedFile(valid_rel, abs_path=valid_abs)]))
+        self.assertFalse(
+            processor.RunOnFiles(
+                [_FakeAffectedFile(bad_ws_rel, abs_path=bad_ws_abs)]))
 
 
 if __name__ == '__main__':

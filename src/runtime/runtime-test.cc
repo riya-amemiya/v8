@@ -1647,10 +1647,7 @@ RUNTIME_FUNCTION(Runtime_SetForceSlowPath) {
   if (IsTrue(arg)) {
     isolate->set_force_slow_path(true);
   } else {
-    // This function is fuzzer exposed and as such we might not always have an
-    // input that IsTrue or IsFalse. In these cases we assume that if !IsTrue
-    // then it IsFalse when fuzzing.
-    DCHECK(IsFalse(arg) || v8_flags.fuzzing);
+    DCHECK(IsFalse(arg));
     isolate->set_force_slow_path(false);
   }
   return ReadOnlyRoots(isolate).undefined_value();
@@ -1840,8 +1837,10 @@ RUNTIME_FUNCTION(Runtime_DisallowCodegenFromStrings) {
   CHECK_UNLESS_FUZZING(IsBoolean(args[0]));
   bool flag = Cast<Boolean>(args[0])->ToBool(isolate);
   v8::Isolate* v8_isolate = reinterpret_cast<v8::Isolate*>(isolate);
+  START_ALLOW_USE_DEPRECATED()
   v8_isolate->SetModifyCodeGenerationFromStringsCallback(
       flag ? DisallowCodegenFromStringsCallback : nullptr);
+  END_ALLOW_USE_DEPRECATED()
   return ReadOnlyRoots(isolate).undefined_value();
 }
 

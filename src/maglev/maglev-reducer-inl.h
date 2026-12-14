@@ -30,6 +30,7 @@
 #ifdef V8_INTL_SUPPORT
 #include "src/objects/intl-objects.h"
 #endif
+#include "src/objects/js-regexp-inl.h"
 #include "src/objects/objects-inl.h"
 
 #define TRACE(...)                        \
@@ -81,8 +82,8 @@ MaglevReducer<BaseT>::LazyDeoptFrameScope::LazyDeoptFrameScope(
           context, maybe_js_target}),
       parent_(reducer->current_lazy_deopt_scope_) {
   if (!parameters.empty()) {
-    if (InlinedAllocation* receiver =
-            parameters[0]->TryCast<InlinedAllocation>()) {
+    if (Allocation* receiver =
+            parameters[0]->UnwrapAliases()->TryCast<Allocation>()) {
       // We escape the first argument, since the builtin continuation call can
       // trigger a stack iteration, which expects the receiver to be a
       // materialized object.
@@ -131,8 +132,8 @@ MaglevReducer<BaseT>::EagerDeoptFrameScope::EagerDeoptFrameScope(
     reducer->base_->OnBeginEagerDeoptFrameScope();
   }
   if (!parameters.empty()) {
-    if (InlinedAllocation* receiver =
-            parameters[0]->TryCast<InlinedAllocation>()) {
+    if (Allocation* receiver =
+            parameters[0]->UnwrapAliases()->TryCast<Allocation>()) {
       // We escape the first argument, since the builtin continuation call can
       // trigger a stack iteration, which expects the receiver to be a
       // materialized object.
@@ -735,15 +736,8 @@ bool MaglevReducer<BaseT>::CanElideWriteBarrier(ValueNode* object,
                                                 ValueNode* value) {
   DCHECK(!IsEmptyNodeType(GetType(value)));
   if (value->Is<RootConstant>() || value->Is<ConsStringMap>()) return true;
-  if (CheckType(value, NodeType::kSmi)) {
-    return true;
-  }
-
-  if constexpr (ReducerBaseWithAllocationTracking<BaseT>) {
-    if (base_->TryElideWriteBarrierForAllocation(object, value)) {
-      return true;
-    }
-  }
+  CheckTypeResult smi_check = CheckType(value, NodeType::kSmi);
+  if (smi_check == CheckTypeResult::kTrue) return true;
 
   // If tagged and not Smi, we cannot elide write barrier.
   if (value->is_tagged()) return false;
@@ -753,7 +747,7 @@ bool MaglevReducer<BaseT>::CanElideWriteBarrier(ValueNode* object,
   if (ValueNode* tagged_alt = known_node_aspects().TryGetAlternativeFor(
           value, UseRepresentation::kTagged)) {
     DCHECK(tagged_alt->is_conversion());
-    return CheckType(tagged_alt, NodeType::kSmi);
+    return CheckType(tagged_alt, NodeType::kSmi) == CheckTypeResult::kTrue;
   }
   return false;
 }
@@ -808,7 +802,7 @@ ValueNode* MaglevReducer<BaseT>::TryGetParentContext(ValueNode* node) {
     return n->ContextInput().node()->UnwrapAliases();
   }
 
-  if (InlinedAllocation* alloc = node->TryCast<InlinedAllocation>()) {
+  if (Allocation* alloc = node->TryCast<Allocation>()) {
     return alloc->object()
         ->get(Context::OffsetOfElementAt(Context::PREVIOUS_INDEX))
         ->UnwrapAliases();
@@ -940,7 +934,7 @@ ReduceResult MaglevReducer<BaseT>::ConvertForField(ValueNode* value,
 
 template <typename BaseT>
 ReduceResult MaglevReducer<BaseT>::BuildInitializeStore_Tagged(
-    vobj::Field desc, InlinedAllocation* object, ValueNode* value,
+    vobj::Field desc, Allocation* object, ValueNode* value,
     StoreTaggedMode store_mode, MaybeAssignedFlag maybe_assigned) {
   DCHECK_EQ(desc.type, vobj::FieldType::kTagged);
 
@@ -953,18 +947,19 @@ ReduceResult MaglevReducer<BaseT>::BuildInitializeStore_Tagged(
   }
 
   DCHECK(value->is_tagged());
+  Allocation* inlined_value = value->UnwrapAliases()->TryCast<Allocation>();
+  const bool value_was_escaped =
+      inlined_value != nullptr && inlined_value->escaped_during_build();
   RETURN_IF_ABORT(BuildStoreTaggedField(object, value, desc.offset, store_mode,
                                         PropertyKey::None(), maybe_assigned));
-  if (InlinedAllocation* inlined_value = value->TryCast<InlinedAllocation>()) {
-    // Add to the escape set.
-    auto escape_deps = graph()->allocations_escape_map().find(object);
-    CHECK(escape_deps != graph()->allocations_escape_map().end());
-    escape_deps->second.push_back(inlined_value);
+  if (inlined_value != nullptr) {
     // Add to the elided set.
     auto& elided_map = graph()->allocations_elide_map();
     auto elided_deps = elided_map.try_emplace(inlined_value, zone()).first;
     elided_deps->second.push_back(object);
-    AddNonEscapingUses(inlined_value, 1);
+    if (!value_was_escaped) {
+      inlined_value->clear_escaped_during_build();
+    }
   }
 
   return ReduceResult::Done();
@@ -972,7 +967,7 @@ ReduceResult MaglevReducer<BaseT>::BuildInitializeStore_Tagged(
 
 template <typename BaseT>
 ReduceResult MaglevReducer<BaseT>::BuildInitializeStore_TrustedPointer(
-    vobj::Field desc, InlinedAllocation* object, ValueNode* value) {
+    vobj::Field desc, Allocation* object, ValueNode* value) {
   DCHECK_EQ(desc.type, vobj::FieldType::kTrustedPointer);
   DCHECK(value->Is<TrustedConstant>());
   DCHECK(value->is_tagged());
@@ -984,10 +979,12 @@ ReduceResult MaglevReducer<BaseT>::BuildInitializeStore_TrustedPointer(
 
 template <typename BaseT>
 ReduceResult MaglevReducer<BaseT>::BuildInitializeStore(
-    vobj::Field desc, InlinedAllocation* object, ValueNode* value,
+    vobj::Field desc, Allocation* object, ValueNode* value,
     StoreTaggedMode store_mode, MaybeAssignedFlag maybe_assigned) {
   DCHECK_EQ(value->Is<TrustedConstant>(),
             desc.type == vobj::FieldType::kTrustedPointer);
+  DCHECK(!object->escaped_during_build());
+  DCHECK_NE(value->UnwrapAliases(), object);
 
   switch (desc.type) {
     case vobj::FieldType::kTagged:
@@ -1002,8 +999,8 @@ ReduceResult MaglevReducer<BaseT>::BuildInitializeStore(
       return AddNewNodeNoInputConversion<StoreUint32>({object, value},
                                                       desc.offset);
     case vobj::FieldType::kFloat64:
-      return AddNewNodeNoInputConversion<StoreFloat64>({object, value},
-                                                       desc.offset);
+      return AddNewNodeNoInputConversion<StoreFloat64>(
+          {object, value}, desc.offset, /*is_initializing=*/true);
     case vobj::FieldType::kHoleyFloat64:
       DCHECK_EQ(object->object()->object_layout(),
                 &VirtualHoleyFixedDoubleArrayShape::kObjectLayout);
@@ -1015,48 +1012,9 @@ ReduceResult MaglevReducer<BaseT>::BuildInitializeStore(
 }
 
 template <typename BaseT>
-InlinedAllocation*
-MaglevReducer<BaseT>::ExtendOrReallocateCurrentAllocationBlock(
-    AllocationType allocation_type, VirtualObject* vobject) {
-  DCHECK_LE(vobject->size(), kMaxRegularHeapObjectSize);
-  if (!current_allocation_block_ || v8_flags.maglev_allocation_folding == 0 ||
-      current_allocation_block_->allocation_type() != allocation_type ||
-      !v8_flags.inline_new || is_turbolev()) {
-    current_allocation_block_ =
-        AddNewNodeNoInputConversion<AllocationBlock>({}, allocation_type);
-  }
-
-  int current_size = current_allocation_block_->size();
-  if (current_size + vobject->size() > kMaxRegularHeapObjectSize) {
-    current_allocation_block_ =
-        AddNewNodeNoInputConversion<AllocationBlock>({}, allocation_type);
-  }
-
-  DCHECK_GE(current_size, 0);
-  InlinedAllocation* allocation =
-      AddNewNodeNoInputConversion<InlinedAllocation>(
-          {current_allocation_block_}, vobject);
-  graph()->allocations_escape_map().emplace(allocation, zone());
-  current_allocation_block_->Add(allocation);
-  vobject->set_allocation(allocation);
-  return allocation;
-}
-
-template <typename BaseT>
-void MaglevReducer<BaseT>::ClearCurrentAllocationBlock() {
-  current_allocation_block_ = nullptr;
-}
-
-template <typename BaseT>
-void MaglevReducer<BaseT>::AddNonEscapingUses(InlinedAllocation* allocation,
-                                              int use_count) {
-  if (!v8_flags.maglev_escape_analysis) return;
-  allocation->AddNonEscapingUses(use_count);
-}
-
-template <typename BaseT>
 ReduceResult MaglevReducer<BaseT>::BuildInlinedAllocation(
     VirtualObject* vobject, AllocationType allocation_type) {
+  DCHECK_LE(vobject->size(), kMaxRegularHeapObjectSize);
   SmallZoneVector<std::pair<ValueNode*, vobj::Field>, 8> values(zone());
   bool result =
       vobject->ForEachSlot([&](ValueNode* node, vobj::Field desc) -> bool {
@@ -1082,8 +1040,13 @@ ReduceResult MaglevReducer<BaseT>::BuildInlinedAllocation(
   if (!result) {
     return ReduceResult::DoneWithAbort();
   }
-  InlinedAllocation* allocation =
-      ExtendOrReallocateCurrentAllocationBlock(allocation_type, vobject);
+  Allocation* allocation =
+      AddNewNodeNoInputConversion<Allocation>({}, vobject, allocation_type);
+  if (!v8_flags.maglev_escape_analysis) {
+    allocation->ForceEscaping();
+  }
+  graph()->set_has_allocations();
+  vobject->set_allocation(allocation);
   StoreTaggedMode store_mode = StoreTaggedMode::kInitializing;
   compiler::OptionalScopeInfoRef scope_info;
   if (vobject->has_static_map() && vobject->map()->IsContextMap()) {
@@ -1107,7 +1070,7 @@ ReduceResult MaglevReducer<BaseT>::BuildInlinedAllocation(
     }
     RETURN_IF_ABORT(BuildInitializeStore(desc, allocation, value, store_mode,
                                          maybe_assigned));
-    AddNonEscapingUses(allocation, 1);
+    allocation->clear_escaped_during_build();
   }
   if constexpr (ReducerBaseWithLoopEffectTracking<BaseT>) {
     if (base_->loop_effects()) {
@@ -1115,9 +1078,6 @@ ReduceResult MaglevReducer<BaseT>::BuildInlinedAllocation(
     }
   }
 
-  if (v8_flags.maglev_allocation_folding < 2) {
-    ClearCurrentAllocationBlock();
-  }
   return allocation;
 }
 
@@ -1320,9 +1280,8 @@ MaybeReduceResult MaglevReducer<BaseT>::TryReduceArrayIsArray(
 
   ValueNode* node = args[0];
 
-  if (CheckType(node, NodeType::kJSArray)) {
-    return GetBooleanConstant(true);
-  }
+  RETURN_IF_CHECK_TYPE(CheckType(node, NodeType::kJSArray),
+                       GetBooleanConstant(true));
 
   MapInference<MaglevReducer<BaseT>> inference(this, node);
   if (auto possible_maps = inference.TryGetPossibleMaps()) {
@@ -1497,9 +1456,7 @@ MaybeReduceResult MaglevReducer<BaseT>::TryReduceArrayPrototypeEntries(
     ValueNode* context, compiler::JSFunctionRef target, CallArguments& args) {
   if (!CanSpeculateCall()) return {};
   ValueNode* receiver = GetValueOrUndefined(args.receiver());
-  if (!CheckType(receiver, NodeType::kJSReceiver)) {
-    return {};
-  }
+  CHECK_TYPE_OR_BAIL(CheckType(receiver, NodeType::kJSReceiver));
   return BuildAndAllocateJSArrayIterator(receiver, IterationKind::kEntries);
 }
 
@@ -1508,9 +1465,7 @@ MaybeReduceResult MaglevReducer<BaseT>::TryReduceArrayPrototypeKeys(
     ValueNode* context, compiler::JSFunctionRef target, CallArguments& args) {
   if (!CanSpeculateCall()) return {};
   ValueNode* receiver = GetValueOrUndefined(args.receiver());
-  if (!CheckType(receiver, NodeType::kJSReceiver)) {
-    return {};
-  }
+  CHECK_TYPE_OR_BAIL(CheckType(receiver, NodeType::kJSReceiver));
   return BuildAndAllocateJSArrayIterator(receiver, IterationKind::kKeys);
 }
 
@@ -1519,9 +1474,7 @@ MaybeReduceResult MaglevReducer<BaseT>::TryReduceArrayPrototypeValues(
     ValueNode* context, compiler::JSFunctionRef target, CallArguments& args) {
   if (!CanSpeculateCall()) return {};
   ValueNode* receiver = GetValueOrUndefined(args.receiver());
-  if (!CheckType(receiver, NodeType::kJSReceiver)) {
-    return {};
-  }
+  CHECK_TYPE_OR_BAIL(CheckType(receiver, NodeType::kJSReceiver));
   return BuildAndAllocateJSArrayIterator(receiver, IterationKind::kValues);
 }
 
@@ -1556,9 +1509,14 @@ ReduceResult MaglevReducer<BaseT>::GetTaggedValue(
     if (as_float64_constant->is_nan()) {
       return graph()->GetRootConstant(RootIndex::kNanValue);
     }
+    if (IsSmiDouble(as_float64_constant->get_scalar())) {
+      return graph()->GetSmiConstant(
+          FastD2I(as_float64_constant->get_scalar()));
+    }
     if (as_float64_constant->get_scalar() == static_cast<double>(kMaxUInt32)) {
       return graph()->GetRootConstant(RootIndex::kMaxUInt32);
     }
+    DCHECK(!IsSmiDouble(as_float64_constant->get_scalar()));
     return graph()->GetHeapNumberConstant(as_float64_constant->get_scalar());
   }
 
@@ -1646,10 +1604,13 @@ ReduceResult MaglevReducer<BaseT>::GetInt32(ValueNode* value,
 
   switch (value->properties().value_representation()) {
     case ValueRepresentation::kTagged: {
-      if (can_be_heap_number &&
-          !known_node_aspects().CheckType(broker(), value, NodeType::kSmi)) {
-        return alternative.set_int32(
-            AddNewNodeNoInputConversion<CheckedNumberToInt32>({value}));
+      if (can_be_heap_number) {
+        bool is_smi;
+        CHECK_TYPE_OR_ABORT(is_smi, CheckType(value, NodeType::kSmi));
+        if (!is_smi) {
+          return alternative.set_int32(
+              AddNewNodeNoInputConversion<CheckedNumberToInt32>({value}));
+        }
       }
       ValueNode* untagged;
       GET_VALUE_OR_ABORT(untagged, BuildSmiUntag(value));
@@ -1804,7 +1765,14 @@ std::optional<int32_t> MaglevReducer<BaseT>::TryGetInt32Constant(
       double double_value =
           value->Cast<Float64Constant>()->value().get_scalar();
       if (!IsInt32Double(double_value)) return {};
-      return FastD2I(value->Cast<Float64Constant>()->value().get_scalar());
+      return FastD2I(double_value);
+    }
+    case Opcode::kHoleyFloat64Constant: {
+      Float64 float64_value = value->Cast<HoleyFloat64Constant>()->value();
+      if (float64_value.is_undefined_or_hole_nan()) return {};
+      double double_value = float64_value.get_scalar();
+      if (!IsInt32Double(double_value)) return {};
+      return FastD2I(double_value);
     }
     default:
       break;
@@ -1839,7 +1807,14 @@ std::optional<uint32_t> MaglevReducer<BaseT>::TryGetUint32Constant(
       double double_value =
           value->Cast<Float64Constant>()->value().get_scalar();
       if (!IsUint32Double(double_value)) return {};
-      return FastD2UI(value->Cast<Float64Constant>()->value().get_scalar());
+      return FastD2UI(double_value);
+    }
+    case Opcode::kHoleyFloat64Constant: {
+      Float64 float64_value = value->Cast<HoleyFloat64Constant>()->value();
+      if (float64_value.is_undefined_or_hole_nan()) return {};
+      double double_value = float64_value.get_scalar();
+      if (!IsUint32Double(double_value)) return {};
+      return FastD2UI(double_value);
     }
     default:
       break;
@@ -1873,10 +1848,6 @@ ReduceResult MaglevReducer<BaseT>::GetTruncatedInt32ForToNumber(
   ValueRepresentation representation =
       value->properties().value_representation();
   if (representation == ValueRepresentation::kInt32) return value;
-  if (representation == ValueRepresentation::kUint32) {
-    // This node is cheap (no code gen, just a bitcast), so don't cache it.
-    return AddNewNodeNoInputConversion<BitcastUint32ToInt32>({value});
-  }
 
   // Process constants first to avoid allocating NodeInfo for them.
   switch (value->opcode()) {
@@ -1898,6 +1869,12 @@ ReduceResult MaglevReducer<BaseT>::GetTruncatedInt32ForToNumber(
       DCHECK(Smi::IsValid(truncated_value));
       return GetInt32Constant(truncated_value);
     }
+    case Opcode::kUint32Constant:
+      return GetInt32Constant(
+          static_cast<int32_t>(value->Cast<Uint32Constant>()->value()));
+    case Opcode::kIntPtrConstant:
+      return GetInt32Constant(DoubleToInt32(
+          static_cast<double>(value->Cast<IntPtrConstant>()->value())));
     case Opcode::kFloat64Constant: {
       int32_t truncated_value =
           DoubleToInt32(value->Cast<Float64Constant>()->value().get_scalar());
@@ -1908,6 +1885,11 @@ ReduceResult MaglevReducer<BaseT>::GetTruncatedInt32ForToNumber(
     // it's not necessary, the appropriate checking conversion nodes will deopt.
     default:
       break;
+  }
+
+  if (representation == ValueRepresentation::kUint32) {
+    // This node is cheap (no code gen, just a bitcast), so don't cache it.
+    return AddNewNodeNoInputConversion<BitcastUint32ToInt32>({value});
   }
 
   NodeInfo* node_info = GetOrCreateInfoFor(value);
@@ -2595,9 +2577,8 @@ MaybeReduceResult MaglevReducer<BaseT>::TryFoldTestUndetectable(
   }
 
   NodeType node_type;
-  if (CheckType(value, NodeType::kNotUndetectable, &node_type)) {
-    return GetBooleanConstant(false);
-  }
+  RETURN_IF_CHECK_TYPE(CheckType(value, NodeType::kNotUndetectable, &node_type),
+                       GetBooleanConstant(false));
 
   MapInference<MaglevReducer<BaseT>> inference(
       this, value, MapInference<MaglevReducer<BaseT>>::kOnlyFresh);
@@ -2616,7 +2597,8 @@ MaybeReduceResult MaglevReducer<BaseT>::TryFoldTestUndetectable(
     }
   }
 
-  if (CheckType(value, NodeType::kJSReceiver, &node_type) &&
+  if (NodeTypeIs(node_type, NodeType::kJSReceiver,
+                 NodeTypeIsVariant::kDefault) &&
       broker()->dependencies()->DependOnNoUndetectableObjectsProtector()) {
     return GetBooleanConstant(false);
   }
@@ -2677,9 +2659,12 @@ MaybeReduceResult MaglevReducer<BaseT>::TryFoldToBoolean(ValueNode* value) {
   }
 
   NodeType value_type;
-  if (CheckType(value, NodeType::kJSReceiver, &value_type)) {
+  bool is_receiver;
+  CHECK_TYPE_OR_ABORT(is_receiver,
+                      CheckType(value, NodeType::kJSReceiver, &value_type));
+  if (is_receiver) {
     auto test_result = TryFoldTestUndetectable(value);
-    if (test_result.IsDoneWithAbort()) return test_result;
+    DCHECK(!test_result.IsDoneWithAbort());
     ValueNode* result;
     if (test_result.HasValue()) {
       result = test_result.value();
@@ -2695,9 +2680,10 @@ MaybeReduceResult MaglevReducer<BaseT>::TryFoldToBoolean(ValueNode* value) {
   }
 
   ValueNode* falsy_value = nullptr;
-  if (CheckType(value, NodeType::kString)) {
+  if (NodeTypeIs(value_type, NodeType::kString, NodeTypeIsVariant::kDefault)) {
     falsy_value = graph()->GetRootConstant(RootIndex::kempty_string);
-  } else if (CheckType(value, NodeType::kSmi)) {
+  } else if (NodeTypeIs(value_type, NodeType::kSmi,
+                        NodeTypeIsVariant::kDefault)) {
     falsy_value = graph()->GetSmiConstant(0);
   }
   if (falsy_value != nullptr) {
@@ -2705,7 +2691,7 @@ MaybeReduceResult MaglevReducer<BaseT>::TryFoldToBoolean(ValueNode* value) {
         {value, falsy_value});
   }
 
-  if (CheckType(value, NodeType::kBoolean)) {
+  if (NodeTypeIs(value_type, NodeType::kBoolean, NodeTypeIsVariant::kDefault)) {
     if constexpr (flip) {
       RETURN_IF_DONE(TryFoldLogicalNot(value));
       return AddNewNode<LogicalNot>({value});
@@ -3144,7 +3130,7 @@ MaybeReduceResult MaglevReducer<BaseT>::TryReduceObjectPrototypeIsPrototypeOf(
     return AddNewNode<HasInPrototypeChain>(
         {value, GetConstant(*receiver_constant)});
   }
-  if (!CheckType(receiver, NodeType::kJSReceiver)) return {};
+  CHECK_TYPE_OR_BAIL(CheckType(receiver, NodeType::kJSReceiver));
   return AddNewNode<HasInPrototypeChain>({value, receiver});
 }
 
@@ -3182,29 +3168,48 @@ ReduceResult MaglevReducer<BaseT>::BuildTaggedEqual(ValueNode* lhs,
 template <typename BaseT>
 ReduceResult MaglevReducer<BaseT>::BuildReceiverOrNullOrUndefinedEqual(
     ValueNode* lhs, ValueNode* rhs) {
-  DCHECK(CheckType(lhs, NodeType::kJSReceiverOrNullOrUndefined));
-  DCHECK(CheckType(rhs, NodeType::kJSReceiverOrNullOrUndefined));
+  NodeType lhs_type;
+  CheckTypeResult lhs_res =
+      CheckType(lhs, NodeType::kJSReceiverOrNullOrUndefined, &lhs_type);
+  if (lhs_res == CheckTypeResult::kEmpty) {
+    return BuildAbort(AbortReason::kUnreachable);
+  }
+  DCHECK_EQ(lhs_res, CheckTypeResult::kTrue);
+  NodeType rhs_type;
+  CheckTypeResult rhs_res =
+      CheckType(rhs, NodeType::kJSReceiverOrNullOrUndefined, &rhs_type);
+  if (rhs_res == CheckTypeResult::kEmpty) {
+    return BuildAbort(AbortReason::kUnreachable);
+  }
+  DCHECK_EQ(rhs_res, CheckTypeResult::kTrue);
   if (lhs == rhs) {
     return GetBooleanConstant(true);
   }
-  if (CheckType(lhs, NodeType::kNullOrUndefined)) {
-    if (CheckType(rhs, NodeType::kNullOrUndefined)) {
+  if (NodeTypeIs(lhs_type, NodeType::kNullOrUndefined,
+                 NodeTypeIsVariant::kDefault)) {
+    if (NodeTypeIs(rhs_type, NodeType::kNullOrUndefined,
+                   NodeTypeIsVariant::kDefault)) {
       return GetBooleanConstant(true);
     }
     return BuildTestUndetectable(rhs);
   }
-  if (CheckType(rhs, NodeType::kNullOrUndefined)) {
+  if (NodeTypeIs(rhs_type, NodeType::kNullOrUndefined,
+                 NodeTypeIsVariant::kDefault)) {
     return BuildTestUndetectable(lhs);
   }
-  if (CheckType(lhs, NodeType::kDetectableJSReceiver) ||
-      CheckType(rhs, NodeType::kDetectableJSReceiver)) {
+  if (NodeTypeIs(lhs_type, NodeType::kDetectableJSReceiver,
+                 NodeTypeIsVariant::kDefault) ||
+      NodeTypeIs(rhs_type, NodeType::kDetectableJSReceiver,
+                 NodeTypeIsVariant::kDefault)) {
     return BuildTaggedEqual(lhs, rhs);
   }
 
   const bool no_undetectable =
       broker()->dependencies()->DependOnNoUndetectableObjectsProtector();
-  if (no_undetectable && (CheckType(lhs, NodeType::kJSReceiver) ||
-                          CheckType(rhs, NodeType::kJSReceiver))) {
+  if (no_undetectable && (NodeTypeIs(lhs_type, NodeType::kJSReceiver,
+                                     NodeTypeIsVariant::kDefault) ||
+                          NodeTypeIs(rhs_type, NodeType::kJSReceiver,
+                                     NodeTypeIsVariant::kDefault))) {
     return BuildTaggedEqual(lhs, rhs);
   }
 
@@ -3246,8 +3251,8 @@ bool MaglevReducer<BaseT>::IsNeitherNaNNorZero(ValueNode* node) {
 template <typename BaseT>
 ReduceResult MaglevReducer<BaseT>::BuildNumberSameValue(ValueNode* lhs,
                                                         ValueNode* rhs) {
-  DCHECK(CheckType(lhs, NodeType::kNumber));
-  DCHECK(CheckType(rhs, NodeType::kNumber));
+  DCHECK_EQ(CheckType(lhs, NodeType::kNumber), CheckTypeResult::kTrue);
+  DCHECK_EQ(CheckType(rhs, NodeType::kNumber), CheckTypeResult::kTrue);
   ValueNode* int32_lhs = TryGetInt32(lhs);
   ValueNode* int32_rhs = TryGetInt32(rhs);
   if (int32_lhs != nullptr && int32_rhs != nullptr) {
@@ -3408,6 +3413,21 @@ MaybeReduceResult MaglevReducer<BaseT>::TryFoldCheckNotHole(ValueNode* node) {
     case Tribool::kMaybe:
       return MaybeReduceResult::Fail();
   }
+}
+
+template <typename BaseT>
+MaybeReduceResult MaglevReducer<BaseT>::TryFoldConvertHoleToUndefined(
+    ValueNode* node) {
+  if (!node->is_tagged()) return node;
+  switch (node->IsTheHole()) {
+    case Tribool::kTrue:
+      return GetRootConstant(RootIndex::kUndefinedValue);
+    case Tribool::kFalse:
+      return node;
+    case Tribool::kMaybe:
+      return MaybeReduceResult::Fail();
+  }
+  UNREACHABLE();
 }
 
 namespace detail {
@@ -4466,8 +4486,6 @@ MaybeReduceResult MaglevReducer<BaseT>::TryFoldLogicalNot(ValueNode* input) {
 template <typename BaseT>
 MaybeReduceResult MaglevReducer<BaseT>::TryFoldTestTypeOf(
     ValueNode* value, interpreter::TestTypeOfFlags::LiteralFlag literal) {
-  // TODO(v8:7700): Add a branch version of TestTypeOf that does not need to
-  // materialise the boolean value.
   const auto node_type = GetType(value);
   if (node_type == NodeType::kNone) {
     return BuildAbort(AbortReason::kUnreachable);
@@ -4557,7 +4575,7 @@ ReduceResult MaglevReducer<BaseT>::GetConvertReceiver(
     return GetConstant(
         broker()->target_native_context().global_proxy_object(broker()));
   }
-  if (CheckType(receiver, NodeType::kJSReceiver)) return receiver;
+  RETURN_IF_CHECK_TYPE(CheckType(receiver, NodeType::kJSReceiver), receiver);
   if (compiler::OptionalHeapObjectRef maybe_constant =
           TryGetConstant<HeapObject>(receiver)) {
     compiler::HeapObjectRef constant = maybe_constant.value();
@@ -4759,9 +4777,15 @@ BranchResult MaglevReducer<BaseT>::BuildBranchIfJSReceiver(BranchBuilderT& b,
   if (!value->is_tagged() && !value->is_holey_float64()) {
     return b.AlwaysFalse();
   }
-  if (CheckType(value, NodeType::kJSReceiver)) {
-    return b.AlwaysTrue();
-  } else if (HasDisjointType(value, NodeType::kJSReceiver)) {
+  switch (CheckType(value, NodeType::kJSReceiver)) {
+    case CheckTypeResult::kEmpty:
+      return b.BuildAbort(AbortReason::kUnreachable);
+    case CheckTypeResult::kTrue:
+      return b.AlwaysTrue();
+    case CheckTypeResult::kFalse:
+      break;
+  }
+  if (HasDisjointType(value, NodeType::kJSReceiver)) {
     return b.AlwaysFalse();
   }
   return b.template Build<BranchIfJSReceiver>({value});
@@ -4776,8 +4800,13 @@ BranchResult MaglevReducer<BaseT>::BuildBranchIfUndefined(BranchBuilderT& b,
   if (!node->is_tagged() && !node->is_holey_float64()) {
     return b.AlwaysFalse();
   }
-  if (CheckType(node, NodeType::kUndefined)) {
-    return b.AlwaysTrue();
+  switch (CheckType(node, NodeType::kUndefined)) {
+    case CheckTypeResult::kEmpty:
+      return b.BuildAbort(AbortReason::kUnreachable);
+    case CheckTypeResult::kTrue:
+      return b.AlwaysTrue();
+    case CheckTypeResult::kFalse:
+      break;
   }
   if (HasDisjointType(node, NodeType::kUndefined)) {
     return b.AlwaysFalse();
@@ -4831,8 +4860,8 @@ BranchResult MaglevReducer<BaseT>::BuildBranchIfReferenceEqual(
     return b.template Build<BranchIfRootConstant>({rhs},
                                                   root_constant->index());
   }
-  if (InlinedAllocation* alloc_lhs = lhs->TryCast<InlinedAllocation>()) {
-    if (InlinedAllocation* alloc_rhs = rhs->TryCast<InlinedAllocation>()) {
+  if (Allocation* alloc_lhs = lhs->TryCast<Allocation>()) {
+    if (Allocation* alloc_rhs = rhs->TryCast<Allocation>()) {
       return b.FromBool(alloc_lhs == alloc_rhs);
     }
   }
@@ -4964,12 +4993,12 @@ template <typename BaseT>
 template <typename Int32Binop, typename Float64Binop>
 MaybeReduceResult MaglevReducer<BaseT>::TryReduceMathMinMax(
     CallArguments& args, Int32Binop&& int32_case, Float64Binop&& float64_case) {
-  auto is_int32_or_smi = [&](ValueNode* arg) {
-    return TryGetInt32(arg) != nullptr || CheckType(arg, NodeType::kSmi);
-  };
   bool all_args_are_int32_or_smi = true;
   for (size_t i = 0; i < args.count(); ++i) {
-    if (!is_int32_or_smi(args[i])) {
+    if (TryGetInt32(args[i]) != nullptr) continue;
+    bool is_smi;
+    CHECK_TYPE_OR_ABORT(is_smi, CheckType(args[i], NodeType::kSmi));
+    if (!is_smi) {
       all_args_are_int32_or_smi = false;
       break;
     }
@@ -5015,6 +5044,8 @@ MaybeReduceResult MaglevReducer<BaseT>::TryReduceMathAbs(
       return AddNewNode<Int32AbsWithOverflow>({arg});
     case ValueRepresentation::kTagged:
       switch (CheckTypes(arg, {NodeType::kSmi, NodeType::kNumberOrOddball})) {
+        case NodeType::kNone:
+          return BuildAbort(AbortReason::kUnreachable);
         case NodeType::kSmi:
           if (!CanSpeculateCall()) return {};
           return AddNewNode<Int32AbsWithOverflow>({arg});
@@ -5056,20 +5087,23 @@ MaybeReduceResult MaglevReducer<BaseT>::TryReduceMathSign(
     return GetFloat64Constant(value > 0 ? 1.0 : (value < 0 ? -1.0 : value));
   }
 
-  if (!CanSpeculateCall() && !CheckType(arg, NodeType::kNumber)) {
-    return {};
+  if (!CanSpeculateCall()) {
+    CHECK_TYPE_OR_BAIL(CheckType(arg, NodeType::kNumber));
   }
 
   switch (arg->value_representation()) {
     case ValueRepresentation::kInt32:
       return BuildInt32Sign(arg);
-    case ValueRepresentation::kTagged:
-      if (CheckType(arg, NodeType::kSmi)) {
+    case ValueRepresentation::kTagged: {
+      bool is_smi;
+      CHECK_TYPE_OR_ABORT(is_smi, CheckType(arg, NodeType::kSmi));
+      if (is_smi) {
         ValueNode* int32_value;
         GET_VALUE_OR_ABORT(int32_value, GetInt32(arg));
         return BuildInt32Sign(int32_value);
       }
       break;
+    }
     case ValueRepresentation::kHoleyFloat64:
       arg = AddNewNodeNoInputConversion<UnsafeHoleyFloat64ToFloat64>({arg});
       break;
@@ -5115,10 +5149,11 @@ MaybeReduceResult MaglevReducer<BaseT>::DoTryReduceMathRound(
     return GetRootConstant(RootIndex::kNanValue);
   }
   ValueNode* arg = args[0];
+  if (arg->Is<Float64Round>()) return arg;
   auto arg_repr = arg->value_representation();
-  if (IsIntegerRepresentation(arg_repr) || CheckType(arg, NodeType::kSmi)) {
-    return arg;
-  }
+  if (IsIntegerRepresentation(arg_repr)) return arg;
+  NodeType arg_type;
+  RETURN_IF_CHECK_TYPE(CheckType(arg, NodeType::kSmi, &arg_type), arg);
   if (!IsSupported(CpuOperation::kFloat64Round)) {
     return {};
   }
@@ -5130,7 +5165,8 @@ MaybeReduceResult MaglevReducer<BaseT>::DoTryReduceMathRound(
     return AddNewNode<Float64Round>({arg}, kind);
   }
   DCHECK_EQ(arg_repr, ValueRepresentation::kTagged);
-  if (CheckType(arg, NodeType::kNumberOrOddball)) {
+  if (NodeTypeIs(arg_type, NodeType::kNumberOrOddball,
+                 NodeTypeIsVariant::kDefault)) {
     ValueNode* float64_value;
     GET_VALUE_OR_ABORT(float64_value,
                        GetFloat64ForToNumber(arg, NodeType::kNumberOrOddball));
@@ -5157,10 +5193,9 @@ MaybeReduceResult MaglevReducer<BaseT>::TryReduceMathTrunc(
     return GetRootConstant(RootIndex::kNanValue);
   }
   ValueNode* arg = args[0];
-  if (IsIntegerRepresentation(arg->value_representation()) ||
-      CheckType(arg, NodeType::kSmi)) {
-    return arg;
-  }
+  if (arg->Is<Float64Round>()) return arg;
+  if (IsIntegerRepresentation(arg->value_representation())) return arg;
+  RETURN_IF_CHECK_TYPE(CheckType(arg, NodeType::kSmi), arg);
 
   if (!CanSpeculateCall() && arg->is_tagged()) {
     return {};
@@ -5497,9 +5532,8 @@ MaybeReduceResult MaglevReducer<BaseT>::TryReduceNumberIsInteger(
 
   NodeType arg_type = NodeType::kUnknown;
   if (arg->is_tagged()) {
-    if (CheckType(arg, NodeType::kSmi, &arg_type)) {
-      return GetBooleanConstant(true);
-    }
+    RETURN_IF_CHECK_TYPE(CheckType(arg, NodeType::kSmi, &arg_type),
+                         GetBooleanConstant(true));
     if (!NodeTypeCanBe(arg_type, NodeType::kNumber)) {
       return GetBooleanConstant(false);
     }
@@ -5600,9 +5634,8 @@ MaybeReduceResult MaglevReducer<BaseT>::TryReduceNumberIsSafeInteger(
   }
   if (arg->is_tagged()) {
     NodeType arg_type = NodeType::kUnknown;
-    if (CheckType(arg, NodeType::kSmi, &arg_type)) {
-      return GetBooleanConstant(true);
-    }
+    RETURN_IF_CHECK_TYPE(CheckType(arg, NodeType::kSmi, &arg_type),
+                         GetBooleanConstant(true));
     if (!NodeTypeCanBe(arg_type, NodeType::kNumber)) {
       return GetBooleanConstant(false);
     }
@@ -5630,8 +5663,10 @@ MaybeReduceResult MaglevReducer<BaseT>::TryReduceMathClz32(
   if (arg_repr == ValueRepresentation::kInt32 ||
       arg_repr == ValueRepresentation::kUint32 ||
       arg_repr == ValueRepresentation::kIntPtr) {
+    GET_VALUE_OR_ABORT(arg,
+                       GetTruncatedInt32ForToNumber(arg, NodeType::kNumber));
     RETURN_IF_DONE(TryFoldInt32CountLeadingZeros(arg));
-    return AddNewNode<Int32CountLeadingZeros>({arg});
+    return AddNewNodeNoInputConversion<Int32CountLeadingZeros>({arg});
   }
   if (arg_repr == ValueRepresentation::kFloat64 ||
       arg_repr == ValueRepresentation::kHoleyFloat64) {
@@ -5647,9 +5682,8 @@ MaybeReduceResult MaglevReducer<BaseT>::TryReduceMathClz32(
   }
 
   DCHECK_EQ(arg_repr, ValueRepresentation::kTagged);
-  if (CheckType(arg, NodeType::kNumber)) {
-    return AddNewNode<TaggedCountLeadingZeros>({arg});
-  }
+  RETURN_IF_CHECK_TYPE(CheckType(arg, NodeType::kNumber),
+                       AddNewNode<TaggedCountLeadingZeros>({arg}));
 
   if (!CanSpeculateCall()) {
     return {};
@@ -5747,7 +5781,10 @@ ReduceResult MaglevReducer<BaseT>::GetInt32ElementIndex(ValueNode* object) {
       NodeType old_type;
       if (SmiConstant* constant = object->TryCast<SmiConstant>()) {
         return GetInt32Constant(constant->value().value());
-      } else if (CheckType(object, NodeType::kSmi, &old_type)) {
+      }
+      bool is_smi;
+      CHECK_TYPE_OR_ABORT(is_smi, CheckType(object, NodeType::kSmi, &old_type));
+      if (is_smi) {
         auto& alternative = GetOrCreateInfoFor(object)->alternative();
         bool bailout = false;
         ValueNode* value = alternative.get_or_set_int32([&]() -> ValueNode* {
@@ -5899,7 +5936,7 @@ MaybeReduceResult MaglevReducer<BaseT>::TryReduceStringLength(
       !NodeTypeCanBe(node_type, NodeType::kString)) {
     return BuildAbort(AbortReason::kUnreachable);
   }
-  if (auto vo_string = string->template TryCast<InlinedAllocation>()) {
+  if (auto vo_string = string->template TryCast<Allocation>()) {
     VirtualObject* vobj = vo_string->object();
     if (vobj->object_type() == vobj::ObjectType::kConsString) {
       return vobj->get(offsetof(String, length_));
@@ -5907,6 +5944,10 @@ MaybeReduceResult MaglevReducer<BaseT>::TryReduceStringLength(
   }
   if (auto const_string = TryGetConstant<String>(string)) {
     return GetInt32Constant(const_string->length());
+  }
+  if (auto substring = string->template TryCast<StringSubstring>()) {
+    return AddNewNode<Int32Subtract>(
+        {substring->ToInput().node(), substring->FromInput().node()});
   }
   if (ValueNode* const_length =
           known_node_aspects().TryFindLoadedConstantProperty(
@@ -5972,6 +6013,24 @@ MaglevReducer<BaseT>::GetConstantSingleCharacterStringFromCode(uint16_t code) {
     return GetRootConstant(RootsTable::SingleCharacterStringIndex(code));
   }
   return {};
+}
+
+template <typename BaseT>
+ReduceResult MaglevReducer<BaseT>::BuildStringSubstring(ValueNode* string,
+                                                        ValueNode* from,
+                                                        ValueNode* to) {
+  if (v8_flags.maglev_assert) {
+    // The unsigned comparisons also check that the bounds are not negative.
+    ValueNode* length;
+    GET_VALUE_OR_ABORT(length, BuildLoadStringLength(string));
+    RETURN_IF_ABORT(AddNewNode<AssertInt32>(
+        {from, to}, AssertCondition::kUnsignedLessThanEqual,
+        AbortReason::kUnexpectedValue));
+    RETURN_IF_ABORT(AddNewNode<AssertInt32>(
+        {to, length}, AssertCondition::kUnsignedLessThanEqual,
+        AbortReason::kUnexpectedValue));
+  }
+  return AddNewNode<StringSubstring>({string, from, to});
 }
 
 template <typename BaseT>
@@ -6264,8 +6323,8 @@ MaybeReduceResult MaglevReducer<BaseT>::TryReduceDataViewPrototypeSetFloat64(
     }                                                                      \
     RETURN_IF_DONE(TryFoldFloat64Ieee754Unary(                             \
         Float64Ieee754Unary::Ieee754Function::k##EnumName, args[0]));      \
-    if (!CanSpeculateCall() && !CheckType(args[0], NodeType::kNumber)) {   \
-      return {};                                                           \
+    if (!CanSpeculateCall()) {                                             \
+      CHECK_TYPE_OR_BAIL(CheckType(args[0], NodeType::kNumber));           \
     }                                                                      \
     ValueNode* value;                                                      \
     GET_VALUE_OR_ABORT(value,                                              \
@@ -6282,17 +6341,17 @@ IEEE_754_UNARY_LIST(MATH_UNARY_IEEE_BUILTIN_REDUCER)
       ValueNode* context, compiler::JSFunctionRef target,                  \
       CallArguments& args) {                                               \
     if (args.count() < 2) {                                                \
-      if (args.count() == 1 && !CheckType(args[0], NodeType::kNumber)) {   \
-        return {};                                                         \
+      if (args.count() == 1) {                                             \
+        CHECK_TYPE_OR_BAIL(CheckType(args[0], NodeType::kNumber));         \
       }                                                                    \
       return GetRootConstant(RootIndex::kNanValue);                        \
     }                                                                      \
     RETURN_IF_DONE(TryFoldFloat64Ieee754Binary(                            \
         Float64Ieee754Binary::Ieee754Function::k##EnumName, args[0],       \
         args[1]));                                                         \
-    if (!CanSpeculateCall() && (!CheckType(args[0], NodeType::kNumber) ||  \
-                                !CheckType(args[1], NodeType::kNumber))) { \
-      return {};                                                           \
+    if (!CanSpeculateCall()) {                                             \
+      CHECK_TYPE_OR_BAIL(CheckType(args[0], NodeType::kNumber));           \
+      CHECK_TYPE_OR_BAIL(CheckType(args[1], NodeType::kNumber));           \
     }                                                                      \
     ValueNode* lhs;                                                        \
     GET_VALUE_OR_ABORT(lhs,                                                \
@@ -7212,24 +7271,25 @@ MaybeReduceResult MaglevReducer<BaseT>::TryReducePromiseThenImpl(
     }
   }
 
-  // Check for empty types (unreachable code) first, since CheckType vacuously
-  // returns true for them even on untagged nodes.
-  if (IsEmptyNodeType(on_fulfilled) || IsEmptyNodeType(on_rejected)) {
-    return BuildAbort(AbortReason::kUnreachable);
-  }
-
   // Non-callable reactions behave like undefined; the fast path only covers
   // arguments that are statically callable or undefined.
   ValueNode* undefined_value = GetRootConstant(RootIndex::kUndefinedValue);
-  auto is_callable_or_undefined = [&](ValueNode* value) {
-    return value == undefined_value || CheckType(value, NodeType::kCallable);
+  auto check_callable_or_undefined = [&](ValueNode* value) {
+    if (value == undefined_value) return CheckTypeResult::kTrue;
+    return CheckType(value, NodeType::kCallable);
   };
-  if (!is_callable_or_undefined(on_fulfilled)) {
+  bool is_fulfilled_callable;
+  CHECK_TYPE_OR_ABORT(is_fulfilled_callable,
+                      check_callable_or_undefined(on_fulfilled));
+  if (!is_fulfilled_callable) {
     TRACE(TraceColor::kRed << "! Failed to reduce " << trace_name
                            << " - on_fulfilled not callable");
     return {};
   }
-  if (!is_callable_or_undefined(on_rejected)) {
+  bool is_rejected_callable;
+  CHECK_TYPE_OR_ABORT(is_rejected_callable,
+                      check_callable_or_undefined(on_rejected));
+  if (!is_rejected_callable) {
     TRACE(TraceColor::kRed << "! Failed to reduce " << trace_name
                            << " - on_rejected not callable");
     return {};
@@ -7371,11 +7431,57 @@ bool MaglevReducer<BaseT>::IsOriginalRegExpPrototypeMethod(
 }
 
 template <typename BaseT>
+MaybeReduceResult
+MaglevReducer<BaseT>::TryGetKnownNonNegativeSmiRegExpLastIndex(
+    ValueNode* regexp) {
+  ValueNode* val;
+  GET_VALUE_OR_BAIL(
+      val, TryReuseKnownPropertyLoad(regexp, broker()->lastIndex_string()));
+  // Only reuse values guaranteed Smi-canonicalized in memory (see
+  // BuildCheckRegExpLastIndex and TODO(496266449) below).
+  if (val->is_tagged() && !val->Is<SmiConstant>()) {
+    return {};
+  }
+  NodeType type = GetType(val);
+  if (IsEmptyNodeType(type)) {
+    return BuildAbort(AbortReason::kUnreachable);
+  }
+  if (NodeTypeIs(type, NodeType::kSmi, NodeTypeIsVariant::kDefault)) {
+    if (auto cst = TryGetInt32Constant(val);
+        cst.has_value() && *cst >= 0 && Smi::IsValid(*cst)) {
+      return GetInt32Constant(*cst);
+    }
+  }
+  return {};
+}
+
+template <typename BaseT>
 ReduceResult MaglevReducer<BaseT>::BuildCheckRegExpLastIndex(
     ValueNode* regexp) {
   ValueNode* last_index;
-  GET_VALUE_OR_ABORT(last_index,
-                     BuildLoadTaggedField(regexp, JSRegExp::kLastIndexOffset));
+  MaybeReduceResult known_last_index =
+      TryReuseKnownPropertyLoad(regexp, broker()->lastIndex_string());
+  // Fast RegExp builtins re-read `lastIndex` from memory and require the field
+  // itself to hold a Smi, whereas a tagged SSA value (e.g. a Phi later untagged
+  // with kCanonicalizeSmi) can pass a numeric Smi check while memory holds a
+  // non-canonical HeapNumber(0.0). Only reuse cached values guaranteed to have
+  // been stored Smi-canonicalized.
+  // TODO(496266449): Revisit once `kTagged` is split into `kTaggedSigned` and
+  // `kTaggedPointer`.
+  if (known_last_index.IsDoneWithValue() &&
+      (!known_last_index.value()->is_tagged() ||
+       known_last_index.value()->Is<SmiConstant>())) {
+    last_index = known_last_index.value();
+  } else {
+    // Omit `lastIndex` as the load's PropertyKey so MaglevGraphOptimizer cannot
+    // forward this load back to a tagged Phi before loop peeling / Phi
+    // untagging.
+    GET_VALUE_OR_ABORT(
+        last_index, BuildLoadTaggedField(regexp, JSRegExp::kLastIndexOffset));
+    RecordKnownProperty(regexp, broker()->lastIndex_string(), last_index,
+                        PropertyConstness::kMutable,
+                        compiler::AccessMode::kLoad);
+  }
   RETURN_IF_ABORT(BuildCheckSmi(last_index));
   ValueNode* last_index_int32;
   GET_VALUE_OR_ABORT(last_index_int32, GetInt32(last_index));
@@ -7387,9 +7493,9 @@ ReduceResult MaglevReducer<BaseT>::BuildCheckRegExpLastIndex(
 
 template <typename BaseT>
 ValueNode* MaglevReducer<BaseT>::TryGetFreshRegExpLiteralData(
-    ValueNode* regexp) {
+    ValueNode* regexp, bool* uses_last_index) {
   if constexpr (ReducerBaseWithAllocationTracking<BaseT>) {
-    InlinedAllocation* alloc = base_->TryGetNonEscapingAllocation(regexp);
+    Allocation* alloc = base_->TryGetNonEscapingAllocation(regexp);
     if (alloc == nullptr) return nullptr;
     VirtualObject* object = alloc->object();
     if (object->object_layout() != &VirtualJSRegExpShape::kObjectLayout) {
@@ -7403,6 +7509,15 @@ ValueNode* MaglevReducer<BaseT>::TryGetFreshRegExpLiteralData(
     DCHECK_EQ(
         object->get(JSRegExp::kLastIndexOffset)->Cast<Int32Constant>()->value(),
         JSRegExp::kInitialLastIndexValue);
+    // Read the flags from the trusted RegExpData, not from the in-sandbox
+    // literal, so that they match the data the builtin executes. They are
+    // immutable after initialization.
+    compiler::HeapObjectRef data_ref =
+        V8_ENABLE_SANDBOX_BOOL ? data->Cast<TrustedConstant>()->object()
+                               : data->Cast<HeapConstant>()->object();
+    int flags = static_cast<int>(
+        OutsideSandboxCast<RegExpData>(*data_ref.object())->flags());
+    *uses_last_index = (flags & (JSRegExp::kGlobal | JSRegExp::kSticky)) != 0;
     return data;
   }
   return nullptr;
@@ -7413,9 +7528,9 @@ template <typename CallExec>
 ReduceResult MaglevReducer<BaseT>::BuildRegExpExecUnlessQuickCheckRejects(
     ValueNode* regexp, ValueNode* literal_data, ValueNode* subject,
     RegExpExecQuickCheckRejects::Mode mode, RootIndex no_match_result,
-    CallExec&& call_exec) {
-  ValueNode* last_index = nullptr;
-  if (literal_data == nullptr) {
+    CallExec&& call_exec, ValueNode* known_last_index) {
+  ValueNode* last_index = known_last_index;
+  if (literal_data == nullptr && last_index == nullptr) {
     GET_VALUE_OR_ABORT(last_index, BuildCheckRegExpLastIndex(regexp));
   }
   // Only Turbolev lowers the quick check. In Maglev code the builtin applies
@@ -7443,12 +7558,13 @@ ReduceResult MaglevReducer<BaseT>::BuildRegExpExecUnlessQuickCheckRejects(
 }
 
 template <typename BaseT>
-template <typename CallBuiltin>
+template <typename CallBuiltin, typename CallDataBuiltin>
 MaybeReduceResult MaglevReducer<BaseT>::TryReduceFastRegExpPrototypeMethod(
-    CallArguments& args, std::string_view method_name,
-    compiler::OptionalJSFunctionRef original_exec, RootIndex no_match_result,
-    CallBuiltin&& call_builtin) {
-  if (!CanSpeculateCall()) return {};
+    compiler::JSFunctionRef target, CallArguments& args,
+    std::string_view method_name, compiler::OptionalJSFunctionRef original_exec,
+    RootIndex no_match_result, CallBuiltin&& call_builtin,
+    CallDataBuiltin&& call_data_builtin) {
+  const bool can_speculate = CanSpeculateCall();
   if (v8_flags.force_slow_path) return {};
 
   if (args.receiver_mode() == ConvertReceiverMode::kNullOrUndefined) {
@@ -7463,11 +7579,22 @@ MaybeReduceResult MaglevReducer<BaseT>::TryReduceFastRegExpPrototypeMethod(
   }
 
   compiler::NativeContextRef native_context = broker()->target_native_context();
+  // All callers into TryReduceBuiltin guard that target belongs to
+  // target_native_context (MaglevGraphBuilder::TryReduceBuiltin,
+  // MaglevGraphOptimizer::VisitCall, and CallKnownBuiltin creation).
+  DCHECK(target.native_context(broker()).equals(native_context));
   compiler::MapRef regexp_initial_map =
       native_context.regexp_function(broker()).initial_map(broker());
 
   ValueNode* receiver = args.receiver();
-  MapInference<MaglevReducer<BaseT>> inference(this, receiver);
+  // Without call speculation we can only reduce if no eager deopt checks are
+  // needed (fresh initial map and already-validated lastIndex, plus a
+  // non-deopting string check if the subject isn't statically known String).
+  MapInference<MaglevReducer<BaseT>> inference(
+      this, receiver,
+      can_speculate && V8_LIKELY(v8_flags.maglev_use_unreliable_maps)
+          ? MapInference<MaglevReducer<BaseT>>::kAll
+          : MapInference<MaglevReducer<BaseT>>::kOnlyFresh);
   auto possible_receiver_maps = inference.TryGetPossibleMaps();
   if (!possible_receiver_maps) {
     TRACE(TraceColor::kRed << "! Failed to reduce " << method_name
@@ -7495,18 +7622,66 @@ MaybeReduceResult MaglevReducer<BaseT>::TryReduceFastRegExpPrototypeMethod(
     return {};
   }
 
-  // Check for a fresh literal before the map check can add an escaping use.
-  ValueNode* literal_data = TryGetFreshRegExpLiteralData(receiver);
+  // Check for a fresh literal before InsertMapChecks can add an escaping use.
+  bool literal_uses_last_index = false;
+  ValueNode* literal_data =
+      TryGetFreshRegExpLiteralData(receiver, &literal_uses_last_index);
+  ValueNode* string = args[0];
+  auto build_fast = [&](ValueNode* known_last_index = nullptr) -> ReduceResult {
+    return BuildRegExpExecUnlessQuickCheckRejects(
+        receiver, literal_data, string,
+        RegExpExecQuickCheckRejects::Mode::kExec, no_match_result,
+        [&]() -> ReduceResult {
+          if (literal_data != nullptr && !literal_uses_last_index) {
+            // The builtin only needs the data, so the literal does not escape.
+            return call_data_builtin(GetConstant(native_context), literal_data,
+                                     string);
+          }
+          return call_builtin(GetConstant(native_context), receiver, string);
+        },
+        known_last_index);
+  };
 
+  if (can_speculate) {
+    RETURN_IF_ABORT(inference.InsertMapChecks(zone()));
+    RETURN_IF_ABORT(BuildCheckString(string));
+    return build_fast();
+  }
+
+  // Without call speculation, emit no eager deopts: require a possibly-string
+  // subject, already-validated lastIndex (or fresh literal), and a runtime
+  // typeof check if the subject isn't statically known to be a String.
+  NodeType string_type = GetType(string);
+  if (IsEmptyNodeType(string_type)) {
+    return BuildAbort(AbortReason::kUnreachable);
+  }
+  if (!NodeTypeCanBe(string_type, NodeType::kString)) {
+    return {};
+  }
+  ValueNode* known_last_index = nullptr;
+  if (literal_data == nullptr) {
+    GET_VALUE_OR_BAIL(known_last_index,
+                      TryGetKnownNonNegativeSmiRegExpLastIndex(receiver));
+  }
   RETURN_IF_ABORT(inference.InsertMapChecks(zone()));
 
-  ValueNode* string = args[0];
-  RETURN_IF_ABORT(BuildCheckString(string));
+  if (NodeTypeIs(string_type, NodeType::kString, NodeTypeIsVariant::kDefault)) {
+    return build_fast(known_last_index);
+  }
 
-  return BuildRegExpExecUnlessQuickCheckRejects(
-      receiver, literal_data, string, RegExpExecQuickCheckRejects::Mode::kExec,
-      no_match_result, [&]() -> ReduceResult {
-        return call_builtin(GetConstant(native_context), receiver, string);
+  return Select(
+      [&](BranchBuilder& builder) {
+        return builder.template Build<BranchIfTypeOf>(
+            {string}, interpreter::TestTypeOfFlags::LiteralFlag::kString);
+      },
+      [&]() { return build_fast(known_last_index); },
+      [&]() -> ReduceResult {
+        return BuildCallKnownJSFunction(
+            target.dispatch_handle(), target.shared(broker()),
+            GetConstant(target), GetConstant(target.context(broker())),
+            receiver, GetRootConstant(RootIndex::kUndefinedValue), 1,
+            [&](int) -> ReduceResult { return GetTaggedValue(string); },
+            compiler::FeedbackSource{});
       });
 }
 
@@ -7514,12 +7689,16 @@ template <typename BaseT>
 MaybeReduceResult MaglevReducer<BaseT>::TryReduceRegExpPrototypeTest(
     ValueNode* context, compiler::JSFunctionRef target, CallArguments& args) {
   return TryReduceFastRegExpPrototypeMethod(
-      args, "RegExp.prototype.test",
+      target, args, "RegExp.prototype.test",
       broker()->target_native_context().regexp_exec_function(broker()),
       RootIndex::kFalseValue,
       [&](ValueNode* native_context, ValueNode* regexp, ValueNode* string) {
         return BuildCallBuiltin<Builtin::kRegExpPrototypeTestFast>(
             native_context, {regexp, string});
+      },
+      [&](ValueNode* native_context, ValueNode* data, ValueNode* string) {
+        return BuildCallBuiltin<Builtin::kRegExpTestDataFast>(native_context,
+                                                              {data, string});
       });
 }
 
@@ -7527,10 +7706,14 @@ template <typename BaseT>
 MaybeReduceResult MaglevReducer<BaseT>::TryReduceRegExpPrototypeExec(
     ValueNode* context, compiler::JSFunctionRef target, CallArguments& args) {
   return TryReduceFastRegExpPrototypeMethod(
-      args, "RegExp.prototype.exec", {}, RootIndex::kNullValue,
+      target, args, "RegExp.prototype.exec", {}, RootIndex::kNullValue,
       [&](ValueNode* native_context, ValueNode* regexp, ValueNode* string) {
         return BuildCallBuiltin<Builtin::kRegExpPrototypeExecFast>(
             native_context, {regexp, string});
+      },
+      [&](ValueNode* native_context, ValueNode* data, ValueNode* string) {
+        return BuildCallBuiltin<Builtin::kRegExpExecDataFast>(native_context,
+                                                              {data, string});
       });
 }
 
@@ -7617,7 +7800,9 @@ MaybeReduceResult MaglevReducer<BaseT>::TryReduceStringPrototypeMatch(
   }
 
   // Check for a fresh literal before the map check can add an escaping use.
-  ValueNode* literal_data = TryGetFreshRegExpLiteralData(regexp);
+  bool literal_uses_last_index = false;
+  ValueNode* literal_data =
+      TryGetFreshRegExpLiteralData(regexp, &literal_uses_last_index);
 
   RETURN_IF_ABORT(BuildCheckMaps(regexp, base::VectorOf({regexp_initial_map})));
 
@@ -7627,6 +7812,12 @@ MaybeReduceResult MaglevReducer<BaseT>::TryReduceStringPrototypeMatch(
   return BuildRegExpExecUnlessQuickCheckRejects(
       regexp, literal_data, receiver, RegExpExecQuickCheckRejects::Mode::kMatch,
       RootIndex::kNullValue, [&]() -> ReduceResult {
+        if (literal_data != nullptr && !literal_uses_last_index) {
+          // Without the global flag, match is exec. The builtin only needs the
+          // data, so the literal does not escape.
+          return BuildCallBuiltin<Builtin::kRegExpExecDataFast>(
+              GetConstant(native_context), {literal_data, receiver});
+        }
         return BuildCallBuiltin<Builtin::kRegExpMatchFast>(
             GetConstant(native_context), {regexp, receiver});
       });
@@ -8049,9 +8240,11 @@ MaybeReduceResult MaglevReducer<BaseT>::TryReduceStringPrototypeSubstr(
 
   ValueNode* start_arg = GetValueOrUndefined(args[0]);
   ValueNode* length_arg = GetValueOrUndefined(args[1]);
-  if (CheckType(start_arg, NodeType::kUndefined) &&
-      CheckType(length_arg, NodeType::kUndefined)) {
-    return receiver;
+  bool start_is_undefined;
+  CHECK_TYPE_OR_ABORT(start_is_undefined,
+                      CheckType(start_arg, NodeType::kUndefined));
+  if (start_is_undefined) {
+    RETURN_IF_CHECK_TYPE(CheckType(length_arg, NodeType::kUndefined), receiver);
   }
 
   ValueNode* length;
@@ -8124,7 +8317,7 @@ MaybeReduceResult MaglevReducer<BaseT>::TryReduceStringPrototypeSubstr(
               }));
   GET_VALUE_OR_ABORT(to, to_int32(to));
 
-  return AddNewNode<StringSubstring>({receiver, init_start, to});
+  return BuildStringSubstring(receiver, init_start, to);
 }
 
 template <typename BaseT>
@@ -8161,7 +8354,7 @@ MaybeReduceResult MaglevReducer<BaseT>::TryReduceStringPrototypeSubstring(
   GET_VALUE_OR_ABORT(from, BuildInt32Min(clamped_start, clamped_end));
   ValueNode* to;
   GET_VALUE_OR_ABORT(to, BuildInt32Max(clamped_start, clamped_end));
-  return AddNewNode<StringSubstring>({receiver, from, to});
+  return BuildStringSubstring(receiver, from, to);
 }
 
 template <typename BaseT>

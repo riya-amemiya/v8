@@ -51,7 +51,8 @@ enum InstanceType : uint16_t;
   V(TurboshaftWord32SetType)         \
   V(TurboshaftWord64RangeType)       \
   V(TurboshaftWord64SetType)         \
-  IF_WASM(V, WasmNull)
+  IF_WASM(V, WasmNull)               \
+  SIMPLE_DATA_ONLY_HEAP_OBJECT_LIST1(V)
 
 #define POINTER_VISITOR_ID_LIST(V)   \
   V(AccessorInfo)                    \
@@ -112,7 +113,6 @@ enum InstanceType : uint16_t;
   V(SortState)                       \
   V(SourceTextModule)                \
   V(Struct)                          \
-  V(SwissNameDictionary)             \
   V(Symbol)                          \
   V(TurbofanHeapConstantType)        \
   V(TurbofanUnionType)               \
@@ -136,7 +136,7 @@ enum InstanceType : uint16_t;
   IF_WASM(V, WasmTagObject)          \
   IF_WASM(V, WasmTypeInfo)           \
   V(WeakCell)                        \
-  SIMPLE_HEAP_OBJECT_LIST1(V)
+  SIMPLE_POINTER_HEAP_OBJECT_LIST1(V)
 
 #define TRUSTED_VISITOR_ID_LIST(V) CONCRETE_TRUSTED_OBJECT_TYPE_LIST1(V)
 
@@ -155,6 +155,17 @@ enum VisitorId {
 // clang-format on
 #undef VISITOR_ID_ENUM_DECL
 };
+
+// First visitor ID belonging to TRUSTED_VISITOR_ID_LIST. All trusted visitor
+// IDs lie in [kFirstTrustedVisitorId, kVisitorIdCount).
+constexpr VisitorId kFirstTrustedVisitorId = []() constexpr {
+  constexpr VisitorId kTrustedIds[] = {
+#define VISITOR_ID_ELEM(id) kVisit##id,
+      TRUSTED_VISITOR_ID_LIST(VISITOR_ID_ELEM)
+#undef VISITOR_ID_ELEM
+  };
+  return kTrustedIds[0];
+}();
 
 V8_EXPORT_PRIVATE const char* ToString(VisitorId visitor_id);
 
@@ -575,10 +586,11 @@ V8_OBJECT class Map : public HeapObject {
   // there is no guarantee it is attached.
   inline bool IsDetached(Isolate* isolate) const;
 
-  // Returns true if there is an object with potentially read-only elements
-  // in the prototype chain. It could be a Proxy, a string wrapper,
-  // an object with DICTIONARY_ELEMENTS potentially containing read-only
-  // elements or an object with any frozen elements, or a slow arguments object.
+  // Returns true if there is an object with potentially read-only or
+  // store-swallowing elements in the prototype chain. It could be a Proxy, a
+  // string wrapper, a TypedArray (fixed-length or RAB/GSAB), an object with
+  // DICTIONARY_ELEMENTS potentially containing read-only elements, an object
+  // with any frozen elements, or a slow arguments object.
   bool ShouldCheckForReadOnlyElementsInPrototypeChain(Isolate* isolate);
 
   inline Tagged<Map> ElementsTransitionMap(Isolate* isolate,
@@ -768,7 +780,7 @@ V8_OBJECT class Map : public HeapObject {
   DECL_ACCESSORS(constructor_or_back_pointer, Tagged<Object>)
   DECL_RELAXED_ACCESSORS(constructor_or_back_pointer, Tagged<Object>)
   DECL_ACCESSORS(native_context, Tagged<NativeContext>)
-  DECL_ACCESSORS(native_context_or_null, Tagged<Object>)
+  DECL_GETTER(native_context_or_null, Tagged<Object>)
   DECL_GETTER(raw_native_context_or_null, Tagged<Object>)
   DECL_ACCESSORS(wasm_type_info, Tagged<WasmTypeInfo>)
 

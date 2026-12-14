@@ -9,10 +9,10 @@
 #include <memory>
 
 #include "src/codegen/interface-descriptors.h"
-#include "src/codegen/turboshaft-builtins-assembler-inl.h"
 #include "src/compiler/backend/instruction.h"
 #include "src/compiler/turbofan-graph-visualizer.h"
 #include "src/compiler/turboshaft/assembler.h"
+#include "src/compiler/turboshaft/copying-phase.h"
 #include "src/compiler/turboshaft/phase.h"
 #include "src/compiler/turboshaft/variable-reducer.h"
 #include "test/unittests/test-utils.h"
@@ -121,15 +121,7 @@ class TestInstance {
   void Run(bool trace_reductions = v8_flags.turboshaft_trace_reduction) {
     Assembler<GraphVisitor, Reducers...> phase(
         data_, graph(), graph().GetOrCreateCompanion(), zone_);
-#ifdef DEBUG
-    if (trace_reductions) {
-      phase.template VisitGraph<true>();
-    } else {
-      phase.template VisitGraph<false>();
-    }
-#else
-    phase.template VisitGraph<false>();
-#endif
+    phase.VisitGraph(trace_reductions);
     // Map all captured inputs.
     for (auto& [key, captured] : captured_operations_) {
       std::set<OpIndex> temp = std::move(captured.generated_output);
