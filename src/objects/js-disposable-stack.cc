@@ -198,12 +198,12 @@ MaybeDirectHandle<JSReceiver>
 JSDisposableStackBase::ResolveAPromiseWithValueAndReturnIt(
     Isolate* isolate, DirectHandle<Object> value) {
   DirectHandle<JSFunction> promise_function = isolate->promise_function();
-  DirectHandle<Object> args[] = {value};
+  DirectHandle<Object> args[] = {promise_function, value};
   DirectHandle<Object> result;
   ASSIGN_RETURN_ON_EXCEPTION(
       isolate, result,
-      Execution::CallBuiltin(isolate, isolate->promise_resolve(),
-                             promise_function, base::VectorOf(args)));
+      Execution::CallBuiltin(isolate, Builtin::kPromiseResolve,
+                             base::VectorOf(args)));
   return Cast<JSReceiver>(result);
 }
 
@@ -258,9 +258,10 @@ Maybe<bool> JSAsyncDisposableStack::NextDisposeAsyncIteration(
                 async_disposable_stack_context}
                 .Build();
 
-        DirectHandle<Object> args[] = {on_fulfilled, on_rejected};
-        if (Execution::CallBuiltin(isolate, isolate->perform_promise_then(),
-                                   Cast<JSPromise>(result_handle),
+        DirectHandle<Object> args[] = {Cast<JSPromise>(result_handle),
+                                       on_fulfilled, on_rejected,
+                                       isolate->factory()->undefined_value()};
+        if (Execution::CallBuiltin(isolate, Builtin::kPerformPromiseThen,
                                    base::VectorOf(args))
                 .is_null()) {
           CHECK_EXCEPTION_ON_DISPOSAL(isolate, async_disposable_stack,

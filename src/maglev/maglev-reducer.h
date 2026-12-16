@@ -1571,6 +1571,8 @@ class MaglevReducer {
   ReduceResult BuildAssumeMapForElements(ValueNode* elements,
                                          ElementsKind kind);
 
+  // Both inputs must already be strings.
+  MaybeReduceResult TryFoldStringConcat(ValueNode* left, ValueNode* right);
   MaybeReduceResult TryReduceStringLength(ValueNode* string);
   MaybeReduceResult TryReduceConstantStringAt(ValueNode* receiver,
                                               ValueNode* index,
@@ -1695,20 +1697,29 @@ class MaglevReducer {
     BasicBlock* entry;
     BasicBlock* exit;
     ZoneVector<BasicBlock*> all_blocks;
+    KnownNodeAspects::Ptr pre_splice_kna;
   };
   void RecordPendingSplice(BasicBlock* entry, BasicBlock* exit,
-                           ZoneVector<BasicBlock*> all_blocks) {
+                           ZoneVector<BasicBlock*> all_blocks,
+                           KnownNodeAspects::Ptr pre_splice_kna) {
     DCHECK(!pending_splice_.has_value());
-    pending_splice_ = PendingSplice{entry, exit, all_blocks};
+    DCHECK_NOT_NULL(pre_splice_kna);
+    pending_splice_.emplace(PendingSplice{entry, exit, std::move(all_blocks),
+                                          std::move(pre_splice_kna)});
   }
   bool HasPendingSplice() const { return pending_splice_.has_value(); }
   const PendingSplice& pending_splice() const {
     DCHECK(pending_splice_.has_value());
     return *pending_splice_;
   }
+  // Consumes the pending splice and restores the stashed pre-splice KNA.
   PendingSplice TakePendingSplice() {
     DCHECK(pending_splice_.has_value());
-    return *std::exchange(pending_splice_, {});
+    PendingSplice splice = std::move(*pending_splice_);
+    pending_splice_.reset();
+    DCHECK_NOT_NULL(splice.pre_splice_kna);
+    set_known_node_aspects(std::move(splice.pre_splice_kna));
+    return splice;
   }
   void FlushNodesToBlock();
 
@@ -2093,16 +2104,6 @@ class MaglevReducer {
   template <typename NodeT, typename... Args>
   ReduceResult EmitAbruptBlockEnd(std::initializer_list<ValueNode*> inputs,
                                   Args&&... args);
-
-  // Converts {lhs} and {rhs} to Int32 in place and branches on lhs < rhs.
-  BranchResult BuildBranchIfInt32LessThan(BranchBuilder& b, ValueNode** lhs,
-                                          ValueNode** rhs);
-
-  template <typename CondFn, typename FinishFn>
-  ReduceResult SelectImpl(CondFn cond,
-                          base::FunctionRef<ReduceResult()> if_true,
-                          base::FunctionRef<ReduceResult()> if_false,
-                          FinishFn finish);
 
   // Use TryGetConstant instead.
   compiler::OptionalHeapObjectRef TryGetHeapObjectConstant(

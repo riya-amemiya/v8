@@ -667,7 +667,9 @@ ValueNode* FromHoleyFloat64ToTagged(Graph* graph, NodeType node_type,
 ValueNode* NonTaggedToTagged(Graph* graph, NodeType node_type, ValueNode* value,
                              BasicBlock* predecessor) {
   switch (value->properties().value_representation()) {
-    case ValueRepresentation::kTagged:
+    case ValueRepresentation::kAnyTagged:
+    case ValueRepresentation::kTaggedSigned:
+    case ValueRepresentation::kTaggedPointer:
       UNREACHABLE();
     case ValueRepresentation::kInt32:
       return FromInt32ToTagged(graph, node_type, value, predecessor);
@@ -987,7 +989,7 @@ void MergePointInterpreterFrameState::RemovePredecessorAt(int predecessor_id) {
     }
     // Shift phi inputs by 1.
     for (int i = predecessor_id; i < phi->input_count() - 1; i++) {
-      // Do not call change_input, since we don't want to update the use count.
+      // Shift the existing input directly; it was already wired via set_input.
       phi->move_input(i, i + 1);
     }
     phi->reduce_input_count(1);

@@ -398,8 +398,7 @@ class TurboshaftGraphBuildingInterface
           DCHECK(inlining_decisions_->is_inlined());
           DCHECK_EQ(inlining_decisions_->function_index(), func_index_);
           base::MutexGuard mutex_guard(&decoder->module_->type_feedback.mutex);
-          if (inlining_decisions_->feedback_found() &&
-              inlining_decisions_->mode() == InliningTree::Mode::kVector) {
+          if (inlining_decisions_->mode() == InliningTree::Mode::kVector) {
             DCHECK_NE(
                 decoder->module_->type_feedback.feedback_for_function.find(
                     func_index_),
@@ -464,7 +463,6 @@ class TurboshaftGraphBuildingInterface
 
   void FinishFunction(FullDecoder* decoder) {
     if (v8_flags.liftoff && inlining_decisions_ &&
-        inlining_decisions_->feedback_found() &&
         inlining_decisions_->mode() == InliningTree::Mode::kVector) {
       DCHECK_EQ(
           feedback_slot_,
@@ -2844,8 +2842,9 @@ class TurboshaftGraphBuildingInterface
             decoder, index_wordptr, imm, kNeedsTypeOrNullCheck);
 
         size_t return_count = imm.sig->return_count();
-        base::Vector<InliningTree*> feedback_cases = GetFeedbackCases(decoder);
-        DcheckCallSiteMayDeopt(decoder, feedback_cases);
+        const InliningTree::CallSite& call_site = GetCallSite(decoder);
+        DcheckCallSiteMayDeopt(call_site);
+        base::Vector<InliningTree*> feedback_cases = call_site.cases;
         std::vector<base::SmallVector<OpIndex, 2>> case_returns(return_count);
         // The slow path is the non-inlined generic `call_indirect`,
         // or a deopt node if that is enabled.
@@ -2861,7 +2860,7 @@ class TurboshaftGraphBuildingInterface
         TSBlock* merge = __ NewBlock();
 
         bool use_deopt_slowpath = deopts_enabled();
-        if (use_deopt_slowpath && GetHasNonInlinableTargets(decoder)) {
+        if (use_deopt_slowpath && call_site.has_non_inlineable_targets) {
           if (v8_flags.trace_wasm_inlining) {
             PrintF(
                 "[function %d%s: Not emitting deopt slow-path for "
@@ -3059,7 +3058,7 @@ class TurboshaftGraphBuildingInterface
         auto [target, implicit_arg] = BuildIndirectCallTargetAndImplicitArg(
             decoder, index_wordptr, imm, kNeedsTypeOrNullCheck);
 
-        base::Vector<InliningTree*> feedback_cases = GetFeedbackCases(decoder);
+        base::Vector<InliningTree*> feedback_cases = GetCallSite(decoder).cases;
         constexpr int kSlowpathCase = 1;
         base::SmallVector<TSBlock*, wasm::kMaxPolymorphism + kSlowpathCase>
             case_blocks;
@@ -3171,8 +3170,9 @@ class TurboshaftGraphBuildingInterface
           MemoryRepresentation::TaggedPointer());
 
       size_t return_count = sig->return_count();
-      base::Vector<InliningTree*> feedback_cases = GetFeedbackCases(decoder);
-      DcheckCallSiteMayDeopt(decoder, feedback_cases);
+      const InliningTree::CallSite& call_site = GetCallSite(decoder);
+      DcheckCallSiteMayDeopt(call_site);
+      base::Vector<InliningTree*> feedback_cases = call_site.cases;
       std::vector<base::SmallVector<OpIndex, 2>> case_returns(return_count);
       // The slow path is the non-inlined generic `call_ref`,
       // or a deopt node if that is enabled.
@@ -3227,7 +3227,7 @@ class TurboshaftGraphBuildingInterface
 
         bool is_last_feedback_case = (i == feedback_cases.size() - 1);
         if (use_deopt_slowpath && is_last_feedback_case) {
-          if (GetHasNonInlinableTargets(decoder)) {
+          if (call_site.has_non_inlineable_targets) {
             if (v8_flags.trace_wasm_inlining) {
               PrintF(
                   "[function %d%s: Not emitting deopt slow-path for "
@@ -3328,7 +3328,7 @@ class TurboshaftGraphBuildingInterface
           instance_cache_.trusted_instance_data(), FuncRefs,
           MemoryRepresentation::TaggedPointer());
 
-      base::Vector<InliningTree*> feedback_cases = GetFeedbackCases(decoder);
+      base::Vector<InliningTree*> feedback_cases = GetCallSite(decoder).cases;
       constexpr int kSlowpathCase = 1;
       base::SmallVector<TSBlock*, wasm::kMaxPolymorphism + kSlowpathCase>
           case_blocks;
@@ -3879,9 +3879,23 @@ class TurboshaftGraphBuildingInterface
     __ Unreachable();
   }
 
-  void Rethrow(FullDecoder* decoder, Control* block) {
-    CallBuiltinThroughJumptable<BuiltinCallDescriptor::WasmRethrow>(
-        decoder, {block->exception}, CheckForException::kCatchInThisFrame);
+  void ClearPendingMessage() {
+    V<WordPtr> pending_message_address =
+        __ IsolateField(IsolateFieldId::kPendingMessage);
+    __ StoreOffHeap(pending_message_address,
+                    __ BitcastHeapObjectToWordPtr(
+                        __ RootConstant(RootIndex::kTheHoleValue)),
+                    MemoryRepresentation::UintPtr());
+  }
+
+  void Rethrow(FullDecoder* decoder, Control* block, RethrowKind kind) {
+    if (kind == RethrowKind::kExplicit) {
+      CallBuiltinThroughJumptable<BuiltinCallDescriptor::WasmThrowRef>(
+          decoder, {block->exception}, CheckForException::kCatchInThisFrame);
+    } else {
+      CallBuiltinThroughJumptable<BuiltinCallDescriptor::WasmRethrow>(
+          decoder, {block->exception}, CheckForException::kCatchInThisFrame);
+    }
     __ Unreachable();
   }
 
@@ -3964,6 +3978,7 @@ class TurboshaftGraphBuildingInterface
       __ Bind(if_catch);
       UnpackWasmException(decoder, block->exception, values);
     }
+    ClearPendingMessage();
   }
 
   void Delegate(FullDecoder* decoder, uint32_t depth, Control* block) {
@@ -4011,6 +4026,12 @@ class TurboshaftGraphBuildingInterface
 
     BindBlockAndGeneratePhis(decoder, block->false_or_loop_or_catch_block,
                              nullptr, &block->exception);
+    // Only clear the pending message for an explicit `catch_all`. An implicit
+    // catch-all at the end of a `try`/`catch` immediately rethrows to continue
+    // unwinding and must preserve the original pending message.
+    if (block->is_try_catchall()) {
+      ClearPendingMessage();
+    }
   }
 
   void TryTable(FullDecoder* decoder, Control* block) { Try(decoder, block); }
@@ -4031,6 +4052,7 @@ class TurboshaftGraphBuildingInterface
         values.back().op =
             __ AnnotateWasmType(block->exception, values.back().type);
       }
+      ClearPendingMessage();
       BrOrRet(decoder, catch_case.br_imm.depth);
       return;
     }
@@ -4116,13 +4138,18 @@ class TurboshaftGraphBuildingInterface
       }
     }
 
+    ClearPendingMessage();
     BrOrRet(decoder, catch_case.br_imm.depth);
 
     bool is_last = &catch_case == &block->catch_cases.back();
     if (is_last && !decoder->HasCatchAll(block)) {
       BindBlockAndGeneratePhis(decoder, block->false_or_loop_or_catch_block,
                                nullptr, &block->exception);
-      ThrowRef(decoder, block->exception);
+      // Unmatched exception: rethrow without clearing the pending message or
+      // firing a new throw event.
+      CallBuiltinThroughJumptable<BuiltinCallDescriptor::WasmRethrow>(
+          decoder, {block->exception}, CheckForException::kCatchInThisFrame);
+      __ Unreachable();
     }
   }
 
@@ -4310,10 +4337,30 @@ class TurboshaftGraphBuildingInterface
     });
     current_resume_handlers_ = asm_handlers;
     asm_.set_effect_handlers_for_next_call(asm_handlers);
+#if V8_TARGET_ARCH_X64
+    // Keep resume as a regular CallOp targeting Builtin::kWasmFXResume so all
+    // Turboshaft passes and InstructionSelector::VisitCall treat it uniformly;
+    // code-generator-x64.cc intercepts this stub target and emits the stack
+    // switch inline.
+    V<WordPtr> callee =
+        __ RelocatableWasmBuiltinCallTarget(Builtin::kWasmFXResume);
+    const TSCallDescriptor* ts_descriptor = TSCallDescriptor::Create(
+        compiler::GetInlineWasmFXResumeCallDescriptor(
+            __ output_graph().graph_zone()),
+        compiler::CanThrow{true}, compiler::LazyDeoptOnThrow{false},
+        __ output_graph().graph_zone());
+    OpIndex call_args[] = {stack, arg_buffer};
+    V<WordPtr> result_buffer =
+        V<WordPtr>::Cast(CallAndMaybeCatchException<HandleEffects::kYes>(
+            decoder, callee, base::VectorOf(call_args), ts_descriptor,
+            CheckForException::kCatchInThisFrame,
+            BuiltinCallDescriptor::WasmFXResume::kEffects));
+#else
     V<WordPtr> result_buffer =
         CallBuiltinThroughJumptable<BuiltinCallDescriptor::WasmFXResume,
                                     HandleEffects::kYes>(
             decoder, {stack, arg_buffer}, CheckForException::kCatchInThisFrame);
+#endif
     asm_.clear_effect_handlers();
     // Keep the continuation object alive to ensure that the external stack
     // pointer is not freed prematurely.
@@ -7122,17 +7169,17 @@ class TurboshaftGraphBuildingInterface
                        compiler::FeedbackSource());
   }
 
-  void DcheckCallSiteMayDeopt(FullDecoder* decoder,
-                              base::Vector<InliningTree*> feedback_cases) {
+  void DcheckCallSiteMayDeopt(const InliningTree::CallSite& call_site) {
 #ifdef DEBUG
+    DCHECK(call_site.may_deopt);
     // Soundness check for `InliningTree::ComputeMayDeopt()` independent of
     // `deopts_enabled()`: whenever an indirect call site could emit a
     // speculative deopt, `inlining_decisions_->may_deopt()` must be true.
-    if (!v8_flags.wasm_deopt || inlining_decisions_ == nullptr ||
-        GetHasNonInlinableTargets(decoder) || feedback_cases.empty()) {
+    if (!v8_flags.wasm_deopt || call_site.has_non_inlineable_targets ||
+        call_site.cases.empty()) {
       return;
     }
-    if (std::all_of(feedback_cases.begin(), feedback_cases.end(),
+    if (std::all_of(call_site.cases.begin(), call_site.cases.end(),
                     [](InliningTree* tree) {
                       return tree != nullptr && tree->is_inlined();
                     })) {
@@ -9254,24 +9301,11 @@ class TurboshaftGraphBuildingInterface
     return stack_slot;
   }
 
-  base::Vector<InliningTree*> GetFeedbackCases(FullDecoder* decoder) {
-    if (inlining_decisions_->mode() == InliningTree::Mode::kVector) {
-      return inlining_decisions_->function_calls()[feedback_slot_];
-    }
-    DCHECK(inlining_decisions_->function_calls_map().contains(
-        decoder->pc_relative_offset()));
-    return inlining_decisions_
-        ->function_calls_map()[decoder->pc_relative_offset()];
-  }
-
-  bool GetHasNonInlinableTargets(FullDecoder* decoder) {
-    if (inlining_decisions_->mode() == InliningTree::Mode::kVector) {
-      return inlining_decisions_->has_non_inlineable_targets()[feedback_slot_];
-    }
-    DCHECK(inlining_decisions_->has_non_inlineable_targets_map().contains(
-        decoder->pc_relative_offset()));
-    return inlining_decisions_
-        ->has_non_inlineable_targets_map()[decoder->pc_relative_offset()];
+  const InliningTree::CallSite& GetCallSite(FullDecoder* decoder) {
+    const InliningTree::CallSite* call_site = inlining_decisions_->FindCallSite(
+        feedback_slot_, decoder->pc_relative_offset());
+    DCHECK_NOT_NULL(call_site);
+    return *call_site;
   }
 
   bool InlineTargetIsTypeCompatible(const WasmModule* module,
@@ -9404,7 +9438,7 @@ class TurboshaftGraphBuildingInterface
 
     InliningTree* callee_inlining_decisions =
         (inlining_decisions_ && inlining_decisions_->feedback_found())
-            ? GetFeedbackCases(decoder)[feedback_case]
+            ? GetCallSite(decoder).cases[feedback_case]
             : nullptr;
     DCHECK_IMPLIES(
         callee_inlining_decisions && callee_inlining_decisions->may_deopt(),
@@ -9591,32 +9625,15 @@ class TurboshaftGraphBuildingInterface
     if (size == 0) return false;
 
     if (inlining_decisions_ && inlining_decisions_->feedback_found()) {
-      if (inlining_decisions_->mode() == InliningTree::Mode::kVector) {
-        // Default, production configuration (without compilation hints):
-        // Liftoff collects feedback, which decides whether we inline:
-        DCHECK_GT(inlining_decisions_->function_calls().size(), feedback_slot);
-        // We should inline if at least one case for this feedback slot needs
-        // to be inlined.
-        for (InliningTree* tree :
-             inlining_decisions_->function_calls()[feedback_slot]) {
-          if (tree && tree->is_inlined()) {
-            return true;
-          }
-        }
-      } else {
-        // We found compilation hints for this function.
-        DCHECK_EQ(inlining_decisions_->mode(), InliningTree::Mode::kMap);
-        auto it = inlining_decisions_->function_calls_map().find(
-            decoder->pc_relative_offset());
-        if (it == inlining_decisions_->function_calls_map().end()) {
-          return false;
-        }
-        // We should inline if at least one case for this offset needs to be
-        // inlined.
-        for (InliningTree* tree : it->second) {
-          if (tree && tree->is_inlined()) {
-            return true;
-          }
+      const InliningTree::CallSite* call_site =
+          inlining_decisions_->FindCallSite(feedback_slot,
+                                            decoder->pc_relative_offset());
+      if (call_site == nullptr) return false;
+      // We should inline if at least one case for this call site needs to be
+      // inlined.
+      for (InliningTree* tree : call_site->cases) {
+        if (tree && tree->is_inlined()) {
+          return true;
         }
       }
       return false;

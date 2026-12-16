@@ -223,7 +223,7 @@ StraightForwardRegisterAllocator::StraightForwardRegisterAllocator(
     //    live OSR-in values.
     for (auto val : graph_->osr_values()) {
       // If an OSR value has no uses, then the node was removed from the graph.
-      if (val->is_unused()) continue;
+      if (!val->is_used()) continue;
       if (val->result().operand().IsAllocated() &&
           val->stack_slot() >= tagged_stack_slots) {
         tagged_stack_slots = val->stack_slot() + 1;
@@ -1660,8 +1660,7 @@ void StraightForwardRegisterAllocator::ClearRegisters() {
 void StraightForwardRegisterAllocator::SaveRegisterSnapshot(NodeBase* node) {
   RegisterSnapshot snapshot;
   general_registers_.ForEachUsedRegister([&](Register reg, ValueNode* node) {
-    if (node->properties().value_representation() ==
-        ValueRepresentation::kTagged) {
+    if (node->is_tagged()) {
       snapshot.live_tagged_registers.set(reg);
     }
   });
@@ -1706,8 +1705,7 @@ void StraightForwardRegisterAllocator::SaveRegisterSnapshot(NodeBase* node) {
 void StraightForwardRegisterAllocator::AllocateSpillSlot(ValueNode* node) {
   DCHECK(!node->regalloc_info()->is_loadable());
   uint32_t free_slot;
-  bool is_tagged = (node->properties().value_representation() ==
-                    ValueRepresentation::kTagged);
+  bool is_tagged = node->is_tagged();
   uint32_t slot_size = 1;
   bool double_slot =
       IsDoubleRepresentation(node->properties().value_representation());

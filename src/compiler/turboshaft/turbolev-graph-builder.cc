@@ -98,7 +98,9 @@ namespace {
 
 MachineType MachineTypeFor(maglev::ValueRepresentation repr) {
   switch (repr) {
-    case maglev::ValueRepresentation::kTagged:
+    case maglev::ValueRepresentation::kAnyTagged:
+    case maglev::ValueRepresentation::kTaggedSigned:
+    case maglev::ValueRepresentation::kTaggedPointer:
       return MachineType::AnyTagged();
     case maglev::ValueRepresentation::kInt32:
       return MachineType::Int32();
@@ -896,7 +898,9 @@ class GraphBuildingNodeProcessor {
       DCHECK_NOT_NULL(maglev_value);
       V<Any> ts_idx = Map(maglev_value);
       switch (maglev_value->value_representation()) {
-        case maglev::ValueRepresentation::kTagged:
+        case maglev::ValueRepresentation::kAnyTagged:
+        case maglev::ValueRepresentation::kTaggedSigned:
+        case maglev::ValueRepresentation::kTaggedPointer:
           // Already tagged, we just forward the value into the phi's Variable.
           __ SetVariable(var, ts_idx);
           break;
@@ -1043,7 +1047,9 @@ class GraphBuildingNodeProcessor {
         // generator-related predecessor.
         V<Any> additional_input;
         switch (phi->value_representation()) {
-          case maglev::ValueRepresentation::kTagged:
+          case maglev::ValueRepresentation::kAnyTagged:
+          case maglev::ValueRepresentation::kTaggedSigned:
+          case maglev::ValueRepresentation::kTaggedPointer:
             additional_input = dummy_object_input_;
             break;
           case maglev::ValueRepresentation::kInt32:
@@ -3738,10 +3744,13 @@ class GraphBuildingNodeProcessor {
   }
   maglev::ProcessResult Process(maglev::StoreFixedDoubleArrayElement* node,
                                 const maglev::ProcessingState& state) {
+    V<Float64> value = Map(node->ValueInput());
+    if (node->ValueInput().node()->UnwrapAliases()->MayBeHoleOrUndefinedNan()) {
+      value = __ Float64SilenceNaN(value);
+    }
     __ StoreFixedDoubleArrayElement(
         Map(node->ElementsInput()),
-        __ ChangeUint32ToUintPtr(Map(node->IndexInput())),
-        Map(node->ValueInput()));
+        __ ChangeUint32ToUintPtr(Map(node->IndexInput())), value);
     return maglev::ProcessResult::kContinue;
   }
   maglev::ProcessResult Process(maglev::StoreFixedDoubleArrayHole* node,
@@ -3767,15 +3776,6 @@ class GraphBuildingNodeProcessor {
         __ ChangeUint32ToUintPtr(Map(node->IndexInput())), value);
     return maglev::ProcessResult::kContinue;
   }
-  maglev::ProcessResult Process(
-      maglev::InitializeFixedHoleyDoubleArrayElement* node,
-      const maglev::ProcessingState& state) {
-    // Bits are stored as is, so a hole NaN stays a hole.
-    __ Store(Map(node->ObjectInput()), Map(node->ValueInput()),
-             StoreOp::Kind::TaggedBase(), MemoryRepresentation::Float64(),
-             WriteBarrierKind::kNoWriteBarrier, node->offset());
-    return maglev::ProcessResult::kContinue;
-  }
   maglev::ProcessResult Process(maglev::StoreMap* node,
                                 const maglev::ProcessingState& state) {
     __ Store(Map(node->ValueInput()), __ HeapConstant(node->map().object()),
@@ -3786,9 +3786,23 @@ class GraphBuildingNodeProcessor {
   }
   maglev::ProcessResult Process(maglev::StoreFloat64* node,
                                 const maglev::ProcessingState& state) {
+    V<Float64> value = Map(node->ValueInput());
+    if (node->needs_nan_silencing()) {
+      value = __ Float64SilenceNaN(value);
+    }
+    __ Store(Map(node->ObjectInput()), value, StoreOp::Kind::TaggedBase(),
+             MemoryRepresentation::Float64(), WriteBarrierKind::kNoWriteBarrier,
+             node->offset(), node->is_initializing());
+    return maglev::ProcessResult::kContinue;
+  }
+  maglev::ProcessResult Process(maglev::UnsafeStoreHoleyFloat64* node,
+                                const maglev::ProcessingState& state) {
+    // Store raw bits as is; unlike StoreFixedHoleyDoubleArrayElement, do not
+    // convert hole NaNs to undefined NaNs, so a hole NaN stays a hole.
     __ Store(Map(node->ObjectInput()), Map(node->ValueInput()),
              StoreOp::Kind::TaggedBase(), MemoryRepresentation::Float64(),
-             WriteBarrierKind::kNoWriteBarrier, node->offset());
+             WriteBarrierKind::kNoWriteBarrier, node->offset(),
+             /*maybe_initializing_or_transitioning*/ true);
     return maglev::ProcessResult::kContinue;
   }
   maglev::ProcessResult Process(maglev::StoreInt32* node,
@@ -5666,12 +5680,6 @@ class GraphBuildingNodeProcessor {
     return maglev::ProcessResult::kContinue;
   }
 
-  maglev::ProcessResult Process(maglev::Float64ToSilencedFloat64* node,
-                                const maglev::ProcessingState& state) {
-    SetMap(node, __ Float64SilenceNaN(Map(node->ValueInput())));
-    return maglev::ProcessResult::kContinue;
-  }
-
   maglev::ProcessResult Process(maglev::ChangeFloat64ToHoleyFloat64* node,
                                 const maglev::ProcessingState& state) {
     SetMap(node, __ Float64SilenceNaN(Map(node->ValueInput())));
@@ -7145,7 +7153,9 @@ class GraphBuildingNodeProcessor {
   RegisterRepresentation RegisterRepresentationFor(
       maglev::ValueRepresentation value_rep) {
     switch (value_rep) {
-      case maglev::ValueRepresentation::kTagged:
+      case maglev::ValueRepresentation::kAnyTagged:
+      case maglev::ValueRepresentation::kTaggedSigned:
+      case maglev::ValueRepresentation::kTaggedPointer:
         return RegisterRepresentation::Tagged();
       case maglev::ValueRepresentation::kInt32:
       case maglev::ValueRepresentation::kUint32:

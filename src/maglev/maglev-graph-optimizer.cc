@@ -30,40 +30,12 @@ namespace maglev {
 
 namespace {
 
-// The scope's captured nodes become inputs of the cloned deopt frame, so they
-// need a deopt use each. Without it, reducing the current node can drop their
-// last regular use, letting dead node sweeping remove a node that the frame
-// still references.
-void AddDeoptUseToScopeData(const DeoptFrame::FrameData& data) {
-  switch (data.tag()) {
-    case DeoptFrame::FrameType::kInterpretedFrame:
-    case DeoptFrame::FrameType::kInlinedArgumentsFrame:
-      // These frames are never created as deopt scope.
-      UNREACHABLE();
-    case DeoptFrame::FrameType::kConstructInvokeStubFrame:
-      data.get<DeoptFrame::ConstructInvokeStubFrameData>()
-          .receiver->AddDeoptUse();
-      data.get<DeoptFrame::ConstructInvokeStubFrameData>()
-          .context->AddDeoptUse();
-      break;
-    case DeoptFrame::FrameType::kBuiltinContinuationFrame:
-      data.get<DeoptFrame::BuiltinContinuationFrameData>()
-          .context->AddDeoptUse();
-      for (ValueNode* node :
-           data.get<DeoptFrame::BuiltinContinuationFrameData>().parameters) {
-        node->AddDeoptUse();
-      }
-      break;
-  }
-}
-
 DeoptFrame* GetDeoptFrameForLazyDeoptHelper(
     Zone* zone, MaglevReducer<MaglevGraphOptimizer>::LazyDeoptFrameScope* scope,
     DeoptFrame* parent) {
   if (scope == nullptr) return parent;
   DeoptFrame* new_parent =
       GetDeoptFrameForLazyDeoptHelper(zone, scope->parent(), parent);
-  AddDeoptUseToScopeData(scope->data());
   return zone->New<DeoptFrame>(scope->data(), new_parent);
 }
 
@@ -92,7 +64,6 @@ DeoptFrame* MaglevGraphOptimizer::GetDeoptFrameForEagerDeopt() {
   if (eager_scope != nullptr) {
     frame = GetDeoptFrameForLazyDeoptHelper(graph()->zone(),
                                             eager_scope->parent(), frame);
-    AddDeoptUseToScopeData(eager_scope->data());
     frame = graph()->zone()->New<DeoptFrame>(eager_scope->data(), frame);
   }
   return frame;
@@ -224,7 +195,7 @@ constexpr ValueRepresentation ValueRepresentationFromUse(
   switch (repr) {
     case UseRepresentation::kTagged:
     case UseRepresentation::kTaggedForNumberToString:
-      return ValueRepresentation::kTagged;
+      return ValueRepresentation::kAnyTagged;
     case UseRepresentation::kInt32:
     case UseRepresentation::kTruncatedInt32:
       return ValueRepresentation::kInt32;
@@ -277,7 +248,8 @@ Subgraph<MaglevGraphOptimizer>::Subgraph(
   reducer_->SetNewNodePosition(BasicBlockPosition::End());
 
   // Active KNA = clone of parent, so refinements inside the subgraph don't
-  // leak back. Restored to parent_kna_ in the destructor.
+  // leak back. Restored in the destructor if empty, or by TakePendingSplice()
+  // once the splice is applied.
   reducer_->set_known_node_aspects(saved_kna_->Clone());
 
   // We need to set a context, since this is unconditioned in the frame state.
@@ -321,46 +293,60 @@ Subgraph<MaglevGraphOptimizer>::~Subgraph() {
     }
   };
 
-  if (!is_empty) {
-    if (parent_ != nullptr) {
-      // Nested subgraph: splice directly into the enclosing subgraph, which
-      // continues building from our exit.
+  DCHECK_NE(&reducer_->known_node_aspects(), saved_kna_.get());
+
+  if (parent_ != nullptr) {
+    // Nested subgraph.
+    if (is_empty) {
+      reducer_->set_current_block(saved_block_);
+      reducer_->SetNewNodePosition(saved_position_);
+      reducer_->set_known_node_aspects(std::move(saved_kna_));
+    } else {
+      // Splice directly into the enclosing subgraph and continue from
+      // exit_block (keeping exit_block's KNA active; saved_kna_ is returned to
+      // the pool by ~Subgraph()).
+      DCHECK_NE(saved_kna_.get(), parent_->saved_kna_.get());
       connect(saved_block_);
       parent_->blocks_.insert(parent_->blocks_.end(), blocks_.begin(),
                               blocks_.end());
       reducer_->set_current_block(exit_block);
       reducer_->SetNewNodePosition(BasicBlockPosition::End());
-      // KNA stays as exit_block's merged aspects (set during Bind); our
-      // saved_kna_ is automatically returned to the pool by ~Subgraph().
-      DCHECK_NE(saved_kna_.get(), parent_->saved_kna_.get());
-      DCHECK_NE(saved_kna_.get(), &reducer_->known_node_aspects());
-      return;
     }
-    if (reducer_->pending_splice_.has_value()) {
-      // Sequential sibling within the same reduced node: chain onto the pending
-      // splice so it remains a single splice with one insertion point.
-      auto& pending = *reducer_->pending_splice_;
-      connect(pending.exit);
-      pending.all_blocks.insert(pending.all_blocks.end(), blocks_.begin(),
-                                blocks_.end());
-      pending.exit = exit_block;
-    } else {
-      reducer_->RecordPendingSplice(entry_block, exit_block, blocks_);
-    }
+    return;
   }
+
+  // Top-level subgraph: always restore the pre-splice block, position, and
+  // stashed pre-splice nodes.
+  if (is_empty) {
+    reducer_->set_known_node_aspects(std::move(saved_kna_));
+  } else if (reducer_->pending_splice_.has_value()) {
+    // Sequential sibling within the same reduced node: chain onto the pending
+    // splice so it remains a single splice with one insertion point. Active KNA
+    // stays as exit_block's aspects; pending.pre_splice_kna already holds the
+    // original pre-splice block's KNA (saved_kna_ here is the previous exit's
+    // KNA and is returned to the pool by ~Subgraph()).
+    auto& pending = *reducer_->pending_splice_;
+    connect(pending.exit);
+    pending.all_blocks.insert(pending.all_blocks.end(), blocks_.begin(),
+                              blocks_.end());
+    pending.exit = exit_block;
+  } else {
+    // First non-empty top-level subgraph: stash the pre-splice block's KNA on
+    // PendingSplice so TakePendingSplice() restores it before the spliced
+    // blocks are walked, while active KNA tracks exit_block for any
+    // post-subgraph nodes.
+    reducer_->RecordPendingSplice(entry_block, exit_block, std::move(blocks_),
+                                  std::move(saved_kna_));
+  }
+
   reducer_->set_current_block(saved_block_);
   reducer_->SetNewNodePosition(saved_position_);
-  DCHECK_NE(&reducer_->known_node_aspects(), saved_kna_.get());
-  reducer_->set_known_node_aspects(std::move(saved_kna_));
-
-  if (parent_ == nullptr) {
-    DCHECK(reducer_->new_nodes_at_.empty());
-    DCHECK(reducer_->new_nodes_at_end_.empty());
-    std::swap(stashed_nodes_at_, reducer_->new_nodes_at_);
-    std::swap(stashed_nodes_at_end_, reducer_->new_nodes_at_end_);
-    // Defer flushing to PostProcessBasicBlock so NodeMultiProcessor can forward
-    // pre-splice nodes first.
-  }
+  DCHECK(reducer_->new_nodes_at_.empty());
+  DCHECK(reducer_->new_nodes_at_end_.empty());
+  std::swap(stashed_nodes_at_, reducer_->new_nodes_at_);
+  std::swap(stashed_nodes_at_end_, reducer_->new_nodes_at_end_);
+  // Defer flushing to PostProcessBasicBlock so NodeMultiProcessor can forward
+  // pre-splice nodes first.
 }
 
 void Subgraph<MaglevGraphOptimizer>::MergeIntoLabel(Label* label,
@@ -485,19 +471,9 @@ MaglevGraphOptimizer::MaglevGraphOptimizer(
     : reducer_(this, graph),
       kna_processor_(kna_processor),
       ranges_(ranges),
-      block_range_refinements_(graph->zone()),
-      removed_identities_(graph->zone()) {}
+      block_range_refinements_(graph->zone()) {}
 
-void MaglevGraphOptimizer::PostProcessGraph(Graph* graph) {
-  // Only drop the Identity's forwarding use when nothing references it
-  // anymore, otherwise the unwrapped node would be left without a use and
-  // could be swept by dead node elimination.
-  for (Identity* identity : removed_identities_) {
-    if (identity->is_used()) continue;
-    identity->input_node(0)->remove_use();
-  }
-  removed_identities_.clear();
-}
+void MaglevGraphOptimizer::PostProcessGraph(Graph* graph) {}
 
 BlockProcessResult MaglevGraphOptimizer::PreProcessBasicBlock(
     BasicBlock* block) {
@@ -643,9 +619,17 @@ ProcessResult MaglevGraphOptimizer::ReplaceWith(ValueNode* node) {
     // reachable through this reduction if a node emitted while lowering can
     // still throw to it (e.g. lowering to `if (c) { throw } return Bar`).
     // Otherwise it is now dead and must not be force-kept reachable.
+    // While a splice is pending, merge the pre-splice KNA rather than the
+    // subgraph exit's KNA so post-subgraph refinements cannot leak into the
+    // catch handler for any pre-splice throwing node (throwing nodes inside the
+    // spliced blocks are visited later with their own KNA).
+    KnownNodeAspects& throwing_kna =
+        reducer_.HasPendingSplice() ? *reducer_.pending_splice().pre_splice_kna
+                                    : kna_processor_.known_node_aspects();
     kna_processor_.ProcessThrowingNode(
         current_node(),
-        /*mark_handler_reachable=*/reducer_.period_added_throwing_node());
+        /*mark_handler_reachable=*/reducer_.period_added_throwing_node(),
+        throwing_kna);
   }
   ValueNode* current_value = current_node()->Cast<ValueNode>();
   TRACE(TraceColor::kDarkGreen << "Replacing " << PrintNodeLabel(current_value)
@@ -678,6 +662,18 @@ ProcessResult MaglevGraphOptimizer::ReplaceWith(
     return DeoptAndTruncate(DeoptimizeReason::kUnknown);
   }
   return ProcessResult::kRevisit;
+}
+
+ProcessResult MaglevGraphOptimizer::ReplaceWithIfType(ValueNode* input,
+                                                      NodeType type) {
+  switch (reducer_.CheckType(input, type)) {
+    case CheckTypeResult::kEmpty:
+      return AbortAndTruncate();
+    case CheckTypeResult::kTrue:
+      return ReplaceWith(input);
+    case CheckTypeResult::kFalse:
+      return ProcessResult::kContinue;
+  }
 }
 
 ProcessResult MaglevGraphOptimizer::RemoveCurrentNode() {
@@ -1375,26 +1371,11 @@ ProcessResult MaglevGraphOptimizer::VisitStoreFixedHoleyDoubleArrayElement(
   return ProcessResult::kContinue;
 }
 
-ProcessResult MaglevGraphOptimizer::VisitInitializeFixedHoleyDoubleArrayElement(
-    InitializeFixedHoleyDoubleArrayElement* node,
-    const ProcessingState& state) {
-  return ProcessResult::kContinue;
-}
-
 ProcessResult MaglevGraphOptimizer::VisitStoreFixedDoubleArrayElement(
     StoreFixedDoubleArrayElement* node, const ProcessingState& state) {
   REMOVE_AND_RETURN_IF_DONE(
       reducer_.AbortIfInvalidFixedArrayIndex<FixedDoubleArray>(
           node->IndexInput().node()));
-  // A reduction can have replaced the value with one that carries the hole or
-  // undefined NaN since the store chose not to canonicalize.
-  ValueNode* value = node->ValueInput().node();
-  if (value->MayBeHoleOrUndefinedNan()) {
-    node->change_input(
-        StoreFixedDoubleArrayElement::kValueIndex,
-        reducer_.AddNewNodeNoInputConversion<Float64ToSilencedFloat64>(
-            {value}));
-  }
   return ProcessResult::kContinue;
 }
 
@@ -1421,6 +1402,11 @@ ProcessResult MaglevGraphOptimizer::VisitStoreUint32(
 ProcessResult MaglevGraphOptimizer::VisitStoreFloat64(
     StoreFloat64* node, const ProcessingState& state) {
   // TODO(b/424157317): Optimize.
+  return ProcessResult::kContinue;
+}
+
+ProcessResult MaglevGraphOptimizer::VisitUnsafeStoreHoleyFloat64(
+    UnsafeStoreHoleyFloat64* node, const ProcessingState& state) {
   return ProcessResult::kContinue;
 }
 
@@ -1606,18 +1592,6 @@ ProcessResult MaglevGraphOptimizer::VisitTransitionAndStoreArrayElement(
 
 ProcessResult MaglevGraphOptimizer::VisitIdentity(
     Identity* node, const ProcessingState& state) {
-  // If a non-eager inlined function returns a tagged value, the call is
-  // substituted with an Identity. The node is then removed from the graph here.
-  // All references to it will be removed in this graph optimizer pass, except
-  // frame state uses. The forwarding use can thus only be dropped once it is
-  // certain that no frame state references this Identity, which is done lazily
-  // at the end of the pass.
-  //
-  // TODO(b/542023485): This is only needed because use counts are an
-  // overapproximation. Once they are exact, this can simply return kContinue
-  // and let dead node elimination sweep the Identity once its use count reaches
-  // zero, which makes the deferral below unnecessary.
-  removed_identities_.push_back(node);
   return ProcessResult::kRemove;
 }
 
@@ -2596,13 +2570,18 @@ ProcessResult MaglevGraphOptimizer::VisitCheckedIntPtrToUint32(
 
 ProcessResult MaglevGraphOptimizer::VisitChangeInt32ToFloat64(
     ChangeInt32ToFloat64* node, const ProcessingState& state) {
-  // TODO(b/424157317): Optimize.
+  if (auto cst = reducer_.TryGetInt32Constant(node->input_node(0))) {
+    return ReplaceWith(reducer_.GetFloat64Constant(*cst));
+  }
   return ProcessResult::kContinue;
 }
 
 ProcessResult MaglevGraphOptimizer::VisitChangeInt32ToHoleyFloat64(
     ChangeInt32ToHoleyFloat64* node, const ProcessingState& state) {
-  // TODO(b/424157317): Optimize.
+  if (auto cst = reducer_.TryGetInt32Constant(node->input_node(0))) {
+    return ReplaceWith(
+        reducer_.GetHoleyFloat64Constant(Float64{static_cast<double>(*cst)}));
+  }
   return ProcessResult::kContinue;
 }
 
@@ -2940,12 +2919,6 @@ ProcessResult MaglevGraphOptimizer::VisitUnsafeFloat64ToHoleyFloat64(
   return ProcessResult::kContinue;
 }
 
-ProcessResult MaglevGraphOptimizer::VisitFloat64ToSilencedFloat64(
-    Float64ToSilencedFloat64* node, const ProcessingState& state) {
-  // TODO(b/424157317): Optimize.
-  return ProcessResult::kContinue;
-}
-
 ProcessResult MaglevGraphOptimizer::VisitChangeFloat64ToHoleyFloat64(
     ChangeFloat64ToHoleyFloat64* node, const ProcessingState& state) {
   // TODO(b/424157317): Optimize.
@@ -3041,7 +3014,8 @@ ProcessResult MaglevGraphOptimizer::VisitStringToUpperCaseIntl(
 
 ProcessResult MaglevGraphOptimizer::VisitStringConcat(
     StringConcat* node, const ProcessingState& state) {
-  // TODO(b/424157317): Optimize.
+  REPLACE_AND_RETURN_IF_DONE(reducer_.TryFoldStringConcat(
+      node->LeftInput().node(), node->RightInput().node()));
   return ProcessResult::kContinue;
 }
 
@@ -3113,8 +3087,7 @@ ProcessResult MaglevGraphOptimizer::VisitTestTypeOf(
 
 ProcessResult MaglevGraphOptimizer::VisitToName(ToName* node,
                                                 const ProcessingState& state) {
-  // TODO(b/424157317): Optimize.
-  return ProcessResult::kContinue;
+  return ReplaceWithIfType(node->ValueInput().node(), NodeType::kName);
 }
 
 ProcessResult MaglevGraphOptimizer::VisitToNumberOrNumeric(
@@ -3132,8 +3105,7 @@ ProcessResult MaglevGraphOptimizer::VisitToNumberOrNumeric(
 
 ProcessResult MaglevGraphOptimizer::VisitToObject(
     ToObject* node, const ProcessingState& state) {
-  // TODO(b/424157317): Optimize.
-  return ProcessResult::kContinue;
+  return ReplaceWithIfType(node->ValueInput().node(), NodeType::kJSReceiver);
 }
 
 ProcessResult MaglevGraphOptimizer::VisitToString(
@@ -3866,7 +3838,8 @@ ProcessResult MaglevGraphOptimizer::VisitCreateFastArrayElements(
 
 ProcessResult MaglevGraphOptimizer::VisitNewConsString(
     NewConsString* node, const ProcessingState& state) {
-  // TODO(b/424157317): Optimize.
+  REPLACE_AND_RETURN_IF_DONE(reducer_.TryFoldStringConcat(
+      node->FirstInput().node(), node->SecondInput().node()));
   return ProcessResult::kContinue;
 }
 
@@ -4056,7 +4029,9 @@ ProcessResult MaglevGraphOptimizer::VisitBranchIfToBooleanTrue(
       node->change_input(0, value);
       node->OverwriteWith<BranchIfHoleyFloat64ToBooleanTrue>();
       return ProcessResult::kRevisit;
-    case ValueRepresentation::kTagged:
+    case ValueRepresentation::kAnyTagged:
+    case ValueRepresentation::kTaggedSigned:
+    case ValueRepresentation::kTaggedPointer:
       break;
     case ValueRepresentation::kRawPtr:
     case ValueRepresentation::kNone:

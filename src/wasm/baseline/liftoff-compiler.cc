@@ -2043,6 +2043,14 @@ class LiftoffCompiler {
     PushControl(block);
   }
 
+  void ClearPendingMessage() {
+    CODE_COMMENT("clear pending message");
+    Register the_hole = __ GetUnusedRegister(kGpReg, {}).gp();
+    __ LoadFullPointer(the_hole, kRootRegister,
+                       IsolateData::root_slot_offset(RootIndex::kTheHoleValue));
+    __ StoreRootRelative(IsolateData::pending_message_offset(), the_hole);
+  }
+
   // Load the property in {kReturnRegister0}.
   LiftoffRegister GetExceptionProperty(const VarState& exception,
                                        RootIndex root_index) {
@@ -2181,14 +2189,16 @@ class LiftoffCompiler {
       GetExceptionValues(decoder, __ cache_state()->stack_state.back(),
                          imm.tag);
     }
+    ClearPendingMessage();
     if (!block->try_info->in_handler) {
       block->try_info->in_handler = true;
       num_exceptions_++;
     }
   }
 
-  void Rethrow(FullDecoder* decoder, const VarState& exception) {
-    CallBuiltin(Builtin::kWasmRethrow, MakeSig::Params(kRef), {exception},
+  void Rethrow(FullDecoder* decoder, const VarState& exception,
+               Builtin builtin = Builtin::kWasmRethrow) {
+    CallBuiltin(builtin, MakeSig::Params(kRef), {exception},
                 decoder->position());
   }
 
@@ -2219,11 +2229,14 @@ class LiftoffCompiler {
     }
   }
 
-  void Rethrow(FullDecoder* decoder, Control* try_block) {
+  void Rethrow(FullDecoder* decoder, Control* try_block, RethrowKind kind) {
     int index = try_block->try_info->catch_state.stack_height() - 1;
     auto& exception = __ cache_state()->stack_state[index];
-    Rethrow(decoder, exception);
-    int pc_offset = __ pc_offset();
+    Builtin builtin = kind == RethrowKind::kExplicit ? Builtin::kWasmThrowRef
+                                                     : Builtin::kWasmRethrow;
+    Rethrow(decoder, exception, builtin);
+    int pc_offset = __ pc_offset_for_safepoint();
+    RegisterDebugSideTableEntry(decoder, DebugSideTableBuilder::kDidSpill);
     MaybeOSR();
     EmitLandingPad(decoder, pc_offset);
   }
@@ -2233,6 +2246,12 @@ class LiftoffCompiler {
     DCHECK_EQ(decoder->control_at(0), block);
     __ bind(&block->try_info->catch_label);
     __ cache_state()->Split(block->try_info->catch_state);
+    // Only clear the pending message for an explicit `catch_all`. An implicit
+    // catch-all at the end of a `try`/`catch` immediately rethrows to continue
+    // unwinding and must preserve the original pending message.
+    if (block->is_try_catchall()) {
+      ClearPendingMessage();
+    }
     if (!block->try_info->in_handler) {
       block->try_info->in_handler = true;
       num_exceptions_++;
@@ -2261,6 +2280,7 @@ class LiftoffCompiler {
       if (catch_case.kind == kCatchAll) {
         __ DropValues(1);
       }
+      ClearPendingMessage();
       BrOrRet(decoder, catch_case.br_imm.depth);
       return;
     }
@@ -2386,6 +2406,7 @@ class LiftoffCompiler {
       __ Fill(reg, exn.offset(), kRefNull);
       __ PushRegister(kRefNull, reg);
     }
+    ClearPendingMessage();
     // There is an extra copy of the exception at this point, below the unpacked
     // values (if any). It will be dropped in the branch below.
     BrOrRet(decoder, catch_case.br_imm.depth);
@@ -2393,15 +2414,20 @@ class LiftoffCompiler {
     if (is_last && !decoder->HasCatchAll(block)) {
       __ bind(&block->try_info->catch_label);
       __ cache_state()->Steal(block->try_info->catch_state);
-      ThrowRef(decoder, nullptr);
+      // Unmatched exception: rethrow without clearing the pending message or
+      // firing a new throw event.
+      ThrowRef(decoder, Builtin::kWasmRethrow);
     }
   }
 
   void ThrowRef(FullDecoder* decoder, Value*) {
     // Like Rethrow, but pops the exception from the stack.
+    ThrowRef(decoder, Builtin::kWasmThrowRef);
+  }
+
+  void ThrowRef(FullDecoder* decoder, Builtin builtin) {
     VarState exn = __ PopVarState();
-    CallBuiltin(Builtin::kWasmThrowRef, MakeSig::Params(kRef), {exn},
-                decoder->position());
+    CallBuiltin(builtin, MakeSig::Params(kRef), {exn}, decoder->position());
     int pc_offset = __ pc_offset_for_safepoint();
     RegisterDebugSideTableEntry(decoder, DebugSideTableBuilder::kDidSpill);
     MaybeOSR();
@@ -4360,7 +4386,8 @@ class LiftoffCompiler {
     kDontCheckAlignment = false
   };
 
-  // Returns the GP {index} register holding the ptrsized index.
+  // Returns the GP {index} register holding the ptrsized index. For memory32,
+  // its high word may not be cleared, see {emit_u32_index_bounds_check}.
   // Note that the {index} will typically not be pinned, but the returned
   // register will be pinned by the caller. This avoids one pinned register if
   // {full_index} is a pair.
@@ -4432,11 +4459,8 @@ class LiftoffCompiler {
     SCOPED_CODE_COMMENT("bounds check memory");
 
     pinned.set(index_ptrsize);
-    // Convert the index to ptrsize, bounds-checking the high word on 32-bit
-    // systems for memory64.
-    if (!memory->is_memory64()) {
-      __ emit_u32_to_uintptr(index_ptrsize, index_ptrsize);
-    } else if (kSystemPointerSize == kInt32Size) {
+    // Bounds-check the high word on 32-bit systems for memory64.
+    if (memory->is_memory64() && kSystemPointerSize == kInt32Size) {
       DCHECK_GE(kMaxUInt32, memory->max_memory_size);
       OolTrapLabel trap =
           AddOutOfLineTrap(decoder, Builtin::kThrowWasmTrapMemOutOfBounds);
@@ -4487,8 +4511,13 @@ class LiftoffCompiler {
     __ emit_ptrsize_sub(effective_size_reg.gp(), mem_size.gp(),
                         end_offset_reg.gp());
 
-    __ emit_cond_jump(kUnsignedGreaterThanEqual, trap.label(), kIntPtrKind,
-                      index_ptrsize, effective_size_reg.gp(), trap.frozen());
+    if (memory->is_memory64()) {
+      __ emit_cond_jump(kUnsignedGreaterThanEqual, trap.label(), kIntPtrKind,
+                        index_ptrsize, effective_size_reg.gp(), trap.frozen());
+    } else {
+      __ emit_u32_index_bounds_check(index_ptrsize, effective_size_reg.gp(),
+                                     trap.label(), trap.frozen());
+    }
     return index_ptrsize;
   }
 
@@ -6963,7 +6992,11 @@ class LiftoffCompiler {
     Register addr = index_reg;
     if (__ cache_state()->is_used(LiftoffRegister(index_reg))) {
       addr = pinned.set(__ GetUnusedRegister(kGpReg, pinned)).gp();
-      __ Move(addr, index_reg, kIntPtrKind);
+    }
+    if (imm.memory->is_memory64()) {
+      if (addr != index_reg) __ Move(addr, index_reg, kIntPtrKind);
+    } else {
+      __ emit_u32_to_uintptr(addr, index_reg);
     }
     if (offset) {
       __ emit_ptrsize_addi(addr, addr, offset);
@@ -11656,14 +11689,17 @@ class LiftoffCompiler {
   V8_INLINE Register LoadInstanceIntoRegister(LiftoffRegList pinned,
                                               Register fallback) {
     Register instance = __ cache_state()->cached_instance_data;
-    if (V8_UNLIKELY(instance == no_reg)) {
+    if (instance == no_reg) {
       instance = LoadInstanceIntoRegister_Slow(pinned, fallback);
     }
     return instance;
   }
 
-  V8_NOINLINE V8_PRESERVE_MOST Register
-  LoadInstanceIntoRegister_Slow(LiftoffRegList pinned, Register fallback) {
+  // Intentionally not V8_PRESERVE_MOST (and not V8_UNLIKELY above): misses are
+  // common (e.g., after calls or in GetMemoryStart_Slow), and callers
+  // immediately make a normal-ABI assembler call anyway.
+  V8_NOINLINE Register LoadInstanceIntoRegister_Slow(LiftoffRegList pinned,
+                                                     Register fallback) {
     DCHECK_EQ(no_reg, __ cache_state()->cached_instance_data);
     SCOPED_CODE_COMMENT("load instance");
     Register instance = __ cache_state()->TrySetCachedInstanceRegister(

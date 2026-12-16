@@ -1115,13 +1115,13 @@ void LiftoffAssembler::AtomicExchangeTaggedPointer(
     andi(temp1, temp0, aligned);                                 \
     Dsubu(temp0, temp0, Operand(temp1));                         \
     sll(temp1, temp1, 3);                                        \
+    ExtractBits(temp3, expected_reg, zero_reg, size, false);     \
     sync();                                                      \
     bind(&compareExchange);                                      \
     if (trapping_load_pc) *trapping_load_pc = pc_offset();       \
     load_linked(temp2, MemOperand(temp0, 0));                    \
     ExtractBits(result.gp(), temp2, temp1, size, false);         \
-    ExtractBits(temp2, expected_reg, zero_reg, size, false);     \
-    BranchShort(&exit, ne, temp2, Operand(result.gp()));         \
+    BranchShort(&exit, ne, temp3, Operand(result.gp()));         \
     InsertBits(temp2, new_value.gp(), temp1, size);              \
     store_conditional(temp2, MemOperand(temp0, 0));              \
     BranchShort(&compareExchange, eq, temp2, Operand(zero_reg)); \
@@ -1138,8 +1138,17 @@ void LiftoffAssembler::AtomicCompareExchange(
   if (offset_reg != no_reg) pinned.set(offset_reg);
   Register expected_reg = expected.gp();
   Register temp0 = pinned.set(GetUnusedRegister(kGpReg, pinned)).gp();
-  Register temp1 = pinned.set(GetUnusedRegister(kGpReg, pinned)).gp();
+  Register temp1 = no_reg;
   Register temp2 = pinned.set(GetUnusedRegister(kGpReg, pinned)).gp();
+  Register temp3 = no_reg;
+  if (type.value() != StoreType::kI64Store) {
+    // Everyone but I64Store needs |temp1|.
+    temp1 = pinned.set(GetUnusedRegister(kGpReg, pinned)).gp();
+    if (type.value() != StoreType::kI32Store) {
+      // Everyone but I{64,32}Store needs |temp3|.
+      temp3 = pinned.set(GetUnusedRegister(kGpReg, pinned)).gp();
+    }
+  }
   MemOperand dst_op =
       liftoff::GetMemOp(this, dst_addr, offset_reg, offset_imm, i64_offset);
   Daddu(temp0, dst_op.rm(), dst_op.offset());

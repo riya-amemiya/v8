@@ -662,7 +662,10 @@ MaybeDirectHandle<String> Object::NoSideEffectsToMaybeString(
       // version of Error.prototype.toString independent of the actually
       // installed toString method.
       return NoSideEffectsErrorToString(isolate, receiver);
-    } else if (*to_string == *isolate->object_to_string()) {
+    } else if (IsJSFunction(*to_string) &&
+               Cast<JSFunction>(*to_string)->shared()->HasBuiltinId() &&
+               Cast<JSFunction>(*to_string)->shared()->builtin_id() ==
+                   Builtin::kObjectPrototypeToString) {
       DirectHandle<Object> ctor = JSReceiver::GetDataProperty(
           isolate, receiver, isolate->factory()->constructor_string());
       if (IsJSFunctionOrBoundFunctionOrWrappedFunction(*ctor)) {
@@ -5060,11 +5063,11 @@ MaybeHandle<JSPromise> JSPromise::PerformPromiseAll(
     DirectHandle<JSFunction> resolve_element =
         factory->CreatePromiseAllResolveElementFunction(resolve_element_context,
                                                         i + 1);
-    DirectHandle<Object> args[] = {resolve_element, capability_reject,
+    DirectHandle<Object> args[] = {promise, resolve_element, capability_reject,
                                    factory->undefined_value()};
-    RETURN_ON_EXCEPTION(isolate, Execution::CallBuiltin(
-                                     isolate, isolate->perform_promise_then(),
-                                     promise, base::VectorOf(args)));
+    RETURN_ON_EXCEPTION(
+        isolate, Execution::CallBuiltin(isolate, Builtin::kPerformPromiseThen,
+                                        base::VectorOf(args)));
     // For catch prediction, mark that rejections here are
     // semantically handled by the combined Promise.
     if (isolate->debug()->is_active()) {

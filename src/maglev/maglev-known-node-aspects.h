@@ -90,12 +90,12 @@ class NodeInfo {
     AlternativeNodes() { store_.fill(nullptr); }
 
 #define ALTERNATIVES(V)                                       \
-  V(tagged, Tagged, Tagged)                                   \
+  V(tagged, Tagged, AnyTagged)                                \
   V(int32, Int32, Int32)                                      \
   V(truncated_int32_to_number, TruncatedInt32ToNumber, Int32) \
   V(float64, Float64, Float64)                                \
   V(holey_float64, HoleyFloat64, HoleyFloat64)                \
-  V(checked_value, CheckedValue, Tagged)
+  V(checked_value, CheckedValue, AnyTagged)
 
     enum Kind {
 #define KIND(name, Name, repr) k##Name,
@@ -158,26 +158,27 @@ class NodeInfo {
 #endif
     }
 
-#define API(name, Name, repr)                                             \
-  ValueNode* name() const {                                               \
-    if (!store_[Kind::k##Name]) return nullptr;                           \
-    return store_[Kind::k##Name]->UnwrapAliases();                        \
-  }                                                                       \
-  ValueNode* set_##name(ValueNode* val) {                                 \
-    DCHECK_NOT_NULL(val);                                                 \
-    DCHECK_EQ(val->value_representation(), ValueRepresentation::k##repr); \
-    DCheckAlternativeOverwrite(Kind::k##Name, name(), val);               \
-    return store_[Kind::k##Name] = val;                                   \
-  }                                                                       \
-  template <typename Function>                                            \
-  ValueNode* get_or_set_##name(Function create) {                         \
-    ValueNode* existing_alt = name();                                     \
-    if (existing_alt != nullptr) return existing_alt;                     \
-    ValueNode* new_alt = create();                                        \
-    if (new_alt) {                                                        \
-      return set_##name(new_alt);                                         \
-    }                                                                     \
-    return nullptr;                                                       \
+#define API(name, Name, repr)                                    \
+  ValueNode* name() const {                                      \
+    if (!store_[Kind::k##Name]) return nullptr;                  \
+    return store_[Kind::k##Name]->UnwrapAliases();               \
+  }                                                              \
+  ValueNode* set_##name(ValueNode* val) {                        \
+    DCHECK_NOT_NULL(val);                                        \
+    DCHECK(ValueRepresentationIs(val->value_representation(),    \
+                                 ValueRepresentation::k##repr)); \
+    DCheckAlternativeOverwrite(Kind::k##Name, name(), val);      \
+    return store_[Kind::k##Name] = val;                          \
+  }                                                              \
+  template <typename Function>                                   \
+  ValueNode* get_or_set_##name(Function create) {                \
+    ValueNode* existing_alt = name();                            \
+    if (existing_alt != nullptr) return existing_alt;            \
+    ValueNode* new_alt = create();                               \
+    if (new_alt) {                                               \
+      return set_##name(new_alt);                                \
+    }                                                            \
+    return nullptr;                                              \
   }
     ALTERNATIVES(API)
 #undef API

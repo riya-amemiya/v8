@@ -3828,6 +3828,7 @@ void Shell::ResetIsolateStateForReprl(Isolate* isolate) {
   v8::debug::SetDebugDelegate(isolate, nullptr);
 #if V8_ENABLE_WEBASSEMBLY
   v8::debug::LeaveDebuggingForIsolate(isolate);
+  i::wasm::GetWasmEngine()->ClearNativeModuleCacheForTesting();
 #endif  // V8_ENABLE_WEBASSEMBLY
 #ifdef V8_ENABLE_SPARKPLUG
   i_isolate->baseline_batch_compiler()->FlushForTesting();
@@ -3836,6 +3837,11 @@ void Shell::ResetIsolateStateForReprl(Isolate* isolate) {
   // Discard leftover concurrent TurboFan/Maglev jobs (e.g. started while
   // reporting unhandled rejections, or left unfinalized).
   i_isolate->AbortConcurrentOptimization(i::BlockingBehavior::kBlock);
+  // Re-enable optimization finalization in case a testcase called
+  // %DisableOptimizationFinalization() without %FinalizeOptimization().
+  if (i_isolate->concurrent_recompilation_enabled()) {
+    i_isolate->optimizing_compile_dispatcher()->set_finalize(true);
+  }
   // Clear code-install interrupts set by the discarded jobs.
   i_isolate->stack_guard()->ClearInstallCode();
   i_isolate->stack_guard()->ClearInstallMaglevCode();

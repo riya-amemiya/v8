@@ -966,6 +966,11 @@ void Builtins::Generate_JSRunMicrotasksEntry(MacroAssembler* masm) {
                           Builtin::kRunMicrotasksTrampoline);
 }
 
+void Builtins::Generate_JSBuiltinEntry(MacroAssembler* masm) {
+  Generate_JSEntryVariant(masm, StackFrame::ENTRY,
+                          Builtin::kJSBuiltinEntryTrampoline);
+}
+
 // Input:
 //   x1: new.target.
 //   x2: function.
@@ -1102,6 +1107,26 @@ void Builtins::Generate_RunMicrotasksTrampoline(MacroAssembler* masm) {
 
   __ Mov(RunMicrotasksDescriptor::MicrotaskQueueRegister(), x1);
   __ TailCallBuiltin(Builtin::kRunMicrotasks);
+}
+
+void Builtins::Generate_JSBuiltinEntryTrampoline(MacroAssembler* masm) {
+  // C++ parameters passed by Invoke() in execution.cc:
+  //   x0: root_register_value
+  //   x1: builtin_entry
+  //   x2..x5: arg0..arg3
+  // Setup the context (use the caller context from the isolate).
+  __ Ldr(kContextRegister, __ AsMemOperand(IsolateFieldId::kContext));
+#ifdef DEBUG
+  __ Mov(x10, Context::kNoContext);
+  __ Str(x10, __ AsMemOperand(IsolateFieldId::kContext));
+#endif  // DEBUG
+  // x17 is required for BTI (`bti c`) landing pads on tail calls.
+  __ Mov(x17, x1);
+  __ Mov(x0, x2);
+  __ Mov(x1, x3);
+  __ Mov(x2, x4);
+  __ Mov(x3, x5);
+  __ Jump(x17);
 }
 
 static void LeaveInterpreterFrame(MacroAssembler* masm, Register scratch1,
@@ -1294,6 +1319,11 @@ void Builtins::Generate_BaselineOutOfLinePrologue(MacroAssembler* masm) {
       UseScratchRegisterScope temps(masm);
       ResetJSFunctionAge(masm, callee_js_function, temps.AcquireX());
     }
+#ifdef V8_ENABLE_SANDBOX
+    // Ensure the pushed context is inside the pointer compression cage so an
+    // uncaged Smi cannot forge a StackFrame::Type marker at kContextOffset.
+    __ DecompressTagged(callee_context, callee_context);
+#endif  // V8_ENABLE_SANDBOX
     __ Push(callee_context, callee_js_function);
     DCHECK_EQ(callee_js_function, kJavaScriptCallTargetRegister);
     DCHECK_EQ(callee_js_function, kJSFunctionRegister);
@@ -1500,6 +1530,11 @@ void Builtins::Generate_InterpreterEntryTrampoline(
   FrameScope frame_scope(masm, StackFrame::MANUAL);
   __ Push<MacroAssembler::kSignLR>(lr, fp);
   __ mov(fp, sp);
+#ifdef V8_ENABLE_SANDBOX
+  // Ensure the pushed context is inside the pointer compression cage so an
+  // uncaged Smi cannot forge a StackFrame::Type marker at kContextOffset.
+  __ DecompressTagged(cp, cp);
+#endif  // V8_ENABLE_SANDBOX
   __ Push(cp, closure);
 
   // Load the initial bytecode offset.

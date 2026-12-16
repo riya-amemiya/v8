@@ -695,7 +695,6 @@ class MaglevGraphBuilder {
   std::optional<uint32_t> TryGetUint32Constant(ValueNode* value);
   std::optional<Float64> TryGetFloat64Constant(ValueNode* value,
                                                NodeType assumed_input_type);
-  MaybeHandle<String> TryGetStringConstant(ValueNode* value);
 
   // Get an Int32 representation node whose value is equivalent to the given
   // node.
@@ -1615,11 +1614,6 @@ class MaglevGraphBuilder {
   ReduceResult ConvertForStoring(ValueNode* node, ElementsKind kind);
 
   bool IsEscaping(Allocation* allocation);
-
-  void AddDeoptUse(ValueNode* node);
-  void AddMaterializedDeoptUse(ValueNode* node);
-
-  void AddDeoptUseToScopeData(const DeoptFrame::FrameData& data);
 
   DeoptFrame* RecursivelyWrapDeoptFrameWithContinuations(
       const DeoptFrame& frame,

@@ -348,7 +348,6 @@ TFC(RejectPromise, RejectPromise) \
 TFC(NewPromiseCapability, NewPromiseCapability) \
 TFJ(PromiseCapabilityDefaultReject, JSParameterCount(1), kReceiver, kReason) \
 TFJ(PromiseCapabilityDefaultResolve, JSParameterCount(1), kReceiver, kResolution) \
-TFJ(PerformPromiseThenFunction, JSParameterCount(3), kReceiver, kOnFulfilled, kOnRejected, kResultCapability) \
 TFC(PerformPromiseThen, PerformPromiseThen) \
 TFJ(PromiseReject, JSParameterCount(1), kReceiver, kReason) \
 TFJ(PromiseGetCapabilitiesExecutor, JSParameterCount(2), kReceiver, kResolve, kReject) \
@@ -358,6 +357,11 @@ TFJ(PromiseAllSettled, JSParameterCount(1), kReceiver, kIterable) \
 TFJ(PromiseAllResolveElementClosure, JSParameterCount(1), kReceiver, kValue) \
 TFJ(PromiseAllSettledResolveElementClosure, JSParameterCount(1), kReceiver, kValue) \
 TFJ(PromiseAllSettledRejectElementClosure, JSParameterCount(1), kReceiver, kValue) \
+TFJ(PromiseAllKeyedResolveElementClosure, JSParameterCount(1), kReceiver, kValue) \
+TFJ(PromiseAllSettledKeyedResolveElementClosure, JSParameterCount(1), kReceiver, kValue) \
+TFJ(PromiseAllSettledKeyedRejectElementClosure, JSParameterCount(1), kReceiver, kValue) \
+TFJ(PromiseAllKeyed, JSParameterCount(1), kReceiver, kPromises) \
+TFJ(PromiseAllSettledKeyed, JSParameterCount(1), kReceiver, kPromises) \
 TFJ(PromiseAnyRejectElementClosure, JSParameterCount(1), kReceiver, kValue) \
 TFJ(PromiseAny, JSParameterCount(1), kReceiver, kIterable) \
 TFJ(PromiseConstructor, JSParameterCount(1), kReceiver, kExecutor) \

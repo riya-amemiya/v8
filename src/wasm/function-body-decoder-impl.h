@@ -990,6 +990,13 @@ class BranchTableIterator {
   const uint32_t table_count_;  // the count of entries, not including default.
 };
 
+enum class RethrowKind : uint8_t {
+  // User-initiated legacy `rethrow` instruction inside a catch block.
+  kExplicit,
+  // Implicit rethrow at the end of a legacy `try`/`catch` without `catch_all`.
+  kImplicit,
+};
+
 struct CatchCase {
   CatchKind kind;
   // The union contains a TagIndexImmediate iff kind == kCatch or kind ==
@@ -1154,8 +1161,10 @@ struct MemoryAccessImmediate {
       offset = (pc[1] & 0x7f) | (static_cast<uint32_t>(pc[2]) << 7);
       length = 3;
     } else {
-      ConstructSlow<ValidationTag>(decoder, pc, max_alignment,
-                                   acquire_release_enabled, kind);
+      // Return a fresh object by value so {this} does not escape into the
+      // out-of-line call, keeping fast-path fields in registers.
+      *this = ConstructSlow<ValidationTag>(decoder, pc, acquire_release_enabled,
+                                           kind);
     }
     if (!VALIDATE(alignment <= max_alignment)) {
       DecodeError<ValidationTag>(
@@ -1167,31 +1176,32 @@ struct MemoryAccessImmediate {
   }
 
  private:
+  MemoryAccessImmediate() = default;
+
   template <typename ValidationTag>
-  V8_NOINLINE V8_PRESERVE_MOST void ConstructSlow(Decoder* decoder,
-                                                  const uint8_t* pc,
-                                                  uint32_t max_alignment,
-                                                  bool acquire_release_enabled,
-                                                  Kind kind) {
+  V8_NOINLINE V8_PRESERVE_MOST static MemoryAccessImmediate ConstructSlow(
+      Decoder* decoder, const uint8_t* pc, bool acquire_release_enabled,
+      Kind kind) {
+    MemoryAccessImmediate result;
     // Default to sequential consistency. This will be overwritten if the
     // acquire_release bit is set.
-    memory_order = AtomicMemoryOrder::kSeqCst;
+    result.memory_order = AtomicMemoryOrder::kSeqCst;
 
     uint32_t alignment_length;
-    std::tie(alignment, alignment_length) =
+    std::tie(result.alignment, alignment_length) =
         decoder->read_u32v<ValidationTag>(pc, "alignment");
-    length = alignment_length;
-    if (alignment & 0x40) {
-      alignment &= ~0x40;
+    result.length = alignment_length;
+    if (result.alignment & 0x40) {
+      result.alignment &= ~0x40;
       uint32_t mem_index_length;
-      std::tie(mem_index, mem_index_length) =
-          decoder->read_u32v<ValidationTag>(pc + length, "memory index");
-      length += mem_index_length;
+      std::tie(result.mem_index, mem_index_length) =
+          decoder->read_u32v<ValidationTag>(pc + result.length, "memory index");
+      result.length += mem_index_length;
     } else {
-      mem_index = 0;
+      result.mem_index = 0;
     }
 
-    if (alignment & 0x10) {
+    if (result.alignment & 0x10) {
       if (!acquire_release_enabled) {
         DecodeError<ValidationTag>(decoder, pc,
                                    "invalid memory ordering: acquire-release "
@@ -1201,47 +1211,48 @@ struct MemoryAccessImmediate {
             decoder, pc,
             "memory ordering immediate invalid on non-atomic operation");
       } else {
-        alignment &= ~0x10;
+        result.alignment &= ~0x10;
         uint8_t order_imm =
-            decoder->read_u8<ValidationTag>(pc + length, "memory order");
-        length++;
+            decoder->read_u8<ValidationTag>(pc + result.length, "memory order");
+        result.length++;
         if (kind == kAtomicRMW) {
           uint8_t read_order = order_imm & 0x0F;
           uint8_t write_order = order_imm >> 4;
           if (!VALIDATE(read_order == write_order)) {
-            DecodeError<ValidationTag>(decoder, pc + length - 1,
+            DecodeError<ValidationTag>(decoder, pc + result.length - 1,
                                        "mismatched read and write memory "
                                        "ordering: %u != %u",
                                        read_order, write_order);
           }
           if (!VALIDATE(read_order <=
                         static_cast<uint8_t>(AtomicMemoryOrder::kAcqRel))) {
-            DecodeError<ValidationTag>(decoder, pc + length - 1,
+            DecodeError<ValidationTag>(decoder, pc + result.length - 1,
                                        "invalid memory ordering %u",
                                        read_order);
           }
-          memory_order = static_cast<AtomicMemoryOrder>(read_order);
+          result.memory_order = static_cast<AtomicMemoryOrder>(read_order);
         } else {
           if (!VALIDATE((order_imm & 0xF0) == 0)) {
-            DecodeError<ValidationTag>(decoder, pc + length - 1,
+            DecodeError<ValidationTag>(decoder, pc + result.length - 1,
                                        "invalid memory ordering immediate %#x",
                                        order_imm);
           }
           uint8_t order = order_imm & 0x0F;
           if (!VALIDATE(order <=
                         static_cast<uint8_t>(AtomicMemoryOrder::kAcqRel))) {
-            DecodeError<ValidationTag>(decoder, pc + length - 1,
+            DecodeError<ValidationTag>(decoder, pc + result.length - 1,
                                        "invalid memory ordering %u", order);
           }
-          memory_order = static_cast<AtomicMemoryOrder>(order);
+          result.memory_order = static_cast<AtomicMemoryOrder>(order);
         }
       }
     }
 
     uint32_t offset_length;
-    std::tie(offset, offset_length) =
-        decoder->read_u64v<ValidationTag>(pc + length, "offset");
-    length += offset_length;
+    std::tie(result.offset, offset_length) =
+        decoder->read_u64v<ValidationTag>(pc + result.length, "offset");
+    result.length += offset_length;
+    return result;
   }
 };
 
@@ -1375,14 +1386,13 @@ struct ValueBase : public PcForErrors<ValidationTag::validate> {
 template <typename Value>
 struct Merge {
   uint32_t arity = 0;
+  // Tracks whether this merge was ever reached. Uses precise reachability, like
+  // Reachability::kReachable.
+  bool reached;
   union {  // Either multiple values or a single value.
     Value* array;
     Value first;
   } vals = {nullptr};  // Initialize {array} with {nullptr}.
-
-  // Tracks whether this merge was ever reached. Uses precise reachability, like
-  // Reachability::kReachable.
-  bool reached;
 
   explicit Merge(bool reached = false) : reached(reached) {}
 
@@ -1417,11 +1427,12 @@ template <typename Value, typename ValidationTag>
 struct ControlBase : public PcForErrors<ValidationTag::validate> {
   ControlKind kind = kControlBlock;
   Reachability reachability = kReachable;
+  bool might_throw = false;
+  uint32_t stack_depth = 0;  // Stack height at the beginning of the construct.
 
   // For try-table.
   base::Vector<CatchCase> catch_cases;
 
-  uint32_t stack_depth = 0;  // Stack height at the beginning of the construct.
   uint32_t init_stack_depth = 0;  // Height of "locals initialization" stack
                                   // at the beginning of the construct.
   int32_t previous_catch = -1;  // Depth of the innermost catch containing this
@@ -1430,8 +1441,6 @@ struct ControlBase : public PcForErrors<ValidationTag::validate> {
   // Values merged into the start or end of this control construct.
   Merge<Value> start_merge;
   Merge<Value> end_merge;
-
-  bool might_throw = false;
 
   MOVE_ONLY_NO_DEFAULT_CONSTRUCTOR(ControlBase);
 
@@ -1593,7 +1602,7 @@ struct ControlBase : public PcForErrors<ValidationTag::validate> {
     const Value& input1, Value* result)                                        \
   F(Throw, const TagIndexImmediate& imm, const Value args[])                   \
   F(ThrowRef, Value* value)                                                    \
-  F(Rethrow, Control* block)                                                   \
+  F(Rethrow, Control* block, RethrowKind kind)                                 \
   F(CatchException, const TagIndexImmediate& imm, Control* block,              \
     base::Vector<Value> caught_values)                                         \
   F(Delegate, uint32_t depth, Control* block)                                  \
@@ -3312,15 +3321,22 @@ class WasmFullDecoder : public WasmDecoder<ValidationTag, decoding_mode> {
     return this->pc_offset() - locals_offset_;
   }
 
+  // Initialization of non-defaultable locals only needs to be tracked for
+  // validation; when running without validation (since the function was
+  // already validated), locals are known to be initialized before use.
+  bool tracks_uninit_locals() const {
+    return ValidationTag::validate && has_nondefaultable_locals_;
+  }
+
   bool is_local_initialized(uint32_t local_index) {
     DCHECK_GT(this->num_locals_, local_index);
-    if (!has_nondefaultable_locals_) return true;
+    if (!tracks_uninit_locals()) return true;
     return initialized_locals_[local_index];
   }
 
   void set_local_initialized(uint32_t local_index) {
     DCHECK_GT(this->num_locals_, local_index);
-    if (!has_nondefaultable_locals_) return;
+    if (!tracks_uninit_locals()) return;
     // This implicitly covers defaultable locals too (which are always
     // initialized).
     if (is_local_initialized(local_index)) return;
@@ -3329,11 +3345,12 @@ class WasmFullDecoder : public WasmDecoder<ValidationTag, decoding_mode> {
   }
 
   uint32_t locals_initialization_stack_depth() const {
+    if (!tracks_uninit_locals()) return 0;
     return static_cast<uint32_t>(locals_initializers_stack_.size());
   }
 
   void RollbackLocalsInitialization(Control* c) {
-    if (!has_nondefaultable_locals_) return;
+    if (!tracks_uninit_locals()) return;
     uint32_t previous_stack_height = c->init_stack_depth;
     while (locals_initializers_stack_.size() > previous_stack_height) {
       uint32_t local_index = locals_initializers_stack_.back();
@@ -3343,6 +3360,7 @@ class WasmFullDecoder : public WasmDecoder<ValidationTag, decoding_mode> {
   }
 
   void InitializeInitializedLocalsTracking(int non_defaultable_locals) {
+    if constexpr (!ValidationTag::validate) return;
     has_nondefaultable_locals_ = non_defaultable_locals > 0;
     if (!has_nondefaultable_locals_) return;
     initialized_locals_ =
@@ -3476,7 +3494,7 @@ class WasmFullDecoder : public WasmDecoder<ValidationTag, decoding_mode> {
   // Entries for defaultable locals are meaningless; we have a byte for each
   // local because we expect that the effort required to densify this bit
   // vector would more than offset the memory savings.
-  bool* initialized_locals_;
+  bool* initialized_locals_ = nullptr;
   // Keeps track of initializing assignments to non-defaultable locals that
   // happened, so they can be discarded at the end of the current block.
   // Contains no duplicates, so the size of this stack is bounded (and pre-
@@ -3492,7 +3510,7 @@ class WasmFullDecoder : public WasmDecoder<ValidationTag, decoding_mode> {
 
   // Performance optimization: bail out of any functions dealing with non-
   // defaultable locals early when there are no such locals anyway.
-  bool has_nondefaultable_locals_ = true;
+  bool has_nondefaultable_locals_ = false;
 
   // Depth of the current try block.
   int32_t current_catch_ = -1;
@@ -3701,7 +3719,7 @@ class WasmFullDecoder : public WasmDecoder<ValidationTag, decoding_mode> {
       this->error("rethrow not targeting catch or catch-all");
       return 0;
     }
-    CALL_INTERFACE_IF_OK_AND_REACHABLE(Rethrow, c);
+    CALL_INTERFACE_IF_OK_AND_REACHABLE(Rethrow, c, RethrowKind::kExplicit);
     MarkMightThrow();
     EndControl();
     return 1 + imm.length;
@@ -3902,10 +3920,13 @@ class WasmFullDecoder : public WasmDecoder<ValidationTag, decoding_mode> {
           return 0;
         }
       }
-      catch_case.br_imm.depth += 1;
-      if (!this->Validate(this->pc_, catch_case.br_imm, control_.size())) {
+      // Validate before adjusting depth so that depth == kMaxUInt32 cannot wrap
+      // around to 0 and bypass validation; -1 because the try_table block is
+      // already on `control_`, while catch labels target enclosing blocks.
+      if (!this->Validate(this->pc_, catch_case.br_imm, control_depth() - 1)) {
         return 0;
       }
+      catch_case.br_imm.depth += 1;
 
       uint32_t stack_size = stack_.size();
       uint32_t push_count = 0;
@@ -4125,7 +4146,8 @@ class WasmFullDecoder : public WasmDecoder<ValidationTag, decoding_mode> {
         bool might_throw = c->might_throw;
         if (might_throw) {
           CALL_INTERFACE_IF_OK_AND_PARENT_REACHABLE(CatchAll, c);
-          CALL_INTERFACE_IF_OK_AND_REACHABLE(Rethrow, c);
+          CALL_INTERFACE_IF_OK_AND_REACHABLE(Rethrow, c,
+                                             RethrowKind::kImplicit);
         }
         EndControl();
         PopControl();
@@ -4220,7 +4242,16 @@ class WasmFullDecoder : public WasmDecoder<ValidationTag, decoding_mode> {
   }
 
   DECODE(Select) {
-    auto [tval, fval, cond] = Pop(kWasmBottom, kWasmBottom, kWasmI32);
+    // Pop operands directly instead of passing {kWasmBottom} to {Pop()}, so
+    // reachable selects skip {ValidateStackValueSlow}.
+    EnsureStackArguments(3);
+    DCHECK_LE(control_.back().stack_depth, stack_size());
+    DCHECK_GE(stack_size() - control_.back().stack_depth, 3);
+    stack_.pop(3);
+    Value tval = stack_.end()[0];
+    Value fval = stack_.end()[1];
+    Value cond = stack_.end()[2];
+    ValidateStackValue(2, cond, kWasmI32);
     ValueType result_type = tval.type;
     if (result_type == kWasmBottom) {
       result_type = fval.type;
@@ -4658,9 +4689,10 @@ class WasmFullDecoder : public WasmDecoder<ValidationTag, decoding_mode> {
     this->detected_->add_gc();
     Value rhs = Pop();
     Value lhs = Pop();
+    // In unreachable code, missing operands are bottom and pass every check
+    // below; operands that were pushed explicitly are checked as usual.
     if (!VALIDATE(
-            IsSubtypeOf(lhs.type.AsNonShared(), kWasmEqRef, this->module_) ||
-            control_.back().unreachable())) {
+            IsSubtypeOf(lhs.type.AsNonShared(), kWasmEqRef, this->module_))) {
       this->DecodeError(this->pc_,
                         "ref.eq[0] expected either eqref or (ref null shared "
                         "eq), found %s of type %s",
@@ -4668,8 +4700,7 @@ class WasmFullDecoder : public WasmDecoder<ValidationTag, decoding_mode> {
       return 0;
     }
     if (!VALIDATE(
-            IsSubtypeOf(rhs.type.AsNonShared(), kWasmEqRef, this->module_) ||
-            control_.back().unreachable())) {
+            IsSubtypeOf(rhs.type.AsNonShared(), kWasmEqRef, this->module_))) {
       this->DecodeError(this->pc_,
                         "ref.eq[1] expected either eqref or (ref null shared "
                         "eq), found %s of type %s",
@@ -4677,7 +4708,7 @@ class WasmFullDecoder : public WasmDecoder<ValidationTag, decoding_mode> {
       return 0;
     }
     if (!VALIDATE(lhs.type.is_shared() == rhs.type.is_shared() ||
-                  control_.back().unreachable())) {
+                  lhs.type.is_bottom() || rhs.type.is_bottom())) {
       this->DecodeError(this->pc_,
                         "ref.eq: sharedness of both operands must match");
       return 0;
@@ -5364,13 +5395,28 @@ class WasmFullDecoder : public WasmDecoder<ValidationTag, decoding_mode> {
   // insert a number of unreachable values underneath the current values equal
   // to the difference, and return that number.
   V8_INLINE int EnsureStackArguments(int count) {
-    uint32_t limit = control_.back().stack_depth;
-    if (V8_LIKELY(stack_.size() >= count + limit)) return 0;
+    if constexpr (!ValidationTag::validate) {
+      // When running without validation (since the function was already
+      // validated), reachable code always has enough values on the stack.
+      if (V8_LIKELY(current_code_reachable_and_ok_)) {
+        DCHECK_LE(control_.back().stack_depth, stack_size());
+        DCHECK_GE(stack_size() - control_.back().stack_depth, count);
+        return 0;
+      }
+    } else {
+      uint32_t limit = control_.back().stack_depth;
+      if (V8_LIKELY(stack_.size() >= count + limit)) return 0;
+    }
     return EnsureStackArguments_Slow(count);
   }
 
   V8_NOINLINE V8_PRESERVE_MOST int EnsureStackArguments_Slow(int count) {
     uint32_t limit = control_.back().stack_depth;
+    if constexpr (!ValidationTag::validate) {
+      // Without validation, the size check is done here instead of in the
+      // inlined {EnsureStackArguments}.
+      if (stack_.size() >= count + limit) return 0;
+    }
     if (!VALIDATE(control_.back().unreachable())) {
       NotEnoughArgumentsError(count, stack_.size() - limit);
     }
@@ -8072,7 +8118,8 @@ class WasmFullDecoder : public WasmDecoder<ValidationTag, decoding_mode> {
     for (Value& value : values) Push(value);
   }
 
-  Value* PushValueTypes(const base::Vector<const ValueType> types) {
+  V8_NOINLINE V8_PRESERVE_MOST Value* PushValueTypes(
+      const base::Vector<const ValueType> types) {
     size_t count = types.size();
     stack_.EnsureMoreCapacity(static_cast<int>(count), this->zone_);
     for (size_t i = 0; i < count; ++i) {
@@ -8085,7 +8132,13 @@ class WasmFullDecoder : public WasmDecoder<ValidationTag, decoding_mode> {
     return PushValueTypes(sig->parameters());
   }
 
-  Value* PushReturns(const FunctionSig* sig) {
+  V8_INLINE Value* PushReturns(const FunctionSig* sig) {
+    size_t count = sig->return_count();
+    // A single return value can be pushed without growing the stack, because
+    // the central decoding loop ensures capacity for one more value, and
+    // callers do not push other values before the returns.
+    if (count == 0) return stack_.end();
+    if (V8_LIKELY(count == 1)) return Push(sig->GetReturn(0));
     return PushValueTypes(sig->returns());
   }
 
@@ -8127,22 +8180,29 @@ class WasmFullDecoder : public WasmDecoder<ValidationTag, decoding_mode> {
 
   V8_INLINE void ValidateStackValue(int index, Value value,
                                     ValueType expected) {
-    if (!VALIDATE(IsSubtypeOf(value.type, expected, this->module_) ||
-                  value.type == kWasmBottom || expected == kWasmBottom)) {
+    DCHECK_NE(kWasmBottom, expected);
+    if constexpr (ValidationTag::validate) {
+      // Most values match {expected} trivially; outline general subtyping and
+      // error handling to keep call sites small.
+      if (V8_UNLIKELY(!IsTrivialSubtypeOf(value.type, expected))) {
+        return ValidateStackValueSlow(index, value, expected);
+      }
+    }
+    DCHECK(IsSubtypeOf(value.type, expected, this->module_));
+  }
+
+  V8_NOINLINE void ValidateStackValueSlow(int index, Value value,
+                                          ValueType expected) {
+    if (!VALIDATE(value.type == kWasmBottom ||
+                  IsSubtypeOfImpl(value.type, expected, this->module_,
+                                  this->module_))) {
       PopTypeError(index, value, expected);
     }
   }
 
   V8_INLINE Value Pop() {
     DCHECK(!control_.empty());
-    uint32_t limit = control_.back().stack_depth;
-    if (V8_UNLIKELY(stack_size() <= limit)) {
-      // Popping past the current control start in reachable code.
-      if (!VALIDATE(control_.back().unreachable())) {
-        NotEnoughArgumentsError(1, 0);
-      }
-      return UnreachableValue(this->pc_);
-    }
+    EnsureStackArguments(1);
     Value top_of_stack = stack_.back();
     stack_.pop();
     return top_of_stack;

@@ -245,14 +245,11 @@ void StackFrameIterator::Advance() {
     wasm_stack_ = wasm_stack()->jmpbuf()->parent;
     CHECK_NOT_NULL(wasm_stack_);
     CHECK_EQ(wasm_stack_->jmpbuf()->state, wasm::JumpBuffer::Inactive);
-    WasmJspiFrame::GetStateForJumpBuffer(wasm_stack_->jmpbuf(), &state);
-    type = StackFrame::MarkerToType(
-        Memory<intptr_t>(wasm_stack_->jmpbuf()->fp +
-                         CommonFrameConstants::kContextOrFrameTypeOffset));
+    type = WasmJspiFrame::GetStateForJumpBuffer(wasm_stack_->jmpbuf(), &state);
     DCHECK((frame_->type() == StackFrame::WASM_JSPI &&
             type == StackFrame::WASM_JSPI) ||
            (frame_->type() == StackFrame::WASM_STACK_ENTRY &&
-            type == StackFrame::WASM_STACK_EXIT));
+            (type == StackFrame::WASM_STACK_EXIT || type == StackFrame::WASM)));
     SetNewFrame(type, &state);
     DCheckFrameIsAligned(frame_);
     return;
@@ -343,13 +340,10 @@ void StackFrameIterator::Reset(ThreadLocalTop* top, wasm::StackMemory* stack) {
     return;
   }
   StackFrame::State state;
-  WasmJspiFrame::GetStateForJumpBuffer(stack->jmpbuf(), &state);
+  StackFrame::Type type =
+      WasmJspiFrame::GetStateForJumpBuffer(stack->jmpbuf(), &state);
   handler_ = StackHandler::FromAddress(Isolate::handler(top));
   wasm_stack_ = stack;
-  StackFrame::Type type = StackFrame::MarkerToType(
-      Memory<intptr_t>(wasm_stack_->jmpbuf()->fp +
-                       CommonFrameConstants::kContextOrFrameTypeOffset));
-  DCHECK(type == StackFrame::WASM_JSPI || type == StackFrame::WASM_STACK_EXIT);
   SetNewFrame(type, &state);
   DCheckFrameIsAligned(frame_);
 }
@@ -525,9 +519,9 @@ std::optional<bool> IsInterpreterFramePc(Isolate* isolate, Address pc,
 
 bool StackFrameIteratorForProfiler::IsNoFrameBytecodeHandlerPc(
     Isolate* isolate, Address pc, Address fp) const {
-  EmbeddedData d = EmbeddedData::FromBlob(isolate);
-  if (pc < d.InstructionStartOfBytecodeHandlers() ||
-      pc >= d.InstructionEndOfBytecodeHandlers()) {
+  Builtin builtin = OffHeapInstructionStream::TryLookupCode(isolate, pc);
+  if (!Builtins::IsBuiltinId(builtin) ||
+      builtin < Builtin::kFirstBytecodeHandler) {
     return false;
   }
 
@@ -1991,8 +1985,8 @@ void WasmFrame::Iterate(RootVisitor* v) const {
   if (is_wasm_interpreter_frame) {
     interpreter_wasm_code = DrumBrakeWasmCode::Interpreted();
   } else {
-    auto pair =
-        wasm::GetWasmCodeManager()->LookupCodeAndSafepoint(isolate(), pc());
+    auto pair = wasm::GetWasmCodeManager()->LookupCodeAndSafepoint(
+        isolate(), maybe_unauthenticated_pc());
     wasm::WasmCode* wasm_code = pair.first;
     if (pair.second.is_initialized()) {
       safepoint_entry.CopyFrom(pair.second);
@@ -2780,6 +2774,12 @@ bool IsConstructCallFromOptimizedCaller(Isolate* isolate, Address pc) {
 
 }  // namespace
 
+bool CommonFrameWithJSLinkage::IsConstructorApproximate() const {
+  Address fp = caller_fp();
+  if (fp == kNullAddress) return false;
+  return IsConstructFrame(fp);
+}
+
 bool CommonFrameWithJSLinkage::IsConstructor() const {
   Address fp = caller_fp();
   if (fp == kNullAddress) return false;
@@ -2807,7 +2807,7 @@ FrameSummaries CommonFrameWithJSLinkage::Summarize(
 #endif  // V8_ENABLE_WEBASSEMBLY
   FrameSummary::JavaScriptFrameSummary summary(
       isolate(), receiver(), function(), *Cast<AbstractCode>(code), offset,
-      check_construct_call ? IsConstructor() : false);
+      check_construct_call ? IsConstructorApproximate() : false);
   return FrameSummaries(summary);
 }
 
@@ -2889,7 +2889,7 @@ void JavaScriptFrame::PrintTop(Isolate* isolate, FILE* file, bool print_args,
   while (!it.done()) {
     if (it.frame()->is_javascript()) {
       JavaScriptFrame* frame = it.frame();
-      if (frame->IsConstructor()) PrintF(file, "new ");
+      if (frame->IsConstructorApproximate()) PrintF(file, "new ");
       Tagged<JSFunction> function = frame->function();
       int code_offset = 0;
       Tagged<AbstractCode> code;
@@ -3376,7 +3376,7 @@ FrameSummaries OptimizedJSFrame::Summarize(
       FrameSummary::JavaScriptFrameSummary summary(
           isolate(), receiver(), function(), *abstract_code,
           kFunctionEntryBytecodeOffset,
-          check_construct_call ? IsConstructor() : false);
+          check_construct_call ? IsConstructorApproximate() : false);
       summaries.frames.push_back(summary);
       return summaries;
     }
@@ -3402,7 +3402,8 @@ FrameSummaries OptimizedJSFrame::Summarize(
     DisallowGarbageCollection no_gc;
     DeoptimizationFrameTranslation::Iterator it(
         data->FrameTranslation(), data->TranslationIndex(deopt_index).value());
-    bool is_constructor = check_construct_call ? IsConstructor() : false;
+    bool is_constructor =
+        check_construct_call ? IsConstructorApproximate() : false;
     int remaining = it.EnterBeginOpcode().total_frame_count;
 
     while (remaining > 0) {
@@ -3504,7 +3505,8 @@ FrameSummaries OptimizedJSFrame::SummarizeFull(
 
   // We create the summary in reverse order because the frames
   // in the deoptimization translation are ordered bottom-to-top.
-  bool is_constructor = check_construct_call ? IsConstructor() : false;
+  bool is_constructor =
+      check_construct_call ? IsConstructorApproximate() : false;
   for (auto it = translated.begin(); it != translated.end(); it++) {
     if (TranslatedFrame::IsJavaScriptFrame(it->kind())) {
       // The translation commands are ordered and the function is always
@@ -3814,7 +3816,7 @@ FrameSummaries UnoptimizedJSFrame::Summarize(
       Cast<AbstractCode>(GetBytecodeArray()), isolate());
   FrameSummary::JavaScriptFrameSummary summary(
       isolate(), receiver(), function, *abstract_code, GetBytecodeOffset(),
-      check_construct_call ? IsConstructor() : false);
+      check_construct_call ? IsConstructorApproximate() : false);
   return FrameSummaries(summary);
 }
 
@@ -4270,17 +4272,19 @@ Address WasmInterpreterEntryFrame::GetCallerStackPointer() const {
 #endif  // V8_ENABLE_DRUMBRAKE
 
 // static
-void WasmJspiFrame::GetStateForJumpBuffer(wasm::JumpBuffer* jmpbuf,
-                                          State* state) {
+StackFrame::Type WasmJspiFrame::GetStateForJumpBuffer(wasm::JumpBuffer* jmpbuf,
+                                                      State* state) {
   DCHECK_NE(jmpbuf->fp, kNullAddress);
-#ifdef DEBUG
-  StackFrame::Type type = ComputeFrameType(jmpbuf->fp);
-  DCHECK(type == WASM_JSPI || type == WASM_STACK_EXIT);
-#endif
+  intptr_t marker = Memory<intptr_t>(
+      jmpbuf->fp + CommonFrameConstants::kContextOrFrameTypeOffset);
+  DCHECK(StackFrame::IsTypeMarker(marker));
+  StackFrame::Type type = StackFrame::MarkerToType(marker);
+  DCHECK(type == WASM_JSPI || type == WASM_STACK_EXIT || type == WASM);
   FillState(jmpbuf->fp, jmpbuf->sp, state);
   state->pc_address = &jmpbuf->pc;
   state->is_stack_exit_frame = true;
   DCHECK_NE(*state->pc_address, kNullAddress);
+  return type;
 }
 
 int WasmLiftoffSetupFrame::GetDefinedFunctionIndex() const {
@@ -4426,7 +4430,7 @@ void JavaScriptFrame::Print(StringStream* accumulator, PrintMode mode,
   accumulator->PrintSecurityTokenIfChanged(isolate(), function);
   PrintIndex(accumulator, mode, index);
   PrintFrameKind(accumulator);
-  if (IsConstructor()) accumulator->Add("new ");
+  if (IsConstructorApproximate()) accumulator->Add("new ");
   accumulator->PrintFunction(isolate(), function, receiver);
   accumulator->Add(" [%p]", function);
 

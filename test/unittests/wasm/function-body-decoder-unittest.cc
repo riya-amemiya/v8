@@ -3175,6 +3175,16 @@ TEST_F(FunctionBodyDecoderTest, TryTable) {
                  ex, U32V_1(0), kExprEnd, kExprUnreachable, kExprEnd},
                 kAppendEnd,
                 "catch kind generates 1 operand, target block expects 0");
+  // Branch depth out of bounds.
+  ExpectFailure(TestSignatures::v_v(),
+                {WASM_TRY_TABLE_OP, U32V_1(1), kCatchAll, U32V_1(1), kExprEnd},
+                kAppendEnd, "invalid branch depth: 1");
+  // Branch depth that would wrap uint32_t to 0 if incremented before
+  // validation.
+  ExpectFailure(
+      TestSignatures::v_v(),
+      {WASM_TRY_TABLE_OP, U32V_1(1), kCatchAll, U32V_5(kMaxUInt32), kExprEnd},
+      kAppendEnd, "invalid branch depth: 4294967295");
 }
 
 TEST_F(FunctionBodyDecoderTest, BadTryTable) {
@@ -3916,6 +3926,30 @@ TEST_F(FunctionBodyDecoderTest, NonDefaultableLocals) {
                 {kExprTry, kVoidCode, WASM_LOCAL_SET(1, WASM_LOCAL_GET(0)),
                  kExprCatch, ex, WASM_LOCAL_GET(1), WASM_DROP, kExprEnd},
                 kAppendEnd, "uninitialized non-defaultable local: 1");
+}
+
+TEST_F(FunctionBodyDecoderTest, RefEqUnreachable) {
+  ValueType reps[] = {kWasmI32, kWasmEqRef, shRefNull(GenericKind::kEq)};
+  FunctionSig sig(1, 2, reps);
+
+  // Missing operands in unreachable code are bottom, which matches anything.
+  ExpectValidates(&sig, {WASM_UNREACHABLE, kExprRefEq});
+  ExpectValidates(&sig, {WASM_UNREACHABLE, WASM_LOCAL_GET(0), kExprRefEq});
+  ExpectValidates(&sig, {WASM_UNREACHABLE, WASM_LOCAL_GET(1), kExprRefEq});
+
+  // Operands that were pushed explicitly are still type-checked.
+  ExpectFailure(&sig, {WASM_UNREACHABLE, WASM_I32V(3), kExprRefEq}, kAppendEnd,
+                "ref.eq[1] expected either eqref or (ref null shared eq), "
+                "found i32.const of type i32");
+  ExpectFailure(&sig,
+                {WASM_UNREACHABLE, WASM_I32V(3), WASM_LOCAL_GET(0), kExprRefEq},
+                kAppendEnd,
+                "ref.eq[0] expected either eqref or (ref null shared eq), "
+                "found i32.const of type i32");
+  ExpectFailure(
+      &sig,
+      {WASM_UNREACHABLE, WASM_LOCAL_GET(0), WASM_LOCAL_GET(1), kExprRefEq},
+      kAppendEnd, "sharedness of both operands must match");
 }
 
 TEST_F(FunctionBodyDecoderTest, RefEq) {

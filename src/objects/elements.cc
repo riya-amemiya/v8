@@ -7,6 +7,7 @@
 #include <cstring>
 
 #include "src/base/atomicops.h"
+#include "src/base/memcopy.h"
 #include "src/base/numerics/safe_conversions.h"
 #include "src/common/globals.h"
 #include "src/common/message-template.h"
@@ -28,6 +29,7 @@
 #include "src/objects/objects-inl.h"
 #include "src/objects/slots-atomic-inl.h"
 #include "src/objects/slots.h"
+#include "src/sandbox/check.h"
 #include "src/utils/utils.h"
 #include "third_party/fp16/src/include/fp16.h"
 
@@ -2478,8 +2480,12 @@ class FastElementsAccessor : public ElementsAccessorBase<Subclass, KindTraits> {
     DCHECK_LE(0, start);
     DCHECK_LE(start, end);
 
-    // Make sure we have enough space.
-    DCHECK_LE(end, std::numeric_limits<uint32_t>::max());
+    // Make sure we have enough space. The capacity is a uint32_t, so a larger
+    // {end} must never be truncated here: callers index the backing store with
+    // the untruncated value.
+    static_assert(BackingStore::kMaxLength <=
+                  std::numeric_limits<uint32_t>::max());
+    SBXCHECK_LE(end, static_cast<size_t>(BackingStore::kMaxLength));
     if (end > Subclass::GetCapacityImpl(*receiver, receiver->elements())) {
       MAYBE_RETURN(Subclass::GrowCapacityAndConvertImpl(
                        isolate, receiver, static_cast<uint32_t>(end)),
@@ -3773,6 +3779,8 @@ class TypedElementsAccessor
       Isolate* isolate, DirectHandle<JSObject> receiver,
       DirectHandle<Object> value, size_t start, size_t end) {
     DirectHandle<JSTypedArray> typed_array = Cast<JSTypedArray>(receiver);
+    // Guard against switching the ElementsKind to make this too big.
+    SBXCHECK_LE(end, ArrayBuffer::kMaxByteLength / sizeof(ElementType));
     DCHECK(!typed_array->IsDetachedOrOutOfBounds());
     DCHECK_LE(start, end);
     DCHECK_LE(end, typed_array->GetLength());
@@ -3782,10 +3790,13 @@ class TypedElementsAccessor
     ElementType* first = data + start;
     ElementType* last = data + end;
 
-    // Guard against switching the ElementsKind to make this too big.
-    SBXCHECK(sizeof(ElementType) * end <= ArrayBuffer::kMaxByteLength);
-
     if (typed_array->buffer()->is_shared()) {
+      if constexpr (sizeof(ElementType) == 1) {
+        // Compilers don't merge relaxed stores, so do it explicitly. This is
+        // sound as no synchronization can occur between the Unordered stores.
+        base::Relaxed_Memset(first, scalar, end - start);
+        return MaybeDirectHandle<Object>(typed_array);
+      }
       // TypedArrays backed by shared buffers need to be filled using atomic
       // operations. Since 8-byte data are not currently always 8-byte aligned,
       // manually fill using SetImpl, which abstracts over alignment and atomic
@@ -4067,7 +4078,7 @@ class TypedElementsAccessor
     ElementType* data = static_cast<ElementType*>(typed_array->DataPtr());
 
     // Guard against switching the ElementsKind to make this too big.
-    SBXCHECK(ElementsKindToByteSize(Kind) * len <= ArrayBuffer::kMaxByteLength);
+    SBXCHECK_LE(len, ArrayBuffer::kMaxByteLength / sizeof(ElementType));
 
     if (typed_array->buffer()->is_shared()) {
       // TypedArrays backed by shared buffers need to be reversed using atomic
@@ -4206,9 +4217,9 @@ class TypedElementsAccessor
     bool both_are_simple = HasSimpleRepresentation(source_type) &&
                            HasSimpleRepresentation(destination_type);
 
-    size_t source_byte_length = length * source_size;
     // Guard against switching the ElementsKind to make this too big.
-    SBXCHECK(source_byte_length <= ArrayBuffer::kMaxByteLength);
+    SBXCHECK_LE(length, ArrayBuffer::kMaxByteLength / source_size);
+    size_t source_byte_length = length * source_size;
 
     // We can simply copy the backing store if the types are the same, or if
     // we are converting e.g. Uint8 <-> Int8, as the binary representation
@@ -4224,9 +4235,9 @@ class TypedElementsAccessor
       }
     } else {
       std::unique_ptr<uint8_t[]> cloned_source_elements;
-      size_t dest_byte_length = length * destination_size;
       // Guard against switching the ElementsKind to make this too big.
-      SBXCHECK(dest_byte_length <= ArrayBuffer::kMaxByteLength);
+      SBXCHECK_LE(length, ArrayBuffer::kMaxByteLength / destination_size);
+      size_t dest_byte_length = length * destination_size;
 
       // If the typedarrays are overlapped, clone the source.
       if (dest_data + dest_byte_length > source_data &&
@@ -4405,8 +4416,7 @@ class TypedElementsAccessor
     // 9. Repeat, while k < srcLength,
 
     // Guard against switching the ElementsKind to make this too big.
-    SBXCHECK(ElementsKindToByteSize(Kind) * length <=
-             ArrayBuffer::kMaxByteLength);
+    SBXCHECK_LE(length, ArrayBuffer::kMaxByteLength / sizeof(ElementType));
 
     for (size_t i = 0; i < length; i++) {
       DirectHandle<Object> elem;
@@ -4509,10 +4519,10 @@ struct CopyBetweenBackingStoresImpl {
   static void Copy(TypedArrayCType<SourceKind>* source_data_ptr,
                    TypedArrayCType<Kind>* dest_data_ptr, size_t length,
                    IsSharedBuffer is_shared) {
-    SBXCHECK(ElementsKindToByteSize(SourceKind) * length <=
-             ArrayBuffer::kMaxByteLength);
-    SBXCHECK(ElementsKindToByteSize(Kind) * length <=
-             ArrayBuffer::kMaxByteLength);
+    SBXCHECK_LE(length, ArrayBuffer::kMaxByteLength /
+                            ElementsKindToByteSize(SourceKind));
+    SBXCHECK_LE(length,
+                ArrayBuffer::kMaxByteLength / ElementsKindToByteSize(Kind));
     for (; length > 0; --length, ++source_data_ptr, ++dest_data_ptr) {
       // We use scalar accessors to avoid boxing/unboxing, so there are no
       // allocations.
@@ -4531,10 +4541,10 @@ void CopyFromFloat16BackingStore(uint16_t* source_data_ptr,
                                  TypedArrayCType<DestKind>* dest_data_ptr,
                                  size_t length, IsSharedBuffer is_shared) {
   // Guard against switching the ElementsKind to make this too big.
-  SBXCHECK(ElementsKindToByteSize(DestKind) * length <=
-           ArrayBuffer::kMaxByteLength);
-  SBXCHECK(ElementsKindToByteSize(SourceKind) * length <=
-           ArrayBuffer::kMaxByteLength);
+  SBXCHECK_LE(length,
+              ArrayBuffer::kMaxByteLength / ElementsKindToByteSize(DestKind));
+  SBXCHECK_LE(length,
+              ArrayBuffer::kMaxByteLength / ElementsKindToByteSize(SourceKind));
   for (; length > 0; --length, ++source_data_ptr, ++dest_data_ptr) {
     // We use scalar accessors to avoid boxing/unboxing, so there are no
     // allocations.

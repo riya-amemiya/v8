@@ -421,7 +421,11 @@ DEFINE_STRING(icu_datetime_compat_lang, "*",
 DEFINE_BOOL(
     intl_date_time_pattern_generator_cache_eviction, true,
     "enable 9-entry cache eviction in DateTimePatternGeneratorCache")
+#ifdef V8_ENABLE_ICU4X_NORMALIZER
 DEFINE_BOOL(use_icu4x_normalizer, false, "use ICU4X normalizer")
+#else
+DEFINE_BOOL_READONLY(use_icu4x_normalizer, false, "use ICU4X normalizer")
+#endif  // V8_ENABLE_ICU4X_NORMALIZER
 #ifdef V8_ENABLE_ECMA402_ICU4X
 DEFINE_BOOL(ecma402_icu4x_plural_rules, false, "use ICU4X for Intl.PluralRules")
 #endif  // V8_ENABLE_ECMA402_ICU4X
@@ -878,6 +882,9 @@ DEFINE_BOOL_READONLY(dict_property_const_tracking,
 DEFINE_BOOL_READONLY(dict_prototypes, V8_DICT_PROTOTYPES_BOOL,
                      "Keep prototypes in dictionary mode and track prototype "
                      "validity cell dependencies on dictionary properties")
+DEFINE_BOOL(dict_property_const_folding, false,
+            "Constant-fold kConst dictionary properties in optimizers")
+DEFINE_WEAK_IMPLICATION(future, dict_property_const_folding)
 
 DEFINE_BOOL(script_context_cells, true,
             "Use context cells in script contexts, ie, const tracking let and "
@@ -1776,7 +1783,7 @@ DEFINE_BOOL_READONLY(wasm_deinterleave_loads, false,
                      "enable deinterleaving loads for Webassembly SIMD")
 #endif  // V8_TARGET_ARCH_ARM64
 
-DEFINE_BOOL(turbolev, false,
+DEFINE_BOOL(turbolev, true,
             "use Turbolev (≈ Maglev + Turboshaft combined) as the 4th tier "
             "compiler instead of Turbofan")
 // ArrayDestructure bytecode is only supported in Turbolev, not Turbofan.
@@ -2857,6 +2864,7 @@ DEFINE_BOOL(
     "Share memory on Isolate teardown using other Isolate's task runners")
 DEFINE_BOOL(memory_pool_release_on_malloc_failures, false,
             "discard the memory pool on malloc retries")
+DEFINE_NEG_NEG_IMPLICATION(memory_pool, memory_pool_release_on_malloc_failures)
 DEFINE_SIZE_T(memory_pool_timeout, 8, "Release pooled pages after X seconds.")
 DEFINE_BOOL(large_page_pool, true, "Add large pages to the page pool")
 DEFINE_SIZE_T(max_large_page_pool_size, 32,
@@ -2938,6 +2946,8 @@ DEFINE_BOOL(trap_on_abort, false, "trap instead of calling abort for debugging")
 DEFINE_BOOL(slow_debug_code, V8_ENABLE_SLOW_DEBUG_CODE_BY_DEFAULT_BOOL,
             "generate slow extra code (assertions) for debugging")
 DEFINE_NEG_NEG_IMPLICATION(debug_code, slow_debug_code)
+// Avoid zapping top bits of Smis, which breaks zero-segment crash filtering.
+DEFINE_NEG_IMPLICATION(hole_fuzzing, slow_debug_code)
 #else
 DEFINE_BOOL_READONLY(debug_code, false, "")
 DEFINE_BOOL_READONLY(trap_on_abort, true, "")
@@ -3679,8 +3689,8 @@ DEFINE_BOOL(
     "Enable hole fuzzing mode (Linux only; implies --fuzzing), for finding "
     "memory corruption primitives with a leaked hole (see %LeakHole), where "
     "the engine is already in a weird state. DCHECK failures are ignored; "
-    "CHECK failures, traps, and accesses to unmapped hole payloads become "
-    "non-zero exits instead of crashes.")
+    "CHECK failures, traps, accesses to unmapped hole payloads, and "
+    "zero-segment accesses become non-zero exits instead of crashes.")
 DEFINE_IMPLICATION(hole_fuzzing, unmap_holes)
 
 //

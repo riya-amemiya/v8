@@ -2199,10 +2199,9 @@ void Genesis::InitializeGlobal(DirectHandle<JSGlobalObject> global_object,
     SimpleInstallFunction(
         isolate_, isolate_->initial_object_prototype(), "propertyIsEnumerable",
         Builtin::kObjectPrototypePropertyIsEnumerable, 1, kDontAdapt);
-    DirectHandle<JSFunction> object_to_string = SimpleInstallFunction(
-        isolate_, isolate_->initial_object_prototype(), "toString",
-        Builtin::kObjectPrototypeToString, 0, kAdapt);
-    native_context()->set_object_to_string(*object_to_string);
+    SimpleInstallFunction(isolate_, isolate_->initial_object_prototype(),
+                          "toString", Builtin::kObjectPrototypeToString, 0,
+                          kAdapt);
     DirectHandle<JSFunction> object_value_of = SimpleInstallFunction(
         isolate_, isolate_->initial_object_prototype(), "valueOf",
         Builtin::kObjectPrototypeValueOf, 0, kAdapt);
@@ -3040,10 +3039,8 @@ void Genesis::InitializeGlobal(DirectHandle<JSGlobalObject> global_object,
     InstallFunctionWithBuiltinId(isolate_, promise_fun, "race",
                                  Builtin::kPromiseRace, 1, kAdapt);
 
-    DirectHandle<JSFunction> promise_resolve = InstallFunctionWithBuiltinId(
-        isolate_, promise_fun, "resolve", Builtin::kPromiseResolveTrampoline, 1,
-        kAdapt);
-    native_context()->set_promise_resolve(*promise_resolve);
+    InstallFunctionWithBuiltinId(isolate_, promise_fun, "resolve",
+                                 Builtin::kPromiseResolveTrampoline, 1, kAdapt);
 
     InstallFunctionWithBuiltinId(isolate_, promise_fun, "reject",
                                  Builtin::kPromiseReject, 1, kAdapt);
@@ -3072,11 +3069,6 @@ void Genesis::InitializeGlobal(DirectHandle<JSGlobalObject> global_object,
     DirectHandle<JSFunction> promise_then = InstallFunctionWithBuiltinId(
         isolate_, prototype, "then", Builtin::kPromisePrototypeThen, 2, kAdapt);
     native_context()->set_promise_then(*promise_then);
-
-    DirectHandle<JSFunction> perform_promise_then =
-        SimpleCreateFunction(isolate_, factory->empty_string(),
-                             Builtin::kPerformPromiseThenFunction, 3, kAdapt);
-    native_context()->set_perform_promise_then(*perform_promise_then);
 
     InstallFunctionWithBuiltinId(isolate_, prototype, "catch",
                                  Builtin::kPromisePrototypeCatch, 1, kAdapt);
@@ -5714,6 +5706,17 @@ void Genesis::InitializeGlobal_js_iterator_includes() {
       native_context()->initial_iterator_prototype(), isolate());
   SimpleInstallFunction(isolate(), iterator_prototype, "includes",
                         Builtin::kIteratorPrototypeIncludes, 1, kDontAdapt);
+}
+
+void Genesis::InitializeGlobal_js_await_dictionary() {
+  if (!v8_flags.js_await_dictionary) return;
+
+  DirectHandle<JSFunction> promise_fun(native_context()->promise_function(),
+                                       isolate());
+  InstallFunctionWithBuiltinId(isolate(), promise_fun, "allKeyed",
+                               Builtin::kPromiseAllKeyed, 1, kAdapt);
+  InstallFunctionWithBuiltinId(isolate(), promise_fun, "allSettledKeyed",
+                               Builtin::kPromiseAllSettledKeyed, 1, kAdapt);
 }
 
 void Genesis::InitializeGlobal_js_iterator_chunking() {

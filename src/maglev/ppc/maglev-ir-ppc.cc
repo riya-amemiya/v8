@@ -32,12 +32,12 @@ void Int32NegateWithOverflow::GenerateCode(MaglevAssembler* masm,
   __ CmpS32(value, Operand::Zero());
   __ EmitEagerDeoptIf(eq, DeoptimizeReason::kOverflow, this);
 
-    __ neg(out, value, SetOE);
-    __ MoveToCrFromXer(cr0);
-    // Output register must not be a register input into the eager deopt info.
-    DCHECK_REGLIST_EMPTY(RegList{out} &
-                         GetGeneralRegistersUsedAsInputs(eager_deopt_info()));
-    __ EmitEagerDeoptIf(overflow32, DeoptimizeReason::kOverflow, this);
+  __ neg(out, value, SetOE);
+  __ MoveToCrFromXer(cr0);
+  // Output register must not be a register input into the eager deopt info.
+  DCHECK_REGLIST_EMPTY(RegList{out} &
+                       GetGeneralRegistersUsedAsInputs(eager_deopt_info()));
+  __ EmitEagerDeoptIf(overflow32, DeoptimizeReason::kOverflow, this);
 
   __ extsw(out, out);
 }
@@ -406,14 +406,14 @@ void Int32AddWithOverflow::GenerateCode(MaglevAssembler* masm,
   Register left = ToRegister(LeftInput());
   Register right = ToRegister(RightInput());
   Register out = ToRegister(result());
-    __ add(out, left, right, SetOE);
-    __ MoveToCrFromXer(cr0);
-    // The output register shouldn't be a register input into the eager deopt
-    // info.
-    DCHECK_REGLIST_EMPTY(RegList{out} &
-                         GetGeneralRegistersUsedAsInputs(eager_deopt_info()));
-    __ EmitEagerDeoptIf(overflow32, DeoptimizeReason::kOverflow, this);
-    __ extsw(out, out);
+  __ add(out, left, right, SetOE);
+  __ MoveToCrFromXer(cr0);
+  // The output register shouldn't be a register input into the eager deopt
+  // info.
+  DCHECK_REGLIST_EMPTY(RegList{out} &
+                       GetGeneralRegistersUsedAsInputs(eager_deopt_info()));
+  __ EmitEagerDeoptIf(overflow32, DeoptimizeReason::kOverflow, this);
+  __ extsw(out, out);
 }
 
 void Int32SubtractWithOverflow::SetValueLocationConstraints() {
@@ -426,14 +426,14 @@ void Int32SubtractWithOverflow::GenerateCode(MaglevAssembler* masm,
   Register left = ToRegister(LeftInput());
   Register right = ToRegister(RightInput());
   Register out = ToRegister(result());
-    __ sub(out, left, right, SetOE);
-    __ MoveToCrFromXer(cr0);
-    // The output register shouldn't be a register input into the eager deopt
-    // info.
-    DCHECK_REGLIST_EMPTY(RegList{out} &
-                         GetGeneralRegistersUsedAsInputs(eager_deopt_info()));
-    __ EmitEagerDeoptIf(overflow32, DeoptimizeReason::kOverflow, this);
-    __ extsw(out, out);
+  __ sub(out, left, right, SetOE);
+  __ MoveToCrFromXer(cr0);
+  // The output register shouldn't be a register input into the eager deopt
+  // info.
+  DCHECK_REGLIST_EMPTY(RegList{out} &
+                       GetGeneralRegistersUsedAsInputs(eager_deopt_info()));
+  __ EmitEagerDeoptIf(overflow32, DeoptimizeReason::kOverflow, this);
+  __ extsw(out, out);
 }
 
 void Int32MultiplyWithOverflow::SetValueLocationConstraints() {
@@ -528,8 +528,7 @@ void Int32DivideWithOverflow::GenerateCode(MaglevAssembler* masm,
   __ bind(*done);
 
   // Perform the actual integer division.
-  __ divw(out, left, right, LeaveOE, SetRC);
-  __ EmitEagerDeoptIf(overflow, DeoptimizeReason::kNotInt32, this);
+  __ divw(out, left, right);
 
   // Check that the remainder is zero.
   MaglevAssembler::TemporaryRegisterScope temps(masm);
@@ -1016,18 +1015,6 @@ void ChangeFloat64ToHoleyFloat64::GenerateCode(MaglevAssembler* masm,
   // interpretation in the HoleyFloat64 representation, so we need to canicalize
   // those before changing representation.
   __ CanonicalizeNaN(value, value);
-}
-
-void Float64ToSilencedFloat64::SetValueLocationConstraints() {
-  UseRegister(ValueInput());
-  DefineSameAsFirst(this);
-}
-void Float64ToSilencedFloat64::GenerateCode(MaglevAssembler* masm,
-                                            const ProcessingState& state) {
-  // The hole value is a signalling NaN, so just silence it to get the
-  // float64 value.
-  __ CanonicalizeNaN(ToDoubleRegister(this->result()),
-                     ToDoubleRegister(ValueInput()));
 }
 
 void UnsafeFloat64ToHoleyFloat64::SetValueLocationConstraints() {

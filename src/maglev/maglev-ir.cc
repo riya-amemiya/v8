@@ -92,37 +92,6 @@ CONVERSION_NODE_LIST(ASSERT_IS_CONV)
 
 }  // namespace
 
-void ValueNode::AddDeoptUse() {
-  DCHECK(!Is<VirtualObject>());
-  if (Allocation* alloc = TryCast<Allocation>()) {
-    // After escape analysis, any remaining Allocation has escaped and
-    // its VirtualObject is no longer used for deopt.
-    if (!alloc->HasBeenAnalysed()) {
-      alloc->object()->AddDeoptUse();
-    }
-    alloc->add_use();
-  } else {
-    add_use();
-  }
-}
-
-void VirtualObject::AddDeoptUse() {
-  // Only called on initial VirtualObjects before escape analysis, which are
-  // never mutated after creation and therefore cannot contain cycles.
-  ForEachSlot([&](ValueNode* value, vobj::Field desc) -> bool {
-    if (Allocation* nested_allocation = value->TryCast<Allocation>()) {
-      DCHECK(!nested_allocation->HasBeenAnalysed());
-      nested_allocation->object()->AddDeoptUse();
-    } else if (!IsConstantNode(value->opcode()) &&
-               value->opcode() != Opcode::kArgumentsElements &&
-               value->opcode() != Opcode::kArgumentsLength &&
-               value->opcode() != Opcode::kRestLength) {
-      value->AddDeoptUse();
-    }
-    return true;
-  });
-}
-
 #ifdef DEBUG
 
 void NodeBase::CheckCanOverwriteWith(Opcode new_opcode,
@@ -142,9 +111,7 @@ void NodeBase::CheckCanOverwriteWith(Opcode new_opcode,
   // would shift.
 
   DCHECK_EQ(IsControlNode(new_opcode), IsControlNode(opcode()));
-  DCHECK_IMPLIES(IsValueNode(new_opcode), IsValueNode(opcode()));
-  DCHECK_IMPLIES(IsValueNode(opcode()) && !IsValueNode(new_opcode),
-                 !Cast<ValueNode>()->is_used());
+  DCHECK_EQ(IsValueNode(new_opcode), IsValueNode(opcode()));
 
   OpProperties old_properties = properties();
   int old_input_count = input_count();
@@ -362,30 +329,27 @@ void PrintResult(std::ostream& os, const ValueNode* node,
       os << ", live range: [" << node_info->live_range().start << "-"
          << node_info->live_range().end << "]";
     }
-  } else {
-    if (node->unused_inputs_were_visited()) {
-      // This node is dead, node sweeper will remove it.
-      os << "🪦";
-    } else {
-      os << ", " << node->use_count() << " uses";
-      if (const Allocation* alloc = node->TryCast<Allocation>()) {
-        if (alloc->forced_escaping()) {
-          os << " (forced escaping)";
-        }
-        if (alloc->HasBeenAnalysed() && alloc->HasBeenElided()) {
-          os << " 🪦";
-        }
-      } else if (!node->is_used()) {
-        if (node->properties().is_required_when_unused()) {
-          os << ", but required";
-        } else {
-          os << " 🪦";
-        }
-      }
+  }
+  if (const Allocation* alloc = node->TryCast<Allocation>()) {
+    if (alloc->forced_escaping()) {
+      os << " (forced escaping)";
     }
+    if ((alloc->HasBeenAnalysed() && alloc->HasBeenElided()) ||
+        !node->is_used()) {
+      os << " 🪦";
+    }
+  } else if (!node->is_used()) {
+    if (node->opcode() != Opcode::kArgumentsElements &&
+        node->properties().is_required_when_unused()) {
+      os << ", unused, but required";
+    } else {
+      os << " 🪦";
+    }
+  }
+  if (!has_regalloc_data) {
     // Don't print to tagged nodes, nor to nodes that we bypass the flag.
-    if (node->value_representation() != ValueRepresentation::kTagged &&
-        !node->Is<Float64Constant>() && !node->Is<ChangeInt32ToFloat64>()) {
+    if (!node->is_tagged() && !node->Is<Float64Constant>() &&
+        !node->Is<ChangeInt32ToFloat64>()) {
       if (node->can_truncate_to_int32()) {
         os << ", can truncate to int32 " << node->GetStaticRange();
       } else {
@@ -668,7 +632,6 @@ bool ValueNode::MayBeHoleOrUndefinedNan() const {
     case Opcode::kChangeUint32ToFloat64:
     case Opcode::kChangeUint32ToHoleyFloat64:
     case Opcode::kChangeFloat64ToHoleyFloat64:
-    case Opcode::kFloat64ToSilencedFloat64:
     case Opcode::kCheckedHoleyFloat64ToFloat64:
       return false;
 
@@ -677,6 +640,9 @@ bool ValueNode::MayBeHoleOrUndefinedNan() const {
     // NaN produced out of non-NaN operands is the default quiet NaN. This says
     // nothing about the operations implemented as a call into C, which can
     // hand back the NaN they were given.
+    // Note: Turbolev relies on Turboshaft's MachineOptimizationReducer keeping
+    // `signalling_nan_possible = true` so these operations are not folded away
+    // after Maglev chose to skip silencing at a FixedDoubleArray sink.
     case Opcode::kFloat64Add:
     case Opcode::kFloat64SpeculateSafeAdd:
     case Opcode::kFloat64Subtract:
@@ -695,7 +661,7 @@ bool ValueNode::MayBeHoleOrUndefinedNan() const {
     case Opcode::kReturnedValue:
     case Opcode::kUnsafeHoleyFloat64ToFloat64:
     case Opcode::kUnsafeFloat64ToHoleyFloat64:
-      return input_node(0)->MayBeHoleOrUndefinedNan();
+      return input_node(0)->UnwrapAliases()->MayBeHoleOrUndefinedNan();
 
     // Reads of memory that anyone can write the patterns into, and operations
     // on the bits rather than on the value: negating 0x7FF7'FFFF'FFF7'FFFF
@@ -836,7 +802,9 @@ NodeType ValueNode::GetStaticType(compiler::JSHeapBroker* broker) {
       }
       return type;
     }
-    case ValueRepresentation::kTagged:
+    case ValueRepresentation::kAnyTagged:
+    case ValueRepresentation::kTaggedSigned:
+    case ValueRepresentation::kTaggedPointer:
       break;
     case ValueRepresentation::kNone:
       if (opcode() == Opcode::kIdentity) {
@@ -975,7 +943,7 @@ ValueRepresentation ToValueRepresentation(MachineType type) {
     case MachineRepresentation::kTagged:
     case MachineRepresentation::kTaggedSigned:
     case MachineRepresentation::kTaggedPointer:
-      return ValueRepresentation::kTagged;
+      return ValueRepresentation::kAnyTagged;
     case MachineRepresentation::kFloat64:
       return ValueRepresentation::kFloat64;
     case MachineRepresentation::kWord64:
@@ -1020,7 +988,7 @@ void NodeBase::CheckInputIs(int i, Opcode expected) const {
 
 void GeneratorStore::VerifyInputs() const {
   for (int i = 0; i < input_count(); i++) {
-    CheckInputIs(i, ValueRepresentation::kTagged);
+    CheckInputIs(i, ValueRepresentation::kAnyTagged);
   }
 }
 
@@ -1033,7 +1001,9 @@ void Phi::VerifyInputs() const {
     }                                                \
     break;
 
-    CASE_REPR(Tagged)
+    CASE_REPR(AnyTagged)
+    CASE_REPR(TaggedSigned)
+    CASE_REPR(TaggedPointer)
     CASE_REPR(Int32)
     CASE_REPR(Uint32)
     CASE_REPR(Float64)
@@ -1059,7 +1029,7 @@ void CallBuiltin::VerifyInputs() const {
   int count = input_count();
   // Verify context.
   if (descriptor.HasContextParameter()) {
-    CheckInputIs(count - 1, ValueRepresentation::kTagged);
+    CheckInputIs(count - 1, ValueRepresentation::kAnyTagged);
     count--;
   }
 
@@ -1136,16 +1106,11 @@ void UnsafeFloat64ToHoleyFloat64::VerifyInputs() const {
   CHECK(!input_node(0)->UnwrapAliases()->MayBeHoleOrUndefinedNan());
 }
 
-void StoreFixedDoubleArrayElement::VerifyInputs() const {
+void UnsafeStoreHoleyFloat64::VerifyInputs() const {
   Base::VerifyInputs();
-  CHECK(!ValueInput().node()->UnwrapAliases()->MayBeHoleOrUndefinedNan());
-}
-
-void InitializeFixedHoleyDoubleArrayElement::VerifyInputs() const {
-  Base::VerifyInputs();
-  // Only HoleyFloat64Constant may carry hole/undefined NaNs. A dynamic
-  // HoleyFloat64 hole means `undefined`, which this raw store would turn into
-  // an array hole.
+  // This store does not convert hole NaNs to undefined NaNs, so only
+  // HoleyFloat64Constant may carry hole/undefined NaNs. A dynamic HoleyFloat64
+  // hole means `undefined`, which this raw store would turn into an array hole.
   const ValueNode* value = ValueInput().node()->UnwrapAliases();
   CHECK(value->Is<HoleyFloat64Constant>() || !value->MayBeHoleOrUndefinedNan());
 }
@@ -3885,13 +3850,16 @@ void StoreFixedDoubleArrayElementT<
     Derived, value_input_rep>::SetValueLocationConstraints() {
   UseRegister(ElementsInput());
   UseRegister(IndexInput());
-#ifdef V8_ENABLE_UNDEFINED_DOUBLE
   if constexpr (value_input_rep == ValueRepresentation::kHoleyFloat64) {
+#ifdef V8_ENABLE_UNDEFINED_DOUBLE
     UseAndClobberRegister(ValueInput());
     this->set_temporaries_needed(1);
     return;
-  }
 #endif  // V8_ENABLE_UNDEFINED_DOUBLE
+  } else if (ValueInput().node()->UnwrapAliases()->MayBeHoleOrUndefinedNan()) {
+    UseAndClobberRegister(ValueInput());
+    return;
+  }
   UseRegister(ValueInput());
 }
 template <typename Derived, ValueRepresentation value_input_rep>
@@ -3906,16 +3874,18 @@ void StoreFixedDoubleArrayElementT<Derived, value_input_rep>::GenerateCode(
     __ CompareInt32AndAssert(index, 0, kUnsignedGreaterThanEqual,
                              AbortReason::kUnexpectedNegativeValue);
   }
-#ifdef V8_ENABLE_UNDEFINED_DOUBLE
   if constexpr (value_input_rep == ValueRepresentation::kHoleyFloat64) {
+#ifdef V8_ENABLE_UNDEFINED_DOUBLE
     MaglevAssembler::TemporaryRegisterScope temps(masm);
     Register scratch = temps.Acquire();
     Label done;
     __ JumpIfNotHoleNan(value, scratch, &done);
     __ Move(value, UndefinedNan());
     __ bind(&done);
-  }
 #endif  // V8_ENABLE_UNDEFINED_DOUBLE
+  } else if (ValueInput().node()->UnwrapAliases()->MayBeHoleOrUndefinedNan()) {
+    __ Float64SilenceNan(value);
+  }
   __ StoreFixedDoubleArrayElement(elements, index, value);
 }
 
@@ -6285,6 +6255,12 @@ void CheckedSmiTagHoleyFloat64::GenerateCode(MaglevAssembler* masm,
 template <typename Derived, ValueRepresentation value_input_rep>
 void StoreFloat64T<Derived, value_input_rep>::SetValueLocationConstraints() {
   UseRegister(ObjectInput());
+  if constexpr (value_input_rep == ValueRepresentation::kFloat64) {
+    if (static_cast<const Derived*>(this)->needs_nan_silencing()) {
+      UseAndClobberRegister(ValueInput());
+      return;
+    }
+  }
   UseRegister(ValueInput());
 }
 template <typename Derived, ValueRepresentation value_input_rep>
@@ -6294,6 +6270,13 @@ void StoreFloat64T<Derived, value_input_rep>::GenerateCode(
   DoubleRegister value = ToDoubleRegister(ValueInput());
 
   __ AssertNotSmi(object);
+  if constexpr (value_input_rep == ValueRepresentation::kFloat64) {
+    if (static_cast<const Derived*>(this)->needs_nan_silencing()) {
+      __ Float64SilenceNan(value);
+    }
+  }
+  // For kHoleyFloat64 (UnsafeStoreHoleyFloat64), intentionally store raw bits
+  // without converting hole NaNs to undefined NaNs, so holes stay holes.
   __ StoreFloat64(FieldMemOperand(object, offset()), value);
 }
 
@@ -9714,11 +9697,24 @@ void LoadFixedArrayElement::PrintParams(std::ostream& os) const {
 template <typename Derived, ValueRepresentation value_input_rep>
 void StoreFloat64T<Derived, value_input_rep>::PrintParams(
     std::ostream& os) const {
-  os << "(0x" << std::hex << offset() << std::dec << ")";
+  os << "(0x" << std::hex << offset() << std::dec;
+  if constexpr (value_input_rep == ValueRepresentation::kFloat64) {
+    switch (static_cast<const Derived*>(this)->mode()) {
+      case StoreFloat64Mode::kDefault:
+        break;
+      case StoreFloat64Mode::kInitializing:
+        os << ", initializing";
+        break;
+      case StoreFloat64Mode::kInitializingSilenced:
+        os << ", initializing silenced";
+        break;
+    }
+  }
+  os << ")";
 }
 
 template class StoreFloat64T<StoreFloat64, ValueRepresentation::kFloat64>;
-template class StoreFloat64T<InitializeFixedHoleyDoubleArrayElement,
+template class StoreFloat64T<UnsafeStoreHoleyFloat64,
                              ValueRepresentation::kHoleyFloat64>;
 
 template <typename Derived, ValueRepresentation value_input_rep>

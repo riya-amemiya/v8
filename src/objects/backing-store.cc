@@ -308,6 +308,8 @@ std::unique_ptr<BackingStore> BackingStore::TryAllocateAndPartiallyCommitMemory(
   if (maximum_pages > std::numeric_limits<size_t>::max() / page_size) {
     return nullptr;
   }
+  CHECK_LE(initial_pages, maximum_pages);
+  CHECK_LE(byte_length, max_byte_length);
 
   // Cannot reserve 0 pages on some OSes.
   if (maximum_pages == 0) maximum_pages = 1;
@@ -489,14 +491,16 @@ std::unique_ptr<BackingStore> BackingStore::AllocateWasmMemory(
   return backing_store;
 }
 
-std::unique_ptr<BackingStore> BackingStore::CopyWasmMemory(
-    Isolate* isolate, size_t new_pages, size_t max_pages,
-    WasmMemoryFlag wasm_memory) {
+std::unique_ptr<BackingStore> BackingStore::CopyWasmMemory(Isolate* isolate,
+                                                           size_t new_pages,
+                                                           size_t max_pages) {
+  DCHECK(is_wasm_memory());
   // Note that we could allocate uninitialized to save initialization cost here,
   // but since Wasm memories are allocated by the page allocator, the zeroing
   // cost is already built-in.
   auto new_backing_store = BackingStore::AllocateWasmMemory(
-      isolate, new_pages, max_pages, wasm_memory, SharedFlag(is_shared()));
+      isolate, new_pages, max_pages, wasm_memory_flag(),
+      SharedFlag(is_shared()));
 
   if (!new_backing_store ||
       new_backing_store->has_guard_regions() != has_guard_regions()) {
@@ -553,7 +557,7 @@ std::optional<size_t> BackingStore::GrowWasmMemoryInPlace(Isolate* isolate,
 
   size_t old_length = byte_length_.load(std::memory_order_seq_cst);
   size_t current_pages = old_length / wasm::kWasmPageSize;
-  DCHECK_LE(current_pages, max_pages);
+  SBXCHECK_LE(current_pages, max_pages);
 
   // Check if we have exceeded the supplied maximum.
   if (mode == GrowMode::kGrowBy && delta_pages > max_pages - current_pages) {
@@ -646,13 +650,21 @@ BackingStore::ResizeOrGrowResult BackingStore::ResizeInPlace(
 
     if (new_committed_pages < old_committed_pages) {
       size_t old_committed_length = old_committed_pages * page_size;
-      if (!i::SetPermissions(
-              page_allocator.get(),
-              reinterpret_cast<uint8_t*>(buffer_start_) + new_committed_length,
-              old_committed_length - new_committed_length,
-              PageAllocator::kNoAccess)) {
-        return kFailure;
-      }
+      // Un-committing the pages is best-effort. It can fail even though it
+      // releases memory: if the range starts or ends in the middle of a
+      // mapping, the OS needs to split the mapping, which fails when the
+      // process is at its mapping limit (e.g., vm.max_map_count on Linux).
+      // The failure can also be partial (e.g., mprotect on Linux doesn't roll
+      // back the mappings it already changed), so some of the pages might
+      // already be inaccessible. Thus we cannot fail the resize and keep the
+      // old length. Letting the resize succeed is safe: all the pages we tried
+      // to un-commit are past the new length, and their contents were zeroed
+      // above, so growing the buffer later still yields zeroed memory.
+      USE(i::SetPermissions(
+          page_allocator.get(),
+          reinterpret_cast<uint8_t*>(buffer_start_) + new_committed_length,
+          old_committed_length - new_committed_length,
+          PageAllocator::kNoAccess));
     }
 
     // Changing the byte length wouldn't strictly speaking be needed, since

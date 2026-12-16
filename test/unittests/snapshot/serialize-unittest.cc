@@ -77,6 +77,7 @@
 #include "src/snapshot/shared-heap-serializer.h"
 #include "src/snapshot/snapshot-compression.h"
 #include "src/snapshot/snapshot.h"
+#include "src/snapshot/sort-builtins.h"
 #include "src/snapshot/startup-deserializer.h"
 #include "src/snapshot/startup-serializer.h"
 #include "src/strings/owning-external-string-resource.h"
@@ -927,9 +928,9 @@ TEST_F(UninitializedSerializeTest, CustomSnapshotDataBlobOverwriteGlobal) {
 }
 
 TEST_F(UninitializedSerializeTest, CustomSnapshotDataBlobDirectEval) {
-  // The direct eval records f's ScopeInfo weakly in Script::infos(). That
-  // ScopeInfo is promoted to RO space during snapshot creation; the reference
-  // must stay weak or calling f() again after deserialization fails a CHECK.
+  // The direct eval records f's ScopeInfo weakly in Script::infos(). The
+  // reference must stay weak across snapshot serialization or calling f() again
+  // after deserialization fails a CHECK.
   const char* source = "function f() { var x = 1; return eval('x + 1'); } f();";
 
   DisableEmbeddedBlobRefcounting();
@@ -5331,6 +5332,340 @@ TEST_F(UninitializedSerializeTest, SnapshotCreatorRareDataReadOnlyPromotion) {
 }
 
 namespace {
+
+constexpr char kScriptScopeInfoSrc[] =
+    "var key = 'f';"
+    "var obj = { [key]: function() { let x = 1; return () => x; } };"
+    "globalThis.outer = obj[key];"
+    "if (globalThis.run_outer) globalThis.inner = outer();";
+constexpr char kScriptScopeInfoUrl[] =
+    "http://example.com/script_scope_info.js";
+
+v8::StartupData CreateSnapshotWithScriptScopeInfo() {
+  SnapshotCreatorParams testing_params;
+  v8::SnapshotCreator creator(testing_params.create_params);
+  v8::Isolate* isolate = creator.GetIsolate();
+  {
+    v8::HandleScope handle_scope(isolate);
+    v8::Local<v8::Context> context = v8::Context::New(isolate);
+    v8::Context::Scope context_scope(context);
+    CompileRun(isolate, "globalThis.run_outer = true;");
+    v8::ScriptOrigin origin(v8_str(isolate, kScriptScopeInfoUrl));
+    v8::Local<v8::Script> script =
+        v8::Script::Compile(context, v8_str(isolate, kScriptScopeInfoSrc),
+                            &origin)
+            .ToLocalChecked();
+    CHECK(!script->Run(context).IsEmpty());
+    creator.AddData(context, script);
+    creator.SetDefaultContext(context);
+  }
+  return creator.CreateBlob(v8::SnapshotCreator::FunctionCodeHandling::kKeep);
+}
+
+std::unique_ptr<v8::ScriptCompiler::CachedData> CreateCodeCacheFromOuter(
+    Isolate* i_isolate, v8::Local<v8::Function> outer) {
+  Tagged<SharedFunctionInfo> outer_sfi =
+      Cast<JSFunction>(Utils::OpenDirectHandle(*outer))->shared();
+  Tagged<Script> script = Cast<Script>(outer_sfi->script());
+  DirectHandle<SharedFunctionInfo> toplevel_sfi(
+      Cast<SharedFunctionInfo>(script->infos()
+                                   ->get(kFunctionLiteralIdTopLevel)
+                                   .GetHeapObjectAssumeWeak()),
+      i_isolate);
+  std::unique_ptr<v8::ScriptCompiler::CachedData> cache(
+      v8::ScriptCompiler::CreateCodeCache(
+          v8::ToApiHandle<v8::UnboundScript>(toplevel_sfi)));
+  CHECK_NOT_NULL(cache);
+  return cache;
+}
+
+void FlushBytecodeWithMajorGC(Isolate* i_isolate) {
+  DisableConservativeStackScanningScopeForTesting no_css(i_isolate->heap());
+  InvokeMajorGC(i_isolate);
+  InvokeMajorGC(i_isolate);
+}
+
+}  // namespace
+
+TEST_F(UninitializedSerializeTest,
+       SnapshotCreatorScriptScopeInfoNotPromotedToReadOnly) {
+  DisableEmbeddedBlobRefcounting();
+  v8::StartupData blob = CreateSnapshotWithScriptScopeInfo();
+
+  {
+    v8::Isolate::CreateParams params;
+    params.snapshot_blob = &blob;
+    params.array_buffer_allocator = array_buffer_allocator();
+    v8::Isolate* isolate = TestSerializer::NewIsolate(params);
+    {
+      v8::Isolate::Scope isolate_scope(isolate);
+      v8::HandleScope handle_scope(isolate);
+      v8::Local<v8::Context> context = v8::Context::New(isolate);
+      v8::Context::Scope context_scope(context);
+
+      v8::Local<v8::Function> outer =
+          context->Global()
+              ->Get(context, v8_str(isolate, "outer"))
+              .ToLocalChecked()
+              .As<v8::Function>();
+      Tagged<SharedFunctionInfo> outer_sfi =
+          Cast<JSFunction>(Utils::OpenDirectHandle(*outer))->shared();
+      CHECK(outer_sfi->HasScopeInfo());
+      EXPECT_FALSE(HeapLayout::InReadOnlySpace(outer_sfi->scope_info()));
+
+      // Setting the function name writes to ScopeInfo::FunctionName.
+      outer->SetName(v8_str(isolate, "renamed_outer"));
+      EXPECT_TRUE(
+          outer->GetName()->StrictEquals(v8_str(isolate, "renamed_outer")));
+      EXPECT_EQ(
+          1, CompileRun(isolate, "outer()()")->Int32Value(context).FromJust());
+    }
+    isolate->Dispose();
+  }
+  delete[] blob.data;
+  FreeCurrentEmbeddedBlob();
+}
+
+TEST_F(UninitializedSerializeTest,
+       SnapshotCreatorScriptScopeInfoMergeCopyFrom) {
+  FlagScope<bool> flush_bytecode(&v8_flags.flush_bytecode, true);
+  FlagScope<bool> flush_baseline_code(&v8_flags.flush_baseline_code, true);
+  FlagScope<bool> verify_code_merge(&v8_flags.verify_code_merge, true);
+
+  DisableEmbeddedBlobRefcounting();
+  v8::StartupData blob = CreateSnapshotWithScriptScopeInfo();
+
+  {
+    v8::Isolate::CreateParams params;
+    params.snapshot_blob = &blob;
+    params.array_buffer_allocator = array_buffer_allocator();
+    v8::Isolate* isolate = TestSerializer::NewIsolate(params);
+    {
+      v8::Isolate::Scope isolate_scope(isolate);
+      Isolate* i_isolate = reinterpret_cast<Isolate*>(isolate);
+      v8::HandleScope handle_scope(isolate);
+      v8::Local<v8::Context> context = v8::Context::New(isolate);
+      v8::Context::Scope context_scope(context);
+
+      std::unique_ptr<v8::ScriptCompiler::CachedData> snapshot_cache;
+      {
+        v8::HandleScope hs(isolate);
+        v8::Local<v8::Function> outer =
+            context->Global()
+                ->Get(context, v8_str(isolate, "outer"))
+                .ToLocalChecked()
+                .As<v8::Function>();
+        snapshot_cache = CreateCodeCacheFromOuter(i_isolate, outer);
+      }
+
+      // Merge snapshot_cache into a cached script whose uncompiled
+      // ScopeInfo-less outer SFI has an inline SetName (CopyFrom).
+      i_isolate->compilation_cache()->Clear();
+      CompileRun(isolate,
+                 "globalThis.run_outer = false;"
+                 "delete globalThis.outer;"
+                 "delete globalThis.inner;");
+      {
+        v8::HandleScope hs(isolate);
+        v8::ScriptOrigin origin(v8_str(isolate, kScriptScopeInfoUrl));
+        v8::Local<v8::Script> script =
+            v8::Script::Compile(context, v8_str(isolate, kScriptScopeInfoSrc),
+                                &origin)
+                .ToLocalChecked();
+        CHECK(!script->Run(context).IsEmpty());
+        v8::Local<v8::Function> outer =
+            context->Global()
+                ->Get(context, v8_str(isolate, "outer"))
+                .ToLocalChecked()
+                .As<v8::Function>();
+        Tagged<SharedFunctionInfo> outer_sfi =
+            Cast<JSFunction>(Utils::OpenDirectHandle(*outer))->shared();
+        CHECK(!outer_sfi->is_compiled());
+        CHECK(!outer_sfi->HasScopeInfo());
+        outer->SetName(v8_str(isolate, "custom_name"));
+        Tagged<SharedFunctionInfo> toplevel_sfi =
+            Cast<JSFunction>(Utils::OpenDirectHandle(*script))->shared();
+        SharedFunctionInfo::EnsureOldForTesting(toplevel_sfi);
+      }
+      FlushBytecodeWithMajorGC(i_isolate);
+      {
+        v8::HandleScope hs(isolate);
+        v8::ScriptOrigin origin(v8_str(isolate, kScriptScopeInfoUrl));
+        v8::ScriptCompiler::Source source(v8_str(isolate, kScriptScopeInfoSrc),
+                                          origin, snapshot_cache.release());
+        v8::Local<v8::Script> merged =
+            v8::ScriptCompiler::Compile(context, &source,
+                                        v8::ScriptCompiler::kConsumeCodeCache)
+                .ToLocalChecked();
+        CHECK(!merged.IsEmpty());
+        CHECK(!source.GetCachedData()->rejected);
+        v8::Local<v8::Function> outer =
+            context->Global()
+                ->Get(context, v8_str(isolate, "outer"))
+                .ToLocalChecked()
+                .As<v8::Function>();
+        EXPECT_TRUE(
+            outer->GetName()->StrictEquals(v8_str(isolate, "custom_name")));
+        EXPECT_EQ(
+            1,
+            CompileRun(isolate, "outer()()")->Int32Value(context).FromJust());
+      }
+    }
+    isolate->Dispose();
+  }
+  delete[] blob.data;
+  FreeCurrentEmbeddedBlob();
+}
+
+TEST_F(UninitializedSerializeTest,
+       SnapshotCreatorScriptScopeInfoMergeReuseScopeInfo) {
+  FlagScope<bool> flush_bytecode(&v8_flags.flush_bytecode, true);
+  FlagScope<bool> flush_baseline_code(&v8_flags.flush_baseline_code, true);
+  FlagScope<bool> verify_code_merge(&v8_flags.verify_code_merge, true);
+
+  DisableEmbeddedBlobRefcounting();
+  v8::StartupData blob = CreateSnapshotWithScriptScopeInfo();
+
+  {
+    v8::Isolate::CreateParams params;
+    params.snapshot_blob = &blob;
+    params.array_buffer_allocator = array_buffer_allocator();
+    v8::Isolate* isolate = TestSerializer::NewIsolate(params);
+    {
+      v8::Isolate::Scope isolate_scope(isolate);
+      Isolate* i_isolate = reinterpret_cast<Isolate*>(isolate);
+      v8::HandleScope handle_scope(isolate);
+      v8::Local<v8::Context> context = v8::Context::New(isolate);
+      v8::Context::Scope context_scope(context);
+
+      std::unique_ptr<v8::ScriptCompiler::CachedData> snapshot_cache;
+      {
+        v8::HandleScope hs(isolate);
+        v8::Local<v8::Function> outer =
+            context->Global()
+                ->Get(context, v8_str(isolate, "outer"))
+                .ToLocalChecked()
+                .As<v8::Function>();
+        snapshot_cache = CreateCodeCacheFromOuter(i_isolate, outer);
+      }
+
+      // Produce a second code cache whose outer ScopeInfo has a FunctionName.
+      i_isolate->compilation_cache()->Clear();
+      CompileRun(isolate,
+                 "globalThis.run_outer = true;"
+                 "delete globalThis.outer;"
+                 "delete globalThis.inner;");
+      std::unique_ptr<v8::ScriptCompiler::CachedData> named_cache;
+      {
+        v8::HandleScope hs(isolate);
+        v8::ScriptOrigin origin(v8_str(isolate, kScriptScopeInfoUrl));
+        v8::Local<v8::Script> script =
+            v8::Script::Compile(context, v8_str(isolate, kScriptScopeInfoSrc),
+                                &origin)
+                .ToLocalChecked();
+        CHECK(!script->Run(context).IsEmpty());
+        v8::Local<v8::Function> outer =
+            context->Global()
+                ->Get(context, v8_str(isolate, "outer"))
+                .ToLocalChecked()
+                .As<v8::Function>();
+        outer->SetName(v8_str(isolate, "producer_name"));
+        named_cache.reset(
+            v8::ScriptCompiler::CreateCodeCache(script->GetUnboundScript()));
+        CHECK_NOT_NULL(named_cache);
+      }
+
+      // Populate compilation_cache from snapshot_cache, collect outer's SFI
+      // while inner keeps outer's ScopeInfo alive, then merge named_cache
+      // (ReuseScopeInfo with BackfillUnsetNames).
+      i_isolate->compilation_cache()->Clear();
+      CompileRun(isolate,
+                 "globalThis.run_outer = true;"
+                 "delete globalThis.outer;"
+                 "delete globalThis.inner;");
+      int outer_literal_id = -1;
+      {
+        v8::HandleScope hs(isolate);
+        v8::ScriptOrigin origin(v8_str(isolate, kScriptScopeInfoUrl));
+        v8::ScriptCompiler::Source source(v8_str(isolate, kScriptScopeInfoSrc),
+                                          origin, snapshot_cache.release());
+        v8::Local<v8::Script> script =
+            v8::ScriptCompiler::Compile(context, &source,
+                                        v8::ScriptCompiler::kConsumeCodeCache)
+                .ToLocalChecked();
+        CHECK(!source.GetCachedData()->rejected);
+        CHECK(!script->Run(context).IsEmpty());
+
+        v8::Local<v8::Function> outer =
+            context->Global()
+                ->Get(context, v8_str(isolate, "outer"))
+                .ToLocalChecked()
+                .As<v8::Function>();
+        Tagged<SharedFunctionInfo> outer_sfi =
+            Cast<JSFunction>(Utils::OpenDirectHandle(*outer))->shared();
+        CHECK(outer_sfi->HasScopeInfo());
+        CHECK_EQ(outer_sfi->scope_info()->FunctionName(),
+                 SharedFunctionInfo::kNoSharedNameSentinel);
+        outer_literal_id = outer_sfi->function_literal_id(kRelaxedLoad);
+
+        Tagged<SharedFunctionInfo> toplevel_sfi =
+            Cast<JSFunction>(Utils::OpenDirectHandle(*script))->shared();
+        SharedFunctionInfo::EnsureOldForTesting(toplevel_sfi);
+        SharedFunctionInfo::EnsureOldForTesting(outer_sfi);
+      }
+
+      CompileRun(isolate, "delete globalThis.outer; obj = null;");
+      FlushBytecodeWithMajorGC(i_isolate);
+      {
+        v8::HandleScope hs(isolate);
+        v8::Local<v8::Function> inner =
+            context->Global()
+                ->Get(context, v8_str(isolate, "inner"))
+                .ToLocalChecked()
+                .As<v8::Function>();
+        Tagged<SharedFunctionInfo> inner_sfi =
+            Cast<JSFunction>(Utils::OpenDirectHandle(*inner))->shared();
+        Tagged<Script> old_script = Cast<Script>(inner_sfi->script());
+        CHECK(old_script->infos()->get(outer_literal_id).IsCleared());
+        CHECK(inner_sfi->HasOuterScopeInfo());
+      }
+      {
+        v8::HandleScope hs(isolate);
+        v8::ScriptOrigin origin(v8_str(isolate, kScriptScopeInfoUrl));
+        v8::ScriptCompiler::Source source(v8_str(isolate, kScriptScopeInfoSrc),
+                                          origin, named_cache.release());
+        v8::Local<v8::Script> merged =
+            v8::ScriptCompiler::Compile(context, &source,
+                                        v8::ScriptCompiler::kConsumeCodeCache)
+                .ToLocalChecked();
+        CHECK(!merged.IsEmpty());
+        CHECK(!source.GetCachedData()->rejected);
+        EXPECT_EQ(
+            1, CompileRun(isolate, "inner()")->Int32Value(context).FromJust());
+        v8::Local<v8::Function> inner =
+            context->Global()
+                ->Get(context, v8_str(isolate, "inner"))
+                .ToLocalChecked()
+                .As<v8::Function>();
+        Tagged<SharedFunctionInfo> inner_sfi =
+            Cast<JSFunction>(Utils::OpenDirectHandle(*inner))->shared();
+        Tagged<Script> old_script = Cast<Script>(inner_sfi->script());
+        Tagged<SharedFunctionInfo> merged_outer_sfi =
+            Cast<SharedFunctionInfo>(old_script->infos()
+                                         ->get(outer_literal_id)
+                                         .GetHeapObjectAssumeWeak());
+        EXPECT_FALSE(
+            HeapLayout::InReadOnlySpace(merged_outer_sfi->scope_info()));
+        EXPECT_TRUE(merged_outer_sfi->Name()->IsEqualTo("producer_name"));
+      }
+    }
+    isolate->Dispose();
+  }
+  delete[] blob.data;
+  FreeCurrentEmbeddedBlob();
+}
+
+namespace {
 void TestSnapshotCreatorTemplates(bool promote_templates_to_read_only) {
   serialized_static_field = 314;
   DisableEmbeddedBlobRefcounting();
@@ -8596,6 +8931,68 @@ TEST_F(UninitializedSerializeTest, SerializeWeakRootArrayConstantsLeak) {
   FreeCurrentEmbeddedBlob();
 }
 
+TEST_F(UninitializedSerializeTest, ReadOnlyPromotionPreservesWeakSlots) {
+  DisableEmbeddedBlobRefcounting();
+  v8::StartupData blob;
+  {
+    SnapshotCreatorParams testing_params;
+    v8::SnapshotCreator creator(testing_params.create_params);
+    v8::Isolate* isolate = creator.GetIsolate();
+    {
+      v8::HandleScope handle_scope(isolate);
+      v8::Local<v8::Context> context = v8::Context::New(isolate);
+      v8::Context::Scope context_scope(context);
+
+      i::Isolate* i_isolate = reinterpret_cast<i::Isolate*>(isolate);
+      i::DirectHandle<i::Symbol> symbol = i_isolate->factory()->NewSymbol();
+      CHECK(!HeapLayout::InReadOnlySpace(*symbol));
+
+      // Store the promoted Symbol both weakly and strongly (to keep it alive
+      // across the pre-promotion GC) and verify ReadOnlyPromotion preserves the
+      // weak tag when updating slots.
+      i::DirectHandle<i::WeakArrayList> list =
+          i_isolate->factory()->NewWeakArrayList(2);
+      list->Set(0, i::MakeWeak(*symbol));
+      list->Set(1, *symbol);
+
+      i::DirectHandle<i::Context> i_context =
+          v8::Utils::OpenDirectHandle(*context);
+      i_context->native_context()->set_retained_maps(*list);
+
+      creator.SetDefaultContext(context);
+    }
+    blob =
+        creator.CreateBlob(v8::SnapshotCreator::FunctionCodeHandling::kClear);
+  }
+
+  {
+    SnapshotCreatorParams testing_params(nullptr, &blob);
+    v8::Isolate* isolate = v8::Isolate::New(testing_params.create_params);
+    {
+      v8::Isolate::Scope isolate_scope(isolate);
+      v8::HandleScope handle_scope(isolate);
+      v8::Local<v8::Context> context = v8::Context::New(isolate);
+      v8::Context::Scope context_scope(context);
+
+      i::DirectHandle<i::Context> i_context =
+          v8::Utils::OpenDirectHandle(*context);
+      i::Tagged<i::WeakArrayList> list = i::Cast<i::WeakArrayList>(
+          i_context->native_context()->retained_maps());
+
+      i::Tagged<i::MaybeObject> elem0 = list->Get(0);
+      i::Tagged<i::MaybeObject> elem1 = list->Get(1);
+      CHECK(elem0.IsWeak());
+      CHECK(elem1.IsStrong());
+      CHECK_EQ(elem0.GetHeapObjectAssumeWeak(),
+               elem1.GetHeapObjectAssumeStrong());
+      CHECK(HeapLayout::InReadOnlySpace(elem0.GetHeapObjectAssumeWeak()));
+    }
+    isolate->Dispose();
+  }
+  delete[] blob.data;
+  FreeCurrentEmbeddedBlob();
+}
+
 TEST_F(SerializeTest, DeserializeProtectedPointerFromStartupObjectCache) {
   struct SnapshotBytecodes : public SerializerDeserializer {
     using SerializerDeserializer::FixedRawDataWithSize;
@@ -8711,5 +9108,140 @@ TEST_F(SerializeTest, DeserializeProtectedPointerFromStartupObjectCache) {
 }
 
 }  // namespace serialize_unittest
+
+TEST(BuiltinsSorterTest, FindBestPredecessorOf) {
+  BuiltinsSorter sorter;
+  const Builtin callee = Builtins::FromInt(0);
+  const Builtin low_prob_caller = Builtins::FromInt(1);
+  const Builtin oversized_caller = Builtins::FromInt(2);
+  const Builtin density_drop_caller = Builtins::FromInt(3);
+  const Builtin zero_density_caller = Builtins::FromInt(4);
+  const Builtin unknown_prob_caller = Builtins::FromInt(5);
+  const Builtin valid_caller = Builtins::FromInt(6);
+
+  auto add_cluster = [&](Builtin b, uint32_t density, uint32_t size) {
+    Cluster* c = new Cluster(density, size, b, &sorter);
+    sorter.clusters_.push_back(c);
+    return c;
+  };
+  // Returns the predecessor found when `callers` are the only callers.
+  auto find = [&](std::initializer_list<std::pair<Builtin, int32_t>> callers) {
+    sorter.call_graph_.clear();
+    for (const auto& [caller, prob] : callers) {
+      sorter.call_graph_[caller][callee] = CallProbability(prob, prob);
+    }
+    return sorter.FindBestPredecessorOf(callee);
+  };
+
+  Cluster* callee_cls = add_cluster(callee, 10, 1000);
+  add_cluster(low_prob_caller, 50, 1000);
+  add_cluster(oversized_caller, 50, 1 * MB);
+  add_cluster(density_drop_caller, 1000, 100);
+  add_cluster(zero_density_caller, 0, 1000);
+  add_cluster(unknown_prob_caller, 50, 1000);
+  Cluster* valid_cls = add_cluster(valid_caller, 50, 1000);
+
+  EXPECT_EQ(find({}), Builtin::kNoBuiltinId);
+  EXPECT_EQ(find({{valid_caller, 50}}), valid_caller);
+  EXPECT_EQ(find({{valid_caller, 50}, {low_prob_caller, 5}}), valid_caller);
+
+  // Each check rejects the most likely predecessor.
+  EXPECT_EQ(find({{low_prob_caller, 5}}), Builtin::kNoBuiltinId);
+  EXPECT_EQ(find({{oversized_caller, 90}}), Builtin::kNoBuiltinId);
+  EXPECT_EQ(find({{density_drop_caller, 90}}), Builtin::kNoBuiltinId);
+  EXPECT_EQ(find({{zero_density_caller, 90}}), Builtin::kNoBuiltinId);
+
+  // There is no fallback to a less likely predecessor.
+  EXPECT_EQ(find({{valid_caller, 50}, {oversized_caller, 90}}),
+            Builtin::kNoBuiltinId);
+
+  // Edges with unknown probability and self-edges are not candidates.
+  EXPECT_EQ(find({{unknown_prob_caller, -1}}), Builtin::kNoBuiltinId);
+  EXPECT_EQ(find({{valid_caller, 50}, {unknown_prob_caller, -1}}),
+            valid_caller);
+  EXPECT_EQ(find({{valid_caller, 50}, {callee, 90}}), valid_caller);
+
+  // A predecessor in the same cluster is rejected.
+  valid_cls->Merge(callee_cls);
+  EXPECT_EQ(sorter.builtin_cluster_map_[callee], valid_cls);
+  EXPECT_EQ(find({{valid_caller, 50}}), Builtin::kNoBuiltinId);
+}
+
+TEST(BuiltinsSorterTest, MergeBestPredecessorsCycle) {
+  BuiltinsSorter sorter;
+  const Builtin a = Builtins::FromInt(0);
+  const Builtin b = Builtins::FromInt(1);
+  const Builtin c = Builtins::FromInt(2);
+
+  Cluster* cls_a = new Cluster(100, 1000, a, &sorter);
+  Cluster* cls_b = new Cluster(50, 1000, b, &sorter);
+  Cluster* cls_c = new Cluster(25, 1000, c, &sorter);
+  sorter.clusters_ = {cls_a, cls_b, cls_c};
+  sorter.builtin_density_order_ = {{100, a}, {50, b}, {25, c}};
+  sorter.call_graph_[a][b] = CallProbability(90, 90);
+  sorter.call_graph_[b][a] = CallProbability(90, 90);
+  sorter.call_graph_[a][c] = CallProbability(90, 90);
+
+  // a is merged into b's cluster. b must then not be merged into itself, and
+  // c must be merged into a's current cluster.
+  sorter.MergeBestPredecessors();
+  EXPECT_EQ(sorter.builtin_cluster_map_[a], cls_b);
+  EXPECT_EQ(sorter.builtin_cluster_map_[b], cls_b);
+  EXPECT_EQ(sorter.builtin_cluster_map_[c], cls_b);
+  EXPECT_TRUE(cls_a->targets_.empty());
+  EXPECT_TRUE(cls_c->targets_.empty());
+  EXPECT_EQ(cls_b->targets_, (std::vector<Builtin>{b, a, c}));
+}
+
+TEST(BuiltinsSorterTest, AsmBuiltins) {
+  const Builtin hot_caller = Builtin::kStringEqual;
+  const Builtin other_caller = Builtin::kStringLessThan;
+  const Builtin callee = Builtin::kCall_ReceiverIsAny;
+  const Builtin uncalled = Builtin::kJSEntry;
+  ASSERT_EQ(Builtins::KindOf(callee), Builtins::Kind::ASM);
+  ASSERT_EQ(Builtins::KindOf(uncalled), Builtins::Kind::ASM);
+
+  BuiltinsCallGraph call_graph;
+  call_graph.AddBuiltinCall(hot_caller, callee, 1);
+  call_graph.AddBuiltinCall(hot_caller, callee, 2);
+  call_graph.AddBuiltinCall(other_caller, callee, 1);
+
+  BuiltinsSorter sorter(&call_graph);
+  sorter.builtin_size_.assign(Builtins::kBuiltinCount, 128);
+  sorter.builtin_density_map_[hot_caller] = 500;
+  sorter.builtin_density_map_[other_caller] = 1000;
+
+  std::unordered_map<std::string, Builtin> name2id;
+  for (Builtin b : {hot_caller, other_caller}) {
+    name2id.emplace(Builtins::name(b), b);
+  }
+  auto add_block_count = [&](Builtin caller, int block, int count) {
+    std::ostringstream line;
+    line << Builtins::name(caller) << "," << block << "," << count;
+    std::istringstream line_stream(line.str());
+    sorter.ProcessBlockCountLineInfo(line_stream, name2id);
+  };
+  add_block_count(hot_caller, 1, 300);
+  add_block_count(hot_caller, 2, 100);
+  add_block_count(other_caller, 1, 100);
+  sorter.AddAsmBuiltinsToCallGraph();
+
+  // The density is the summed count of all calling blocks.
+  EXPECT_EQ(sorter.builtin_density_map_[callee], 500u);
+  EXPECT_EQ(sorter.call_graph_[hot_caller][callee].incoming_, 80);
+  EXPECT_EQ(sorter.call_graph_[hot_caller][callee].outgoing_, 80);
+  EXPECT_EQ(sorter.call_graph_[other_caller][callee].incoming_, 20);
+  EXPECT_EQ(sorter.call_graph_[other_caller][callee].outgoing_, 10);
+
+  sorter.InitializeClusters();
+  EXPECT_EQ(sorter.builtin_cluster_map_.count(uncalled), 0u);
+
+  sorter.MergeBestPredecessors();
+  Cluster* cluster = sorter.builtin_cluster_map_[hot_caller];
+  EXPECT_EQ(sorter.builtin_cluster_map_[callee], cluster);
+  EXPECT_EQ(cluster->targets_, (std::vector<Builtin>{hot_caller, callee}));
+  EXPECT_EQ(cluster->density_, 500u);
+}
+
 }  // namespace internal
 }  // namespace v8

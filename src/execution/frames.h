@@ -760,11 +760,18 @@ class CommonFrameWithJSLinkage : public CommonFrame {
   virtual int LookupExceptionHandlerInTable(
       int* data, HandlerTable::CatchPrediction* prediction);
 
-  // Determines if this frame was invoked as a constructor — either via a
+  // Determines if this frame was invoked as a constructor, either via a
   // physical CONSTRUCT / FAST_CONSTRUCT frame or directly from an optimized
-  // caller (Maglev / Turbolev) with an inlined construct stub. Safe to call
-  // under DisallowGarbageCollection and DisallowSandboxAccess.
+  // caller (Maglev / Turbolev) with an inlined construct stub. This is
+  // expensive (it looks up the caller's code, which takes the ThreadIsolation
+  // JIT page locks), so don't use it on hot paths. Safe to call under
+  // DisallowGarbageCollection and DisallowSandboxAccess.
   bool IsConstructor() const;
+
+  // Cheap approximation of IsConstructor(), which only detects physical
+  // CONSTRUCT / FAST_CONSTRUCT frames, and thus misses constructor calls from
+  // optimized callers with an inlined construct stub.
+  bool IsConstructorApproximate() const;
 
   // Summarize Frame
   FrameSummaries Summarize(
@@ -1582,7 +1589,8 @@ class WasmJspiFrame : public ExitFrame {
  public:
   Type type() const override { return WASM_JSPI; }
   void Iterate(RootVisitor* v) const override;
-  static void GetStateForJumpBuffer(wasm::JumpBuffer* jmpbuf, State* state);
+  static StackFrame::Type GetStateForJumpBuffer(wasm::JumpBuffer* jmpbuf,
+                                                State* state);
 
  protected:
   inline explicit WasmJspiFrame(StackFrameIteratorBase* iterator);

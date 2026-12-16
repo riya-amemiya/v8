@@ -897,6 +897,7 @@
   'sandbox/regress/regress-590962346': [SKIP],
   'sandbox/regress/regress-591991751': [SKIP],
   'sandbox/regress/regress-593281436': [SKIP],
+  'sandbox/regress/regress-593738673': [SKIP],
   'sandbox/regress/regress-593961016': [SKIP],
   'sandbox/regress/regress-594076759': [SKIP],
   'sandbox/regress-537948358': [SKIP],
@@ -1404,6 +1405,10 @@
   'regress/wasm/regress-590583446': [SKIP],
   'wasm/esm/module-import-source-jitless': [SKIP],
 
+  # TODO(403330009): The Wasm interpreter does not clear pending_message_ on
+  # catch.
+  'regress/wasm/regress-403330009': [SKIP],
+
  }],  # variant == jitless
 
 ['has_wasm_interpreter and variant == jitless and arch == arm64', {
@@ -1511,6 +1516,7 @@
   'tzoffset-fractional-los-angeles': [PASS,FAIL],
 
   # i18n is required for Intl
+  'lower_limits_mode/string-normalize-icu4x-invalid-length': [SKIP],
   'regress/regress-crbug-1052647': [PASS,FAIL],
   'regress/regress-1409058': [SKIP],
   'regress/regress-1447383': [SKIP],
@@ -3670,6 +3676,12 @@
   'regress/regress-572400584': [SKIP],
   'regress/regress-temporal-zoneinfo': [SKIP],
 }],
+
+##############################################################################
+['not icu4x_normalizer', {
+  # Needs icu4x_normalizer:
+  'lower_limits_mode/string-normalize-icu4x-invalid-length': [SKIP],
+}],  # 'not icu4x_normalizer'
 
 ##############################################################################
 ['not test_only_sync_points', {

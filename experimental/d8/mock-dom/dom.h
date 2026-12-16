@@ -31,6 +31,7 @@
 #include "include/v8-function.h"
 #include "include/v8-object.h"
 #include "include/v8-traced-handle.h"
+#include "src/base/small-vector.h"
 
 namespace v8 {
 namespace mock_dom {
@@ -293,6 +294,12 @@ class Node : public EventTarget {
     kHasRareData = 1 << 5,
     kIsTemplateContent = 1 << 6,
     kHasObservers = 1 << 7,
+    // Set on new nodes, restored on disconnect/adopt (so every disconnected
+    // node is always dirty), and propagated upward through
+    // parent()/ShadowRoot::host() on DOM, text, attribute, or style mutations;
+    // cleared during non-measuring layout so a clean node guarantees no
+    // un-laid-out mutations anywhere in its subtree.
+    kSubtreeLayoutDirty = 1 << 8,
   };
 
   Node(Document* document, Interface interface, Type type, uint16_t flags);
@@ -316,6 +323,7 @@ class Node : public EventTarget {
   void set_flag(Flags flag, bool value) {
     flags_ = value ? (flags_ | flag) : (flags_ & ~flag);
   }
+  void MarkSubtreeLayoutDirty();
 
   Document* document() const { return document_.Get(); }
   ContainerNode* parent() const { return parent_.Get(); }
@@ -505,10 +513,10 @@ class ElementRareData final : public cppgc::GarbageCollected<ElementRareData> {
   bool indeterminate = false;
   double scroll_top = 0;
   double scroll_left = 0;
-  // <style> and <link>: the CSSStyleSheet and the text it was built from.
-  // For links the loader supplies the text.
+  // <style> and <link>: the CSSStyleSheet and whether DOM text changed since
+  // it was last parsed. For links the loader supplies the text.
   Member<ScriptWrappable> sheet;
-  String sheet_source;
+  bool sheet_source_dirty = true;
   String link_sheet_text;
   // HTMLIFrameElement: the window of the nested realm, set by the loader.
   Member<Window> content_window;
@@ -529,27 +537,48 @@ class Element : public ContainerNode {
   // Upper-cased for HTML elements.
   AtomicString TagName() const;
 
+  // Inline storage sized for the typical element (1-3 attributes, 1-2 classes)
+  // to avoid separate heap allocations while keeping Element compact.
+  using AttributeList = base::SmallVector<Attribute, 3>;
+  using ClassList = base::SmallVector<AtomicString, 2>;
+
   // Callers that enumerate attributes must call SynchronizeAttributes()
   // first so that a pending inline-style change is reflected.
-  const std::vector<Attribute>& attributes() const { return attributes_; }
-  void SynchronizeAttributes() const;
+  const AttributeList& attributes() const { return attributes_; }
+  void SynchronizeAttributes() const {
+    if (rare_data_ && rare_data_->style) SynchronizeAttributesSlow();
+  }
   const AtomicString& GetAttribute(const AtomicString& name) const;
   bool HasAttribute(const AtomicString& name) const;
   void SetAttribute(Isolate* isolate, const AtomicString& name,
                     const AtomicString& value);
   void RemoveAttribute(Isolate* isolate, const AtomicString& name);
-  // Parser fast path: no reactions, no mutation records.
-  void ParserSetAttribute(const AtomicString& name, const AtomicString& value);
+  // Parser/clone fast path: adds without reactions or mutation records,
+  // ignoring duplicate attribute names (first attribute wins per HTML).
+  void ParserAddAttribute(const AtomicString& name, const AtomicString& value);
   // Name normalisation for the non-NS attribute API on HTML elements.
   AtomicString NormalizeAttributeName(Isolate* isolate,
                                       Local<v8::String> name) const;
 
   const AtomicString& id() const { return id_; }
-  const std::vector<AtomicString>& class_names() const { return class_names_; }
-  bool HasClass(const AtomicString& name) const;
+  const ClassList& class_names() const { return class_names_; }
+  bool HasClass(const AtomicString& name) const {
+    for (const AtomicString& class_name : class_names_) {
+      if (class_name == name) return true;
+    }
+    return false;
+  }
 
   ElementRareData* rare_data() const { return rare_data_.Get(); }
   ElementRareData* EnsureRareData(Isolate* isolate);
+  // Marks a <style> element's cached stylesheet dirty and invalidates document
+  // styles if connected. Only direct <style> mutations are tracked (HTML treats
+  // <style> as raw text).
+  void MarkStyleSheetDirty() {
+    if (HasTag("style")) [[unlikely]] {
+      MarkStyleSheetDirtySlow();
+    }
+  }
   ShadowRoot* shadow_root() const {
     return rare_data_ ? rare_data_->shadow_root.Get() : nullptr;
   }
@@ -566,7 +595,7 @@ class Element : public ContainerNode {
 
   String InnerHTML() const;
   String OuterHTML() const;
-  void SetInnerHTML(Isolate* isolate, const String& html);
+  void SetInnerHTML(Isolate* isolate, std::string_view html);
 
   // Must be called when state that selectors can test changes without an
   // attribute changing (checkedness, focus, custom element state...).
@@ -588,6 +617,8 @@ class Element : public ContainerNode {
   void Click(Isolate* isolate);
 
  private:
+  void MarkStyleSheetDirtySlow();
+  void SynchronizeAttributesSlow() const;
   void AttributeChanged(Isolate* isolate, const AtomicString& name,
                         const AtomicString& old_value,
                         const AtomicString& new_value, bool from_parser);
@@ -596,8 +627,8 @@ class Element : public ContainerNode {
   Namespace ns_;
   AtomicString local_name_;
   AtomicString id_;
-  std::vector<Attribute> attributes_;
-  std::vector<AtomicString> class_names_;
+  AttributeList attributes_;
+  ClassList class_names_;
   Member<ElementRareData> rare_data_;
 };
 
@@ -637,12 +668,16 @@ class Document final : public ContainerNode {
   uint64_t tree_version() const { return tree_version_; }
   void IncrementTreeVersion() { ++tree_version_; }
   // Bumped on attribute, inline style and text changes. Together with the
-  // tree version it keys the geometry cache below.
+  // tree version it keys incremental layout passes.
   void InvalidateLayout() { ++style_version_; }
+  // Forces the next layout pass to drop all cached boxes and subtrees rather
+  // than reusing clean subtrees incrementally (e.g. on stylesheet changes).
+  void InvalidateFullLayout() { ++full_layout_version_; }
   uint64_t layout_key() const { return tree_version_ + style_version_; }
-  // Geometry computed by layout.cc for the current layout_key(): x, y,
-  // width, height per element.
-  // Caches owned by css.cc and layout.cc, valid for one layout_key().
+  uint64_t full_layout_version() const { return full_layout_version_; }
+  // Style and layout caches owned by css.cc and layout.cc. layout_data retains
+  // boxes and clean subtrees across layout_key() changes and clears completely
+  // only when full_layout_version() or StyleEpoch() changes.
   std::shared_ptr<void> style_data;
   std::shared_ptr<void> layout_data;
   Member<AdoptedStyleSheets> adopted_style_sheets;
@@ -663,6 +698,7 @@ class Document final : public ContainerNode {
   Member<Document> template_contents_owner_;
   uint64_t tree_version_ = 0;
   uint64_t style_version_ = 0;
+  uint64_t full_layout_version_ = 0;
   // Elements are connected while they are in the map, which keeps them alive.
   // Weak: connected elements are kept alive by the tree and leave the map
   // when they are disconnected.
@@ -879,12 +915,15 @@ void UpgradeElement(Isolate* isolate, Element* element,
 // InvalidateStyle covers |root| and everything below it, including shadow
 // trees.
 void InvalidateStyle(Node* root);
-void InvalidateStyleIfCached(Node* root);
 void DropCachedStyle(Node* node);
 void InvalidateAllStyles(Document* document);
 
+// Layout cache eviction, implemented in layout.cc.
+void DropCachedLayout(Node* node);
+
 // Adopts |root| and its shadow-including descendants into |document|,
-// dropping any cached styles they still had in their previous document.
+// dropping any cached styles and layout they still had in their previous
+// document.
 void AdoptSubtree(Node* root, Document* document);
 
 // Splits |text| on HTML whitespace and appends the tokens to |out|.

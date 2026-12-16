@@ -181,8 +181,8 @@ void LiftoffAssembler::PrepareTailCall(int num_callee_stack_params,
 
   // Set the new stack and frame pointer.
   AddS64(sp, fp, Operand(-stack_param_delta * kSystemPointerSize));
-  Pop(r0, fp);
-  mtlr(r0);
+  Pop(scratch, fp);
+  mtlr(scratch);
 }
 
 void LiftoffAssembler::AlignFrameSize() {}
@@ -2595,7 +2595,9 @@ void LiftoffAssembler::emit_inc_i32_at(Address address) {
 
 void LiftoffAssembler::emit_f64x2_splat(LiftoffRegister dst,
                                         LiftoffRegister src) {
-  F64x2Splat(dst.simd128(), src.fp(), r0);
+  UseScratchRegisterScope temps(this);
+  Register scratch = temps.Acquire();
+  F64x2Splat(dst.simd128(), src.fp(), scratch);
 }
 
 void LiftoffAssembler::emit_f32x4_splat(LiftoffRegister dst,
@@ -2628,8 +2630,10 @@ void LiftoffAssembler::emit_i8x16_splat(LiftoffRegister dst,
 void LiftoffAssembler::emit_f64x2_extract_lane(LiftoffRegister dst,
                                                LiftoffRegister lhs,
                                                uint8_t imm_lane_idx) {
+  UseScratchRegisterScope temps(this);
+  Register scratch = temps.Acquire();
   F64x2ExtractLane(dst.fp(), lhs.simd128(), imm_lane_idx, kScratchSimd128Reg,
-                   r0);
+                   scratch);
 }
 
 void LiftoffAssembler::emit_f32x4_extract_lane(LiftoffRegister dst,

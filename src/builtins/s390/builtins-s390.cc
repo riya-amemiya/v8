@@ -1088,6 +1088,11 @@ void Builtins::Generate_JSRunMicrotasksEntry(MacroAssembler* masm) {
                           Builtin::kRunMicrotasksTrampoline);
 }
 
+void Builtins::Generate_JSBuiltinEntry(MacroAssembler* masm) {
+  Generate_JSEntryVariant(masm, StackFrame::ENTRY,
+                          Builtin::kJSBuiltinEntryTrampoline);
+}
+
 static void Generate_JSEntryTrampolineHelper(MacroAssembler* masm,
                                              bool is_construct) {
   // Called from Generate_JS_Entry
@@ -1192,6 +1197,30 @@ void Builtins::Generate_RunMicrotasksTrampoline(MacroAssembler* masm) {
 
   __ mov(RunMicrotasksDescriptor::MicrotaskQueueRegister(), r3);
   __ TailCallBuiltin(Builtin::kRunMicrotasks);
+}
+
+void Builtins::Generate_JSBuiltinEntryTrampoline(MacroAssembler* masm) {
+  // C++ parameters passed by Invoke() in execution.cc (z/Linux ABI):
+  //   r2: root_register_value
+  //   r3: builtin_entry
+  //   r4: arg0
+  //   r5: arg1
+  //   r6: arg2
+  //   [fp + kPushedStackSpace + EntryFrameConstants::kBuiltinArg3Offset]:
+  //   arg3 (the 6th C++ parameter spills to the caller's stack)
+  // Setup the context (use the caller context from the isolate).
+  __ LoadU64(kContextRegister, __ AsMemOperand(IsolateFieldId::kContext));
+#ifdef DEBUG
+  __ mov(r0, Operand(Context::kNoContext));
+  __ StoreU64(r0, __ AsMemOperand(IsolateFieldId::kContext));
+#endif  // DEBUG
+  __ mov(ip, r3);
+  __ mov(r2, r4);
+  __ mov(r3, r5);
+  __ mov(r4, r6);
+  __ LoadU64(r5, MemOperand(fp, kPushedStackSpace +
+                                    EntryFrameConstants::kBuiltinArg3Offset));
+  __ Jump(ip);
 }
 
 static void LeaveInterpreterFrame(MacroAssembler* masm, Register scratch1,

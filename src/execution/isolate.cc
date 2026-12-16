@@ -1163,9 +1163,24 @@ class CallSiteBuilder {
   // Determines whether the given stack frame should be displayed in a stack
   // trace.
   bool IsVisibleInStackTrace(DirectHandle<JSFunction> function) {
+    PoisonIfOpaque(function);
     return ShouldIncludeFrame(function) && IsNotHidden(function) &&
            function->native_context()->HasSameSecurityTokenAs(
                isolate_->raw_native_context());
+  }
+
+  // Opaque scripts run in the embedder's native context, so security token
+  // checks do not hide their frames. Like strict mode frames, poison them and
+  // all deeper frames, even if the opaque frame itself is skipped (e.g. by
+  // Error.captureStackTrace), matching how legacy caller/arguments stop at
+  // opaque frames.
+  void PoisonIfOpaque(DirectHandle<JSFunction> function) {
+    if (encountered_strict_function_) return;
+    Tagged<Object> script = function->shared()->script();
+    if (IsScript(script) &&
+        Cast<Script>(script)->IsOpaqueAndNotSharedCrossOrigin()) {
+      encountered_strict_function_ = true;
+    }
   }
 
   // This mechanism excludes a number of uninteresting frames from the stack
@@ -1282,6 +1297,11 @@ class CallSiteBuilder {
   const Handle<Object> caller_;
   bool skip_next_frame_;
   bool skipped_prev_frame_ = false;
+  // Set once a frame was visited whose function and receiver (and those of all
+  // deeper frames) must not be exposed via CallSite.getFunction()/getThis():
+  // a strict mode or API function, or a function from an opaque script.
+  // TODO(ishell): rename to poison_deeper_frames_ since it's no longer
+  // strict-mode specific.
   bool encountered_strict_function_ = false;
   Handle<FixedArray> elements_;
 };
@@ -1572,7 +1592,9 @@ void CaptureAsyncStackTrace(Isolate* isolate, CallSiteBuilder* builder) {
 template <typename Visitor>
 void VisitStack(Isolate* isolate, Visitor* visitor,
                 StackTrace::StackTraceOptions options = StackTrace::kDetailed,
-                AllowAllocation allow_allocation = AllowAllocation{true}) {
+                AllowAllocation allow_allocation = AllowAllocation{true},
+                CommonFrame::CheckConstructCall check_construct_call =
+                    CommonFrame::CheckConstructCall{false}) {
   DisallowJavascriptExecution no_js(isolate);
   for (StackFrameIterator it(isolate); !it.done(); it.Advance()) {
     StackFrame* frame = it.frame();
@@ -1597,8 +1619,8 @@ void VisitStack(Isolate* isolate, Visitor* visitor,
       {
         // A standard frame may include many summarized frames (due to
         // inlining).
-        FrameSummaries summaries =
-            CommonFrame::cast(frame)->Summarize(allow_allocation);
+        FrameSummaries summaries = CommonFrame::cast(frame)->Summarize(
+            allow_allocation, check_construct_call);
         for (auto& summary : base::Reversed(summaries.frames)) {
           // Skip frames from other origins when asked to do so.
           if (!(options & StackTrace::kExposeFramesAcrossSecurityOrigins) &&
@@ -1986,7 +2008,9 @@ DirectHandle<StackTraceInfo> Isolate::CaptureDetailedStackTrace(
   TRACE_EVENT_BEGIN(TRACE_DISABLED_BY_DEFAULT("v8.stack_trace"),
                     perfetto::StaticString(__func__), "maxFrameCount", limit);
   StackFrameBuilder builder(this, static_cast<uint32_t>(limit));
-  VisitStack(this, &builder, options);
+  // StackFrameInfo records whether each frame is a constructor call.
+  VisitStack(this, &builder, options, AllowAllocation{true},
+             CommonFrame::CheckConstructCall{true});
   auto frames = builder.Build();
   TRACE_EVENT_END(TRACE_DISABLED_BY_DEFAULT("v8.stack_trace"), "frameCount",
                   frames->length().value());
@@ -3176,8 +3200,7 @@ Tagged<Object> Isolate::UnwindAndFindHandler() {
         if (!is_catchable_by_wasm(exception)) break;
 
         WasmFrame* wasm_frame = static_cast<WasmFrame*>(frame);
-        wasm::WasmCode* wasm_code =
-            wasm::GetWasmCodeManager()->LookupCode(this, frame->pc());
+        wasm::WasmCode* wasm_code = wasm_frame->wasm_code();
         int offset = wasm_frame->LookupExceptionHandlerInTable();
         if (offset < 0) break;
         // Compute the stack pointer from the frame pointer. This ensures that
@@ -3298,8 +3321,12 @@ Tagged<Object> Isolate::UnwindAndFindHandler() {
         // position of the exception handler. The special builtin below will
         // take care of continuing to dispatch at that position. Also restore
         // the correct context for the handler from the interpreter register.
-        Tagged<Context> context =
-            Cast<Context>(js_frame->ReadInterpreterRegister(context_reg));
+        Tagged<Object> raw_context =
+            js_frame->ReadInterpreterRegister(context_reg);
+        // The context slot of a StandardFrame shares its offset with the frame
+        // type marker of a TypedFrame, so it must never contain a Smi marker.
+        SBXCHECK(IsHeapObject(raw_context));
+        Tagged<Context> context = Cast<Context>(raw_context);
         DCHECK(IsContext(context));
 
         if (frame->is_baseline()) {

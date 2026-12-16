@@ -19625,7 +19625,7 @@ TEST_F(ApiTest, RegExp) {
     ExpectTrue("ex instanceof SyntaxError");
   }
 
-  // RegExp::Exec / RegExp::ExecV2.
+  // RegExp::Exec.
   {
     v8::Local<v8::RegExp> regexp =
         v8::RegExp::New(context.local(), v8_str("a.c"), {}).ToLocalChecked();
@@ -19635,15 +19635,6 @@ TEST_F(ApiTest, RegExp) {
     v8::Local<v8::Value> result1 =
         regexp->Exec(context.local(), v8_str("abd")).ToLocalChecked();
     CHECK(result1->IsNull());
-
-    START_ALLOW_USE_DEPRECATED();
-    v8::Local<v8::Value> deprecated_result0 =
-        regexp->ExecV2(context.local(), v8_str("abc")).ToLocalChecked();
-    CHECK(deprecated_result0->IsArray());
-    v8::Local<v8::Value> deprecated_result1 =
-        regexp->ExecV2(context.local(), v8_str("abd")).ToLocalChecked();
-    CHECK(deprecated_result1->IsNull());
-    END_ALLOW_USE_DEPRECATED();
   }
 }
 
@@ -28880,6 +28871,47 @@ TEST_F(ApiTest, GetJSEntryStubs) {
                ->code(i::Builtin::kJSRunMicrotasksEntry)
                ->instruction_start(),
            reinterpret_cast<i::Address>(microtask_stub.code.start));
+
+  v8::JSEntryStub builtin_stub = entry_stubs.js_builtin_entry_stub;
+  CHECK_EQ(i_isolate->builtins()
+               ->code(i::Builtin::kJSBuiltinEntry)
+               ->instruction_start(),
+           reinterpret_cast<i::Address>(builtin_stub.code.start));
+}
+
+TEST_F(ApiTest, JSBuiltinEntryCallBuiltin) {
+  LocalContext env;
+  v8::Isolate* isolate = env.isolate();
+  i::Isolate* i_isolate = reinterpret_cast<i::Isolate*>(isolate);
+  v8::HandleScope scope(isolate);
+
+  // Tamper with Promise.prototype.then to verify v8::Promise::Then does not
+  // dispatch through mutable JS globals/prototypes.
+  CompileRun(
+      "Promise.prototype.then = () => { throw new Error('tampered'); };");
+
+  Local<v8::Promise::Resolver> resolver =
+      v8::Promise::Resolver::New(env.local()).ToLocalChecked();
+  Local<v8::Function> on_fulfilled =
+      CompileRun("(v => { globalThis.promise_res = v + 1; })")
+          .As<v8::Function>();
+  CHECK(!resolver->GetPromise()->Then(env.local(), on_fulfilled).IsEmpty());
+  CHECK(resolver->Resolve(env.local(), v8_num(41)).FromJust());
+  isolate->PerformMicrotaskCheckpoint();
+  CHECK(CompileRun("globalThis.promise_res")->StrictEquals(v8_num(42)));
+
+  // Calling from inside a non-native block/with context preserves caller
+  // context and runs the builtin with NativeContext.
+  {
+    i::SaveContext save(i_isolate);
+    i::DirectHandle<i::Context> inner =
+        i_isolate->factory()->NewBuiltinContext(i_isolate->native_context(), 4);
+    i_isolate->set_context(*inner);
+    Local<v8::Promise::Resolver> resolver2 =
+        v8::Promise::Resolver::New(env.local()).ToLocalChecked();
+    CHECK(!resolver2->GetPromise()->Then(env.local(), on_fulfilled).IsEmpty());
+    CHECK_EQ(i_isolate->context(), *inner);
+  }
 }
 
 TEST_F(ApiTest, MicrotaskContextShouldBeNativeContext) {

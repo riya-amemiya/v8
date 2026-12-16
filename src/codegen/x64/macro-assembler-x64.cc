@@ -3094,6 +3094,7 @@ void MacroAssembler::Cmp(Operand dst, Tagged<Smi> src) {
 
 void MacroAssembler::ClobberDecompressedSmiBits(Register src) {
 #ifdef V8_COMPRESS_POINTERS
+  if (!v8_flags.slow_debug_code) return;
   ASM_CODE_COMMENT(this);
   static constexpr unsigned int clobber_mask = 0x515151;
   static constexpr int rot_to_unused =
@@ -4944,6 +4945,11 @@ void MacroAssembler::Prologue() {
   pushq(rbp);  // Caller's frame pointer.
   movq(rbp, rsp);
   AssertFpAligned();
+#ifdef V8_ENABLE_SANDBOX
+  // Ensure the pushed context has the cage base bits set so an uncaged Smi
+  // cannot forge a StackFrame::Type marker at kContextOffset.
+  orq(kContextRegister, kPtrComprCageBaseRegister);
+#endif                                    // V8_ENABLE_SANDBOX
   Push(kContextRegister);                 // Callee's context.
   Push(kJSFunctionRegister);              // Callee's JS function.
   Push(kJavaScriptCallArgCountRegister);  // Actual argument count.

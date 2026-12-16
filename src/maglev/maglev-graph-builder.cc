@@ -30,7 +30,6 @@
 #include "src/compiler-dispatcher/optimizing-compile-dispatcher.h"
 #include "src/compiler/access-info.h"
 #include "src/compiler/bytecode-liveness-map.h"
-#include "src/compiler/common-utils.h"
 #include "src/compiler/compilation-dependencies.h"
 #include "src/compiler/feedback-source.h"
 #include "src/compiler/frame-states.h"
@@ -1048,10 +1047,6 @@ DeoptFrame* MaglevGraphBuilder::AddInlinedArgumentsToDeoptFrame(
     deopt_frame = zone()->New<InlinedArgumentsDeoptFrame>(
         *unit, BytecodeOffset(iterator_.current_offset()), closure, args,
         deopt_frame);
-    AddDeoptUse(closure);
-    for (ValueNode* arg : deopt_frame->as_inlined_arguments().arguments()) {
-      AddDeoptUse(arg);
-    }
   }
   return deopt_frame;
 }
@@ -1089,8 +1084,6 @@ DeoptFrame* MaglevGraphBuilder::RecursivelyWrapDeoptFrameWithContinuations(
     return zone()->New<DeoptFrame>(frame);
   }
 
-  AddDeoptUseToScopeData(parent_scope->data());
-
   return zone()->New<DeoptFrame>(parent_scope->data(),
                                  RecursivelyWrapDeoptFrameWithContinuations(
                                      frame, parent_scope->parent()));
@@ -1108,14 +1101,8 @@ DeoptFrame* MaglevGraphBuilder::GetLatestCheckpointedFrame() {
         GetClosure(), BytecodeOffset(iterator_.current_offset()),
         GetCurrentSourcePosition(), GetCallerDeoptFrame());
 
-    latest_checkpointed_frame_->as_interpreted().frame_state()->ForEachValue(
-        *compilation_unit_,
-        [&](ValueNode* node, interpreter::Register) { AddDeoptUse(node); });
-    AddDeoptUse(latest_checkpointed_frame_->as_interpreted().closure());
-
     EagerDeoptFrameScope* deopt_scope = reducer_.current_eager_deopt_scope();
     if (deopt_scope != nullptr) {
-      AddDeoptUseToScopeData(deopt_scope->data());
       latest_checkpointed_frame_ = zone()->New<DeoptFrame>(
           deopt_scope->data(),
           RecursivelyWrapDeoptFrameWithContinuations(
@@ -1146,28 +1133,6 @@ MaglevGraphBuilder::GetDeoptFrameForLazyDeopt(bool can_throw) {
                            interpreter::Register::virtual_accumulator(), 1);
   }
   return std::make_tuple(top_frame, result_location, result_size);
-}
-
-void MaglevGraphBuilder::AddDeoptUseToScopeData(
-    const DeoptFrame::FrameData& data) {
-  switch (data.tag()) {
-    case DeoptFrame::FrameType::kInterpretedFrame:
-    case DeoptFrame::FrameType::kInlinedArgumentsFrame:
-      // These frames are never created as deopt scope.
-      UNREACHABLE();
-    case DeoptFrame::FrameType::kConstructInvokeStubFrame:
-      AddDeoptUse(
-          data.get<DeoptFrame::ConstructInvokeStubFrameData>().receiver);
-      AddDeoptUse(data.get<DeoptFrame::ConstructInvokeStubFrameData>().context);
-      break;
-    case DeoptFrame::FrameType::kBuiltinContinuationFrame:
-      AddDeoptUse(data.get<DeoptFrame::BuiltinContinuationFrameData>().context);
-      for (ValueNode* node :
-           data.get<DeoptFrame::BuiltinContinuationFrameData>().parameters) {
-        AddDeoptUse(node);
-      }
-      break;
-  }
 }
 
 DeoptFrame* MaglevGraphBuilder::GetDeoptFrameForLazyDeoptHelper(
@@ -1224,17 +1189,18 @@ DeoptFrame* MaglevGraphBuilder::GetDeoptFrameForLazyDeoptHelper(
                                                   current_interpreter_frame_),
         GetClosure(), BytecodeOffset(iterator_.current_offset()),
         GetCurrentSourcePosition(), GetCallerDeoptFrame());
-    ret->frame_state()->ForEachValue(
-        *compilation_unit_, [this](ValueNode* node, interpreter::Register reg) {
-          // Receiver and closure values have to be materialized, even if
-          // they don't otherwise escape.
-          if (reg == interpreter::Register::receiver()) {
-            AddMaterializedDeoptUse(node);
-          } else {
-            AddDeoptUse(node);
-          }
-        });
-    AddMaterializedDeoptUse(ret->closure());
+    // Receiver and closure values have to be materialized, even if they don't
+    // otherwise escape.
+    if (Allocation* alloc =
+            current_interpreter_frame_.get(interpreter::Register::receiver())
+                ->UnwrapAliases()
+                ->TryCast<Allocation>()) {
+      alloc->ForceEscaping();
+    }
+    if (Allocation* alloc =
+            ret->closure()->UnwrapAliases()->TryCast<Allocation>()) {
+      alloc->ForceEscaping();
+    }
     return ret;
   }
 
@@ -1242,8 +1208,6 @@ DeoptFrame* MaglevGraphBuilder::GetDeoptFrameForLazyDeoptHelper(
   // the accumulator
   DCHECK(interpreter::Bytecodes::WritesOrClobbersAccumulator(
       iterator_.current_bytecode()));
-
-  AddDeoptUseToScopeData(scope->data());
 
   // Mark the accumulator dead in parent frames since we know that the
   // continuation will write it.
@@ -1261,7 +1225,7 @@ InterpretedDeoptFrame* MaglevGraphBuilder::GetDeoptFrameForEntryStackCheck() {
   DCHECK(!is_inline());
 
   // Neither closure nor receiver should be an Allocation at the entry
-  // stack check. See AddMaterializedDeoptUse for context.
+  // stack check.
   DCHECK(!GetClosure()->Is<Allocation>());
   DCHECK(!current_interpreter_frame_.get(interpreter::Register::receiver())
               ->Is<Allocation>());
@@ -1275,10 +1239,6 @@ InterpretedDeoptFrame* MaglevGraphBuilder::GetDeoptFrameForEntryStackCheck() {
       GetClosure(), BytecodeOffset(bailout_for_entrypoint()),
       GetCurrentSourcePosition(), nullptr);
 
-  entry_stack_check_frame_->frame_state()->ForEachValue(
-      *compilation_unit_,
-      [&](ValueNode* node, interpreter::Register) { AddDeoptUse(node); });
-  AddDeoptUse(entry_stack_check_frame_->closure());
   return entry_stack_check_frame_;
 }
 
@@ -1345,7 +1305,9 @@ ValueNode* MaglevGraphBuilder::GetUint8ClampedForToNumber(ValueNode* value) {
       // corner cases.
       return AddNewNodeNoInputConversion<CheckedNumberOrOddballToUint8Clamped>(
           {AddNewNodeNoInputConversion<IntPtrToNumber>({value})});
-    case ValueRepresentation::kTagged: {
+    case ValueRepresentation::kAnyTagged:
+    case ValueRepresentation::kTaggedSigned:
+    case ValueRepresentation::kTaggedPointer: {
       if (SmiConstant* constant = value->TryCast<SmiConstant>()) {
         return GetInt32Constant(ClampToUint8(constant->value().value()));
       }
@@ -2055,36 +2017,10 @@ MaybeReduceResult MaglevGraphBuilder::TryBuildStringConcat(ValueNode* left,
 
 ReduceResult MaglevGraphBuilder::BuildStringConcat(ValueNode* left,
                                                    ValueNode* right) {
-  if (RootConstant* root_constant = left->TryCast<RootConstant>()) {
-    if (root_constant->index() == RootIndex::kempty_string) {
-      RETURN_IF_ABORT(BuildCheckString(right));
-      SetAccumulator(right);
-      return ReduceResult::Done();
-    }
-  }
-  if (RootConstant* root_constant = right->TryCast<RootConstant>()) {
-    if (root_constant->index() == RootIndex::kempty_string) {
-      RETURN_IF_ABORT(BuildCheckString(left));
-      SetAccumulator(left);
-      return ReduceResult::Done();
-    }
-  }
-  auto left_cst = TryGetStringConstant(left);
-  auto right_cst = TryGetStringConstant(right);
-  Handle<String> left_string;
-  Handle<String> right_string;
-  if (left_cst.ToHandle(&left_string) && right_cst.ToHandle(&right_string)) {
-    Handle<String> concatenated;
-    if (compiler::utils::ConcatenateStrings(left_string, right_string, broker())
-            .ToHandle(&concatenated)) {
-      ValueNode* string_node = graph()->GetConstant(MakeRefAssumeMemoryFence(
-          broker(), broker()->CanonicalPersistentHandle(concatenated)));
-      SetAccumulator(string_node);
-      return ReduceResult::Done();
-    }
-  }
   RETURN_IF_ABORT(BuildCheckString(left));
   RETURN_IF_ABORT(BuildCheckString(right));
+  PROCESS_AND_RETURN_IF_DONE(reducer_.TryFoldStringConcat(left, right),
+                             SetAccumulator);
   PROCESS_AND_RETURN_IF_DONE(TryBuildNewConsString(left, right),
                              SetAccumulator);
   return SetAccumulator(AddNewNode<StringConcat>({left, right}));
@@ -2355,10 +2291,7 @@ MaybeReduceResult MaglevGraphBuilder::TryReduceCompareEqualAgainstConstant() {
       return ReduceResult::Done();
   }
 
-  if (left->properties().value_representation() !=
-          ValueRepresentation::kTagged ||
-      right->properties().value_representation() !=
-          ValueRepresentation::kTagged) {
+  if (!left->is_tagged() || !right->is_tagged()) {
     SetAccumulator(GetBooleanConstant(false));
     return ReduceResult::Done();
   }
@@ -3743,7 +3676,7 @@ ReduceResult MaglevGraphBuilder::BuildCheckHeapObject(ValueNode* object) {
     return reducer_.EmitUnconditionalDeopt(DeoptimizeReason::kSmi);
   }
 
-  if (object->value_representation() != ValueRepresentation::kTagged) {
+  if (!object->is_tagged()) {
     // Tagging {object} could produce an object whose static type is known to be
     // Smi. If this happens, we just want to emit an unconditional deopt, so we
     // just recursively call BuildCheckHeapObject and let the initial
@@ -3756,7 +3689,7 @@ ReduceResult MaglevGraphBuilder::BuildCheckHeapObject(ValueNode* object) {
     GET_VALUE_OR_ABORT(tagged_object, GetTaggedValue(object));
     return BuildCheckHeapObject(tagged_object);
   }
-  DCHECK_EQ(object->value_representation(), ValueRepresentation::kTagged);
+  DCHECK(object->is_tagged());
 
   RETURN_IF_DONE(reducer_.EnsureType(object, NodeType::kAnyHeapObject,
                                      DeoptimizeReason::kSmi));
@@ -4068,10 +4001,6 @@ ReduceResult MaglevGraphBuilder::BuildStoreFixedDoubleArrayElement(
     }
     value = AddNewNodeNoInputConversion<UnsafeHoleyFloat64ToFloat64>({value});
   }
-  if (value->MayBeHoleOrUndefinedNan()) {
-    GET_VALUE_OR_ABORT(value, AddNewNode<Float64ToSilencedFloat64>({value}));
-  }
-  CHECK(!value->MayBeHoleOrUndefinedNan());
   return AddNewNode<StoreFixedDoubleArrayElement>({elements, index, value});
 }
 
@@ -4543,6 +4472,7 @@ MaybeReduceResult MaglevGraphBuilder::TryBuildLoadConstantDictionaryProperty(
     ValueNode* lookup_start_object, ValueNode* receiver, ValueNode* load_source,
     compiler::NameRef name, const compiler::PropertyAccessInfo& access_info) {
   DCHECK(access_info.IsDictionaryDataField());
+  if (!v8_flags.dict_property_const_folding) return MaybeReduceResult::Fail();
   compiler::OptionalJSObjectRef constant_holder = access_info.holder();
   if (!constant_holder.has_value() && receiver == lookup_start_object) {
     if (auto c = TryGetConstant<JSObject>(lookup_start_object)) {
@@ -4990,7 +4920,9 @@ ReduceResult MaglevGraphBuilder::GetUint32ElementIndex(ValueNode* object) {
   // GetInt32ElementIndex, making this an Int32 Phi use.
 
   switch (object->properties().value_representation()) {
-    case ValueRepresentation::kTagged: {
+    case ValueRepresentation::kAnyTagged:
+    case ValueRepresentation::kTaggedSigned:
+    case ValueRepresentation::kTaggedPointer: {
       // TODO(victorgomes): Consider creating a CheckedObjectToUnsignedIndex.
       if (SmiConstant* constant = object->TryCast<SmiConstant>()) {
         int32_t value = constant->value().value();
@@ -11111,7 +11043,9 @@ MaybeReduceResult MaglevGraphBuilder::TryReduceNumberParseInt(
     case ValueRepresentation::kInt32:
     case ValueRepresentation::kIntPtr:
       return arg;
-    case ValueRepresentation::kTagged:
+    case ValueRepresentation::kAnyTagged:
+    case ValueRepresentation::kTaggedSigned:
+    case ValueRepresentation::kTaggedPointer:
       switch (CheckTypes(arg, {NodeType::kSmi})) {
         case NodeType::kNone:
           return reducer_.BuildAbort(AbortReason::kUnreachable);
@@ -13490,9 +13424,6 @@ MaybeReduceResult MaglevGraphBuilder::TryReduceConstructArrayConstructor(
       }
       DCHECK(NodeTypeIs(GetType(v), NodeType::kNumber));
       GET_VALUE_OR_ABORT(v, GetFloat64(v));
-      if (v->MayBeHoleOrUndefinedNan()) {
-        GET_VALUE_OR_ABORT(v, AddNewNode<Float64ToSilencedFloat64>({v}));
-      }
     }
   }
 
@@ -13966,7 +13897,9 @@ ReduceResult MaglevGraphBuilder::BuildToNumberOrToNumeric(
       return SetAccumulator(AddNewNode<UnsafeHoleyFloat64ToFloat64>({value}));
     }
 
-    case ValueRepresentation::kTagged:
+    case ValueRepresentation::kAnyTagged:
+    case ValueRepresentation::kTaggedSigned:
+    case ValueRepresentation::kTaggedPointer:
       // We'll insert the required checks depending on the feedback.
       break;
     case ValueRepresentation::kRawPtr:
@@ -15706,7 +15639,9 @@ MaglevGraphBuilder::BranchResult MaglevGraphBuilder::BuildBranchIfToBooleanTrue(
     case ValueRepresentation::kIntPtr:
       return reducer_.BuildBranchIfIntPtrToBooleanTrue(builder, node);
 
-    case ValueRepresentation::kTagged:
+    case ValueRepresentation::kAnyTagged:
+    case ValueRepresentation::kTaggedSigned:
+    case ValueRepresentation::kTaggedPointer:
       break;
     case ValueRepresentation::kRawPtr:
     case ValueRepresentation::kNone:
@@ -17969,22 +17904,6 @@ std::optional<Float64> MaglevGraphBuilder::TryGetFloat64Constant(
   return reducer_.TryGetFloat64Constant(value, assumed_input_type);
 }
 
-MaybeHandle<String> MaglevGraphBuilder::TryGetStringConstant(ValueNode* value) {
-  if (HeapConstant* constant = value->TryCast<HeapConstant>()) {
-    if (constant->object().IsString() &&
-        constant->object().AsString().IsContentAccessible()) {
-      return handle(Cast<String>(*constant->object().object()),
-                    local_isolate());
-    }
-  } else if (RootConstant* root = value->TryCast<RootConstant>()) {
-    Handle<Object> handle = local_isolate_->root_handle(root->index());
-    if (IsString(*handle)) {
-      return Cast<String>(handle);
-    }
-  }
-  return {};
-}
-
 template <Builtin kBuiltin>
 ReduceResult MaglevGraphBuilder::BuildCallBuiltinWithTaggedInputs(
     std::initializer_list<ValueNode*> inputs) {
@@ -18272,19 +18191,6 @@ ReduceResult MaglevGraphBuilder::BuildLoadMap(ValueNode* object) {
                               NodeType::kAnyHeapObject);
 }
 
-
-void MaglevGraphBuilder::AddDeoptUse(ValueNode* node) {
-  if (node == nullptr) return;
-  node->AddDeoptUse();
-}
-
-void MaglevGraphBuilder::AddMaterializedDeoptUse(ValueNode* node) {
-  if (node == nullptr) return;
-  AddDeoptUse(node);
-  if (Allocation* alloc = node->UnwrapAliases()->TryCast<Allocation>()) {
-    alloc->ForceEscaping();
-  }
-}
 
 void MaglevGraphBuilder::CalculatePredecessorCounts() {
   // Add 1 after the end of the bytecode so we can always write to the offset
