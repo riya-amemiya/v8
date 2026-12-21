@@ -3185,6 +3185,15 @@ void Simulator::TraceMemWrDouble(sreg_t addr, double value) {
 }
 // RISCV Memory Read/Write functions
 
+void Simulator::ReportBadMemoryAccess(bool is_write, sreg_t addr,
+                                      Instruction* instr) {
+  PrintF("Memory %s bad address: 0x%08" REGIx_FORMAT " , pc=0x%08" PRIxPTR
+         " \n",
+         is_write ? "write to" : "read from", addr,
+         reinterpret_cast<intptr_t>(instr));
+  DieOrDebug();
+}
+
 bool Simulator::ProbeMemory(uintptr_t address, uintptr_t access_size) {
 #if V8_ENABLE_WEBASSEMBLY && V8_TRAP_HANDLER_SUPPORTED
   DCHECK_GT(access_size, 0);
@@ -3207,12 +3216,9 @@ bool Simulator::ProbeMemory(uintptr_t address, uintptr_t access_size) {
 template <typename T>
 T Simulator::ReadMem(sreg_t addr, Instruction* instr) {
   CheckMemoryAccess(addr, get_register(sp));
-  if (addr >= 0 && addr < 0x400) {
+  if (V8_UNLIKELY(addr >= 0 && addr < 0x400)) {
     // This has to be a nullptr-dereference, drop into debugger.
-    PrintF("Memory read from bad address: 0x%08" REGIx_FORMAT
-           " , pc=0x%08" PRIxPTR " \n",
-           addr, reinterpret_cast<intptr_t>(instr));
-    DieOrDebug();
+    ReportBadMemoryAccess(false, addr, instr);
   }
 #if !defined(V8_COMPRESS_POINTERS) && defined(RISCV_HAS_NO_UNALIGNED)
   // check for natural alignment
@@ -3230,12 +3236,9 @@ T Simulator::ReadMem(sreg_t addr, Instruction* instr) {
 template <typename T>
 void Simulator::WriteMem(sreg_t addr, T value, Instruction* instr) {
   CheckMemoryAccess(addr, get_register(sp));
-  if (addr >= 0 && addr < 0x400) {
+  if (V8_UNLIKELY(addr >= 0 && addr < 0x400)) {
     // This has to be a nullptr-dereference, drop into debugger.
-    PrintF("Memory write to bad address: 0x%08" REGIx_FORMAT
-           " , pc=0x%08" PRIxPTR " \n",
-           addr, reinterpret_cast<intptr_t>(instr));
-    DieOrDebug();
+    ReportBadMemoryAccess(true, addr, instr);
   }
 #if !defined(V8_COMPRESS_POINTERS) && defined(RISCV_HAS_NO_UNALIGNED)
   // check for natural alignment
@@ -3256,12 +3259,9 @@ void Simulator::WriteMem(sreg_t addr, T value, Instruction* instr) {
 
 template <>
 void Simulator::WriteMem(sreg_t addr, Float32 value, Instruction* instr) {
-  if (addr >= 0 && addr < 0x400) {
+  if (V8_UNLIKELY(addr >= 0 && addr < 0x400)) {
     // This has to be a nullptr-dereference, drop into debugger.
-    PrintF("Memory write to bad address: 0x%08" REGIx_FORMAT
-           " , pc=0x%08" PRIxPTR " \n",
-           addr, reinterpret_cast<intptr_t>(instr));
-    DieOrDebug();
+    ReportBadMemoryAccess(true, addr, instr);
   }
 #if !defined(V8_COMPRESS_POINTERS) && defined(RISCV_HAS_NO_UNALIGNED)
   // check for natural alignment
@@ -3278,12 +3278,9 @@ void Simulator::WriteMem(sreg_t addr, Float32 value, Instruction* instr) {
 
 template <>
 void Simulator::WriteMem(sreg_t addr, Float64 value, Instruction* instr) {
-  if (addr >= 0 && addr < 0x400) {
+  if (V8_UNLIKELY(addr >= 0 && addr < 0x400)) {
     // This has to be a nullptr-dereference, drop into debugger.
-    PrintF("Memory write to bad address: 0x%08" REGIx_FORMAT
-           " , pc=0x%08" PRIxPTR " \n",
-           addr, reinterpret_cast<intptr_t>(instr));
-    DieOrDebug();
+    ReportBadMemoryAccess(true, addr, instr);
   }
 #if !defined(V8_COMPRESS_POINTERS) && defined(RISCV_HAS_NO_UNALIGNED)
   // check for natural alignment
@@ -3945,7 +3942,7 @@ void Simulator::SignalException(Exception e) {
 }
 
 // RISCV Instruction Decode Routine
-void Simulator::DecodeRVRType() {
+V8_INLINE void Simulator::DecodeRVRType() {
   switch (instr_.InstructionBits() & kRTypeMask) {
     case RO_ADD: {
       set_rd(sext_xlen(rs1() + rs2()));
@@ -5973,7 +5970,7 @@ Builtin Simulator::LookUp(Address pc) {
   return Builtin::kNoBuiltinId;
 }
 
-void Simulator::DecodeRVIType() {
+V8_INLINE void Simulator::DecodeRVIType() {
   switch (instr_.InstructionBits() & kITypeMask) {
     case RO_JALR: {
       set_rd(get_pc() + kInstrSize);
@@ -6459,7 +6456,7 @@ void Simulator::DecodeRVIType() {
   }
 }
 
-void Simulator::DecodeRVSType() {
+V8_INLINE void Simulator::DecodeRVSType() {
   switch (instr_.InstructionBits() & kSTypeMask) {
     case RO_SB:
       if (!ProbeMemory(rs1() + s_imm12(), sizeof(int8_t))) return;
@@ -6516,7 +6513,7 @@ void Simulator::DecodeRVSType() {
   }
 }
 
-void Simulator::DecodeRVBType() {
+V8_INLINE void Simulator::DecodeRVBType() {
   switch (instr_.InstructionBits() & kBTypeMask) {
     case RO_BEQ:
       if (rs1() == rs2()) {
@@ -6558,7 +6555,7 @@ void Simulator::DecodeRVBType() {
       UNSUPPORTED();
   }
 }
-void Simulator::DecodeRVUType() {
+V8_INLINE void Simulator::DecodeRVUType() {
   // U Type doesn't have additoinal mask
   switch (instr_.BaseOpcodeFieldRaw()) {
     case LUI:
@@ -6571,7 +6568,7 @@ void Simulator::DecodeRVUType() {
       UNSUPPORTED();
   }
 }
-void Simulator::DecodeRVJType() {
+V8_INLINE void Simulator::DecodeRVJType() {
   // J Type doesn't have additional mask
   switch (instr_.BaseOpcodeValue()) {
     case JAL: {
@@ -6584,7 +6581,7 @@ void Simulator::DecodeRVJType() {
       UNSUPPORTED();
   }
 }
-void Simulator::DecodeCRType() {
+V8_INLINE void Simulator::DecodeCRType() {
   switch (instr_.RvcFunct4Value()) {
     case 0b1000:
       if (instr_.RvcRs1Value() != 0 && instr_.RvcRs2Value() == 0) {  // c.jr
@@ -6615,7 +6612,7 @@ void Simulator::DecodeCRType() {
   }
 }
 
-void Simulator::DecodeCAType() {
+V8_INLINE void Simulator::DecodeCAType() {
   switch (instr_.InstructionBits() & kCATypeMask) {
     case RO_C_SUB:
       set_rvc_rs1s(sext_xlen(rvc_rs1s() - rvc_rs2s()));
@@ -6645,7 +6642,7 @@ void Simulator::DecodeCAType() {
   }
 }
 
-void Simulator::DecodeCIType() {
+V8_INLINE void Simulator::DecodeCIType() {
   switch (instr_.RvcOpcode()) {
     case RO_C_NOP_ADDI:
       if (instr_.RvcRdValue() == 0)  // c.nop
@@ -6726,7 +6723,7 @@ void Simulator::DecodeCIType() {
   }
 }
 
-void Simulator::DecodeCIWType() {
+V8_INLINE void Simulator::DecodeCIWType() {
   switch (instr_.RvcOpcode()) {
     case RO_C_ADDI4SPN: {
       set_rvc_rs2s(get_register(sp) + rvc_imm8_addi4spn());
@@ -6737,7 +6734,7 @@ void Simulator::DecodeCIWType() {
   }
 }
 
-void Simulator::DecodeCSSType() {
+V8_INLINE void Simulator::DecodeCSSType() {
   switch (instr_.RvcOpcode()) {
     case RO_C_FSDSP: {
       sreg_t addr = get_register(sp) + rvc_imm6_sdsp();
@@ -6774,7 +6771,7 @@ void Simulator::DecodeCSSType() {
   }
 }
 
-void Simulator::DecodeCLType() {
+V8_INLINE void Simulator::DecodeCLType() {
   switch (instr_.RvcOpcode()) {
     case RO_C_LW: {
       sreg_t addr = rvc_rs1s() + rvc_imm5_w();
@@ -6843,7 +6840,7 @@ void Simulator::DecodeCLType() {
   }
 }
 
-void Simulator::DecodeCSType() {
+V8_INLINE void Simulator::DecodeCSType() {
   switch (instr_.RvcOpcode()) {
     case RO_C_SW: {
       sreg_t addr = rvc_rs1s() + rvc_imm5_w();
@@ -6892,7 +6889,7 @@ void Simulator::DecodeCSType() {
   }
 }
 
-void Simulator::DecodeCJType() {
+V8_INLINE void Simulator::DecodeCJType() {
   switch (instr_.RvcOpcode()) {
     case RO_C_J: {
       set_pc(get_pc() + instr_.RvcImm11CJValue());
@@ -6903,7 +6900,7 @@ void Simulator::DecodeCJType() {
   }
 }
 
-void Simulator::DecodeCBType() {
+V8_INLINE void Simulator::DecodeCBType() {
   switch (instr_.RvcOpcode()) {
     case RO_C_BNEZ:
       if (rvc_rs1() != 0) {
@@ -10043,17 +10040,22 @@ void Simulator::DoSwitchStackLimit(Instruction* instr) {
 
 void Simulator::CheckMemoryAccess(uintptr_t address, uintptr_t stack) {
 #ifdef V8_COMPRESS_POINTERS
-  if ((address >= stack_limit_) && (address < stack)) {
-    PrintF("ACCESS BELOW STACK POINTER:\n");
-    PrintF("  sp is here:          0x%016" PRIx64 "\n",
-           static_cast<uint64_t>(stack));
-    PrintF("  access was here:     0x%016" PRIx64 "\n",
-           static_cast<uint64_t>(address));
-    PrintF("  stack limit is here: 0x%016" PRIx64 "\n",
-           static_cast<uint64_t>(stack_limit_));
-    FATAL("ACCESS BELOW STACK POINTER");
+  if (V8_UNLIKELY((address >= stack_limit_) && (address < stack))) {
+    ReportAccessBelowStackPointer(address, stack);
   }
 #endif
+}
+
+void Simulator::ReportAccessBelowStackPointer(uintptr_t address,
+                                              uintptr_t stack) {
+  PrintF("ACCESS BELOW STACK POINTER:\n");
+  PrintF("  sp is here:          0x%016" PRIx64 "\n",
+         static_cast<uint64_t>(stack));
+  PrintF("  access was here:     0x%016" PRIx64 "\n",
+         static_cast<uint64_t>(address));
+  PrintF("  stack limit is here: 0x%016" PRIx64 "\n",
+         static_cast<uint64_t>(stack_limit_));
+  FATAL("ACCESS BELOW STACK POINTER");
 }
 
 }  // namespace internal

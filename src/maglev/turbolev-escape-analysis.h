@@ -125,8 +125,9 @@ struct EscapeAnalysisData {
 
   // Number of predecessor snapshots that were merged to create the current
   // snapshot. This is the predecessor count of the current block, except when
-  // visiting a loop header for the 1st time, where the backedge predecessor
-  // hasn't been visited yet and thus has no snapshot.
+  // visiting a loop header for the 1st time (where the backedge predecessor
+  // hasn't been visited yet and thus has no snapshot), or for a loop header
+  // without a forward predecessor (where the backedge snapshot is skipped).
   int merged_predecessor_count = 0;
 
   ZoneAbslFlatHashMap<NodeBase*, Snapshot> snapshots;
@@ -199,6 +200,9 @@ struct EscapeAnalysisData {
     return ResolveBase(input.node(), predecessor_index);
   }
   ValueNode* ResolveBase(ValueNode* node, int predecessor_index = -1);
+
+  bool IsIncompatibleLoad(const ValueNode* node, const Allocation* alloc,
+                          ValueNode* replacement) const;
 
   ValueNode* ResolveLoadBase(Input base_input, int offset, ValueNode* fallback,
                              int predecessor_index = -1) {

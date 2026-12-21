@@ -85,7 +85,9 @@ class ProfileGenerator {
                      : feedback_it->second.tierup_priority;
       DCHECK_LE(0, prio);
       // The remaining budget can exceed the initial budget for Liftoff
-      // activations that outlived the publication of top-tier code.
+      // activations that outlived the publication of top-tier code, or when
+      // queue backpressure resets the tiering budget to a larger value in
+      // TriggerTierUp.
       uint32_t remaining_budget =
           tiering_budget_array_[defined_index].load(std::memory_order_relaxed);
 
@@ -130,14 +132,13 @@ void DeserializeTypeFeedback(Decoder& decoder, const WasmModule* module) {
         int call_count = decoder.consume_i32v("call count");
         feedback = CallSiteFeedback{called_function_index, call_count};
       } else {  // polymorphic
-        auto* polymorphic = new CallSiteFeedback::PolymorphicCase[num_cases];
-        for (int i = 0; i < num_cases; ++i) {
-          polymorphic[i].function_index =
-              decoder.consume_i32v("function index");
-          polymorphic[i].absolute_call_frequency =
-              decoder.consume_i32v("call count");
+        auto polymorphic = base::UniqueArray<
+            CallSiteFeedback::PolymorphicCase>::NewForOverwrite(num_cases);
+        for (CallSiteFeedback::PolymorphicCase& entry : polymorphic) {
+          entry.function_index = decoder.consume_i32v("function index");
+          entry.absolute_call_frequency = decoder.consume_i32v("call count");
         }
-        feedback = CallSiteFeedback{polymorphic, num_cases};
+        feedback = CallSiteFeedback{std::move(polymorphic)};
       }
     }
     // Deserialize {call_targets}.

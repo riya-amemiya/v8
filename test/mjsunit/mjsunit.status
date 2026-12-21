@@ -485,7 +485,6 @@
   'regress/regress-1049982-1': [SKIP],
   'regress/regress-1049982-2': [SKIP],
   # Maglev doesn't support fast API calls.
-  'compiler/fast-api-annotations': [SKIP],
   'compiler/fast-api-attributes': [SKIP],
   'compiler/fast-api-calls': [SKIP],
   'compiler/fast-api-calls-8args': [SKIP],
@@ -904,6 +903,8 @@
   'sandbox/regress-558640961': [SKIP],
   'sandbox/wasm-inlining-sigcheck': [SKIP],
   'sandbox/wasm-signature-verification': [SKIP],
+  'sandbox/wasm-signature-verification-turbofan': [SKIP],
+  'sandbox/wasm-tail-call-signature-verification': [SKIP],
   'sandbox/wasm-table-import': [SKIP],
   'sandbox/wasm-table-sigcheck': [SKIP],
 
@@ -969,6 +970,7 @@
   'regress/wasm/regress-377620832': ['--drumbrake-exnref'],
   'regress/wasm/regress-410295354': ['--drumbrake-exnref'],
   'regress/wasm/regress-563427048': ['--drumbrake-exnref'],
+  'regress/wasm/regress-593731968-exnref': ['--drumbrake-exnref'],
   'wasm/exnref*': ['--drumbrake-exnref'],
   'wasm/gc-casts-exnref': ['--drumbrake-exnref'],
   'wasm/js-wrapper-typechecks': ['--drumbrake-exnref'],
@@ -1062,6 +1064,7 @@
   'regress/wasm/regress-493521637': [SKIP],
   'regress/wasm/regress-557846268': [SKIP],
   'regress/wasm/regress-586579761': [SKIP],
+  'regress/wasm/regress-587463515': [SKIP],
   'regress/wasm/regress-wasmfx-unreachable-resume': [SKIP],
   'sandbox/regress/regress-513487394': [SKIP],
   'sandbox/regress/regress-513487394-switch': [SKIP],
@@ -2185,6 +2188,7 @@
   'sandbox/regress/regress-575053489': [SKIP],
   'sandbox/regress/regress-585341230': [SKIP],
   'sandbox/regress/regress-594607650': [SKIP],
+  'turbolev/escape-analysis-regress-596087343': [SKIP],
   'turboshaft/regress-539984773': [SKIP],
   'turboshaft/regress-587014652': [SKIP],
 
@@ -2324,9 +2328,6 @@
   # BUG(chromium:1394659) Skipped until issue is fixed to reduce noise on alerts.
   'wasm/log-code-after-post-message': [SKIP],
   'regress/regress-1394663': [SKIP],
-
-  # Skipped because it has contradictory flags.
-  'compiler/regress-crbug-1399490': [SKIP],
 
   # BUG(v8:13470) Skipped until we have a solution.
   'compiler/js-create-arguments': [SKIP],
@@ -2929,14 +2930,6 @@
 }],  # variant == stress_concurrent_allocation
 
 ##############################################################################
-['variant == maglev', {
-  # TODO(v8:7700): These tests assume that optimization always succeed.
-  # Change this when maglev support all bytecodes.
-  'interrupt-budget-override': [SKIP],
-  'never-optimize': [SKIP],
-}],  # variant == maglev
-
-##############################################################################
 ['variant != default', {
   # BUG(https://crbug.com/420932895): Very slow in many configurations.
   'random-bit-correlations': [SKIP],
@@ -3166,7 +3159,6 @@
 ['arch != x64 and arch != arm64 and arch != loong64 and arch != mips64 and arch != riscv64', {
   # Tests that include types only supported on x64/arm64.
   'compiler/fast-api-sequences-x64': [SKIP],
-  'compiler/fast-api-annotations': [SKIP],
   'regress/regress-505551322': [SKIP],
   'regress/regress-508672637': [SKIP],
   'regress/regress-fast-api-uint64-negative': [SKIP],

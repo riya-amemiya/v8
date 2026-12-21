@@ -4,6 +4,7 @@
 
 #include "src/maglev/maglev-loop-peeler.h"
 
+#include "src/base/iterator.h"
 #include "src/base/logging.h"
 #include "src/maglev/maglev-deopt-frame-visitor.h"
 #include "src/maglev/maglev-graph-labeller.h"
@@ -82,7 +83,8 @@ bool DeoptInfoHasValue(const DeoptInfoT* info, Predicate&& pred) {
 void RewireAllocationVirtualObjectPhis(Allocation* alloc,
                                        const PhiMap& replacements) {
   alloc->object()->ForEachSlot([&](ValueNode*& slot, const vobj::Field&) {
-    if (Phi* phi = slot->UnwrapAliases()->TryCast<Phi>()) {
+    slot = slot->UnwrapAliases();
+    if (Phi* phi = slot->TryCast<Phi>()) {
       auto it = replacements.find(phi);
       if (it != replacements.end()) {
         slot = it->second;
@@ -102,6 +104,8 @@ void RewireAllocationVirtualObjectPhis(Allocation* alloc,
 // so the rewire covers all four DeoptFrame::FrameType variants.
 template <typename DeoptInfoT>
 void RewireDeoptFramePhiRefs(DeoptInfoT* info, const PhiMap& replacements) {
+  // ForEachInput also unwraps aliases and conversions in place, so callers rely
+  // on this walk even when `replacements` is empty.
   info->ForEachInput([&](ValueNode*& slot) {
     Phi* phi = slot->TryCast<Phi>();
     if (phi == nullptr) return;
@@ -111,17 +115,19 @@ void RewireDeoptFramePhiRefs(DeoptInfoT* info, const PhiMap& replacements) {
   });
 }
 
-// Rewrites a node's input references that match the replacements map.
+// Unwraps aliases and rewrites a node's inputs that match the replacements map.
 void RewireNodeInputs(NodeBase* node, const PhiMap& replacements) {
   for (int i = 0; i < node->input_count(); ++i) {
     ValueNode* in = node->input(i).node();
     if (in == nullptr) continue;
+    in = in->UnwrapAliases();
     if (Phi* in_phi = in->TryCast<Phi>()) {
       auto it = replacements.find(in_phi);
       if (it != replacements.end()) {
-        node->change_input(i, it->second);
+        in = it->second;
       }
     }
+    node->change_input(i, in);
   }
 }
 
@@ -1056,7 +1062,8 @@ void MaglevLoopPeeler::RewireLoopConnections(PeelContext& ctx) {
 // loop peeling) to use LCSSA, which would avoid downstream uses of loop phis
 // and body values and eliminate this in-place Identity/KNA rewiring.
 void MaglevLoopPeeler::RewireDownstreamPhiRefs(PeelContext& ctx) {
-  if (ctx.header_phi_to_pem_phi.empty()) return;
+  // Still run when there are no header phis so downstream uses are unwrapped
+  // past intermediate in-body aliases.
 
   struct PhiRewire {
     Phi* old_phi;
@@ -1103,44 +1110,38 @@ void MaglevLoopPeeler::RewireDownstreamPhiRefs(PeelContext& ctx) {
       ->backedge_known_node_aspects()
       ->RemapLoopHeaderPhis(replacements);
 
-  // Rewrite all references inside the loop body blocks from the old header
-  // phis to their loop phis in a single walk. Body blocks are never dead:
-  // CloneBodySubgraph and CloneLoopBodyControl already clone every body block
-  // unconditionally, so a dead one would have broken earlier.
-  for (BasicBlock* block : ctx.loop.body) {
-    DCHECK(!block->is_dead());
+  // Walk backward to the loop header so downstream blocks (and enclosing-loop
+  // header phis, reached via downstream JumpLoop targets) are unwrapped and
+  // rewired to the PEM phis before the loop body walk rewrites in-body aliases
+  // and conversions to loop_phi. Other blocks earlier in RPO than the loop
+  // header cannot reference old header phis or in-body aliases.
+  for (BasicBlock* block : base::Reversed(graph_->blocks())) {
+    const bool in_body = ctx.loop.body_set.contains(block);
+    DCHECK_IMPLIES(in_body, !block->is_dead());
+    if (block->is_dead()) continue;
+    const PhiMap& map = in_body ? replacements : ctx.header_phi_to_pem_phi;
     block->ForEachNodeAndControl([&](NodeBase* n) {
-      RewireNodeInputs(n, replacements);
+      RewireNodeInputs(n, map);
       if (Allocation* alloc = n->TryCast<Allocation>()) {
-        RewireAllocationVirtualObjectPhis(alloc, replacements);
+        RewireAllocationVirtualObjectPhis(alloc, map);
       }
       if (n->properties().has_eager_deopt_info()) {
-        RewireDeoptFramePhiRefs(n->eager_deopt_info(), replacements);
+        RewireDeoptFramePhiRefs(n->eager_deopt_info(), map);
       }
       if (n->properties().can_lazy_deopt()) {
-        RewireDeoptFramePhiRefs(n->lazy_deopt_info(), replacements);
+        RewireDeoptFramePhiRefs(n->lazy_deopt_info(), map);
       }
     });
-  }
-
-  // Downstream deopt frames reference the old header phi (soon an Identity to
-  // the PEM phi). Later passes can't move deopt-frame uses off an Identity, so
-  // point them straight at the PEM phi to keep it live.
-  for (BasicBlock* block : graph_->blocks()) {
-    if (block->is_dead() || ctx.loop.body_set.contains(block)) continue;
-    block->ForEachNodeAndControl([&](NodeBase* n) {
-      if (Allocation* alloc = n->TryCast<Allocation>()) {
-        RewireAllocationVirtualObjectPhis(alloc, ctx.header_phi_to_pem_phi);
+    if (!in_body) {
+      if (JumpLoop* jump_loop = block->control_node()->TryCast<JumpLoop>();
+          jump_loop != nullptr && jump_loop->target()->has_phi()) {
+        DCHECK_NE(jump_loop->target(), ctx.loop.header());
+        for (Phi* phi : *jump_loop->target()->phis()) {
+          RewireNodeInputs(phi, map);
+        }
       }
-      if (n->properties().has_eager_deopt_info()) {
-        RewireDeoptFramePhiRefs(n->eager_deopt_info(),
-                                ctx.header_phi_to_pem_phi);
-      }
-      if (n->properties().can_lazy_deopt()) {
-        RewireDeoptFramePhiRefs(n->lazy_deopt_info(),
-                                ctx.header_phi_to_pem_phi);
-      }
-    });
+    }
+    if (block == ctx.loop.header()) break;
   }
 
   // Every header phi is being replaced, so drop them all at once rather than

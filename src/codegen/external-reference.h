@@ -12,7 +12,6 @@
 namespace v8 {
 
 class ApiFunction;
-class CFunctionInfo;
 
 namespace internal {
 
@@ -98,8 +97,6 @@ enum class IsolateFieldId : uint8_t;
   V(address_of_track_array_buffer_views_flag,                                  \
     "v8_flags.track_array_buffer_view")                                        \
   V(address_of_uint32_bias, "uint32_bias")                                     \
-  V(allocate_and_initialize_young_external_pointer_table_entry,                \
-    "AllocateAndInitializeYoungExternalPointerTableEntry")                     \
   V(baseline_pc_for_next_executed_bytecode,                                    \
     "BaselinePCForNextExecutedBytecode")                                       \
   V(bytecode_size_table_address, "Bytecodes::bytecode_size_table_address")     \
@@ -146,6 +143,8 @@ enum class IsolateFieldId : uint8_t;
   V(ieee754_sinh_function, "base::ieee754::sinh")                              \
   V(ieee754_tan_function, "base::ieee754::tan")                                \
   V(ieee754_tanh_function, "base::ieee754::tanh")                              \
+  V(initialize_fast_api_external_object_value,                                 \
+    "InitializeFastApiExternalObjectValue")                                    \
   V(insert_remembered_set_function, "Heap::InsertIntoRememberedSetFromCode")   \
   V(invalidate_prototype_chains_function,                                      \
     "JSObject::InvalidatePrototypeChains()")                                   \
@@ -235,7 +234,6 @@ enum class IsolateFieldId : uint8_t;
   IF_WASM(V, wasm_return_jspi_stack, "wasm_return_jspi_stack")                 \
   IF_WASM(V, wasm_return_wasmfx_stack, "wasm_return_wasmfx_stack")             \
   IF_WASM(V, wasm_retire_stack, "wasm_retire_stack")                           \
-  IF_WASM(V, wasmfx_set_wasm_code, "wasmfx_set_wasm_code")                     \
   IF_WASM(V, wasm_cont_bind, "wasm_cont_bind")                                 \
   IF_WASM(V, wasm_switch_to_the_central_stack,                                 \
           "wasm::switch_to_the_central_stack")                                 \
@@ -593,15 +591,6 @@ class ExternalReference {
   static ExternalReference Create(StatsCounter* counter);
   static V8_EXPORT_PRIVATE ExternalReference Create(ApiFunction* ptr,
                                                     Type type);
-  // The following version is used by JSCallReducer in the compiler
-  // to create a reference for a fast API call, with one or more
-  // overloads. In simulator builds, it additionally "registers"
-  // the overloads with the simulator to ensure it maintains a
-  // mapping of callable Address'es to a function signature, encoding
-  // GP and FP arguments.
-  static V8_EXPORT_PRIVATE ExternalReference
-  Create(Isolate* isolate, ApiFunction* ptr, Type type, Address* c_functions,
-         const CFunctionInfo* const* c_signatures, unsigned num_functions);
   static ExternalReference Create(const Runtime::Function* f);
   static V8_EXPORT_PRIVATE ExternalReference Create(Runtime::FunctionId id);
   static ExternalReference Create(IsolateFieldId id, Isolate* isolate);

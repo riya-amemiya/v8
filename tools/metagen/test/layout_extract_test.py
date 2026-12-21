@@ -132,9 +132,7 @@ class HeapObject {
 }  // namespace v8
 """
 
-_PARSE_OPTIONS = (
-    cindex.TranslationUnit.PARSE_DETAILED_PROCESSING_RECORD
-    | cindex.TranslationUnit.PARSE_SKIP_FUNCTION_BODIES)
+_PARSE_OPTIONS = cindex.TranslationUnit.PARSE_SKIP_FUNCTION_BODIES
 
 _INDEX = cindex.Index.create()
 
@@ -634,6 +632,18 @@ class BaseChainTest(unittest.TestCase):
     self.assertEqual(arr.base_size, 8)
     self.assertEqual(arr.fields, ())
     self.assertIsNotNone(arr.tail)
+
+  def test_templates_outside_v8_are_not_indexed(self):
+    parsed = parse_cpp(
+        self._ARRAY_BASE,
+        prelude=_PRELUDE + """
+      namespace other {
+      template <typename T>
+      class TaggedArrayBase {};
+      }  // namespace other
+    """)
+    (template,) = parsed.templates_idx["TaggedArrayBase"]
+    self.assertEqual(template.semantic_parent.spelling, "internal")
 
   def test_member_in_template_base(self):
     layouts = extract_layouts(self._ARRAY_BASE + """

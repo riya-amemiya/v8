@@ -900,15 +900,7 @@ void MaglevPhiRepresentationSelector::UntagBackedgePhiInput(
   // untagging).
   DCHECK(phi->merge_state()->is_loop_with_peeled_iteration());
   DCHECK(phi->is_backedge_offset(input_index));
-
-  if (input_phi == phi) {
-    // The backedge is the phi itself, which means that it's already been
-    // untagged. Nothing to do.
-    DCHECK(!input_phi->is_tagged());
-    DCHECK_EQ(input_phi->value_representation(), repr);
-    return;
-  }
-
+  DCHECK_NE(input_phi, phi);
   DCHECK(input_phi->is_tagged());
 
   BasicBlock* backedge = phi->predecessor_at(input_index);
@@ -1035,7 +1027,6 @@ void MaglevPhiRepresentationSelector::ConvertTaggedPhiTo(
   DCHECK(repr == ValueRepresentation::kInt32 ||
          repr == ValueRepresentation::kFloat64 ||
          repr == ValueRepresentation::kHoleyFloat64);
-  phi->change_representation(repr);
 
   for (int input_index = 0; input_index < phi->input_count(); input_index++) {
     ValueNode* input = phi->input(input_index).node();
@@ -1083,8 +1074,7 @@ void MaglevPhiRepresentationSelector::ConvertTaggedPhiTo(
         break;
       case UntaggingKind::kSelfBackedge:
         // Nothing to do.
-        DCHECK_EQ(input->value_representation(), repr);
-        DCHECK(input->Is<Phi>());
+        DCHECK_EQ(input, phi);
         DCHECK(phi->is_backedge_offset(input_index));
         break;
       case UntaggingKind::kSpeculativePhiBackedge:
@@ -1103,6 +1093,9 @@ void MaglevPhiRepresentationSelector::ConvertTaggedPhiTo(
         UNREACHABLE();
     }
   }
+  // Keep {phi} tagged while untagging its inputs so GetStaticType() stays
+  // consistent with ProcessPhi (e.g. for a single-input Phi wrapping {phi}).
+  phi->change_representation(repr);
 #ifdef DEBUG
   eager_deopt_frame_ = nullptr;
 #endif  // DEBUG
@@ -1347,14 +1340,16 @@ ProcessResult MaglevPhiRepresentationSelector::UpdateNodePhiInput(
 
   if (GetRetaggingKindForPhi(phi) == RetaggingKind::kHeapNumber) {
     // The retagging rule is that Phis whose type cannot be Smi are always
-    // retagged to HeapNumber, and every other Phi is retagged to Number with
-    // CanonicalizeSmi=true. So, if we somehow end up with a Phi with non-smi
-    // type flowing into a CheckSmi, the CheckSmi **must** fail, even if the
-    // value of the Phi is representable on a Smi. This should only happen if
-    // non-eager optimizations earlier lead to a type-any value initially
-    // flowing into the CheckSmi but then subsequent optimizations revealed that
-    // the input had non-Smi type but didn't replace the CheckSmi by an
-    // unconditional deopt.
+    // retagged to HeapNumber (Int32ToHeapNumber / Float64ToHeapNumber / ...),
+    // and every other Phi is retagged via a canonicalizing conversion
+    // (Int32ToNumber / Float64ToTagged / ...).
+    // So, if we somehow end up with a Phi with non-smi type flowing into a
+    // CheckSmi, the CheckSmi **must** fail, even if the value of the Phi is
+    // representable on a Smi. This should only happen if non-eager
+    // optimizations earlier lead to a type-any value initially flowing into
+    // the CheckSmi but then subsequent optimizations revealed that the input
+    // had non-Smi type but didn't replace the CheckSmi by an unconditional
+    // deopt.
     return EmitUnconditionalDeopt(node, DeoptimizeReason::kNotASmi);
   }
 
@@ -1685,24 +1680,6 @@ ProcessResult MaglevPhiRepresentationSelector::UpdateNodePhiInput(
   return ProcessResult::kContinue;
 }
 
-namespace {
-NumberConversionMode ModeForRetaggingKind(
-    MaglevPhiRepresentationSelector::RetaggingKind kind) {
-  switch (kind) {
-    case MaglevPhiRepresentationSelector::RetaggingKind::kSmi:
-      // If the RetaggingKind is kSmi, we should use a conversion that always
-      // forces Smis rather than relying on one that could potentially
-      // introduce a HeapNumber (like all of the conversions that have a
-      // NumberConversionMode do).
-      UNREACHABLE();
-    case MaglevPhiRepresentationSelector::RetaggingKind::kHeapNumber:
-      return NumberConversionMode::kForceHeapNumber;
-    case MaglevPhiRepresentationSelector::RetaggingKind::kAnyNumber:
-      return NumberConversionMode::kCanonicalizeSmi;
-  }
-}
-}  // namespace
-
 MaglevPhiRepresentationSelector::RetaggingKind
 MaglevPhiRepresentationSelector::GetRetaggingKindForPhi(Phi* phi) {
   NodeType static_type = phi->type();
@@ -1753,11 +1730,11 @@ ValueNode* MaglevPhiRepresentationSelector::EnsurePhiTagged(
   //   b. Or, we've seen either a CheckSmi or a CheckedSmiUntag earlier, which
   //      we'll have converted to CheckInt32IsSmi or CheckedSmiSizedInt32,
   //      which means that once again we're guaranteed that our Phi is in Smi
-  //      range, and we'll call Int32ToNumber with kCanonicalizeSmi, which is
+  //      range, and we'll emit Int32ToNumber (canonicalizing to Smi), which is
   //      guaranteed to produce a Smi (note that an optimization would be to
   //      use UnsafeSmiTagInt32 in that case as well, but that's future work).
-  //      Note that for this case we're guaranteed that {force_heap_number}
-  //      will be false: if a node's type didn't contain Smi, then the graph
+  //      Note that for this case we're guaranteed that {kind} will not be
+  //      kHeapNumber: if a node's type didn't contain Smi, then the graph
   //      builder would have emitted an unconditional deopt rather than a Smi
   //      check.
   //
@@ -1765,8 +1742,9 @@ ValueNode* MaglevPhiRepresentationSelector::EnsurePhiTagged(
   //    point:
   //
   //   a. Either the Phi had HeapNum/HeapObj inputs (if it got untagged it means
-  //      HeapNumber rather than HeapObject). {force_heap_number} below will be
-  //      true, and we'll pass kForceHeapNumber to all conversions.
+  //      HeapNumber rather than HeapObject). {kind} below will be kHeapNumber,
+  //      and we'll emit Int32ToHeapNumber / Float64ToHeapNumber /
+  //      HoleyFloat64ToHeapNumberOrUndefined conversions.
   //
   //   b. Or, we've seen a CheckHeapObject earlier, except that we don't have
   //      any special rule for "UpdateNodePhiInput(CheckHeapObject" which means
@@ -1787,7 +1765,7 @@ ValueNode* MaglevPhiRepresentationSelector::EnsurePhiTagged(
   //
   // 3. Or, the graph builder didn't care about Sminess/HeapObjectness of this
   //    Phi, and so we can retag the phi however we want here. If possible,
-  //    we'll use kCanonicalizeSmi in that case.
+  //    we'll use the Smi-canonicalizing conversions in that case.
 
   RetaggingKind kind = GetRetaggingKindForPhi(phi);
 
@@ -1795,32 +1773,54 @@ ValueNode* MaglevPhiRepresentationSelector::EnsurePhiTagged(
   ValueNode* tagged = nullptr;
   switch (phi->value_representation()) {
     case ValueRepresentation::kFloat64: {
-      if (kind == RetaggingKind::kSmi) {
-        tagged =
-            AddNewNodeNoInputConversion<UnsafeSmiTagFloat64>(block, pos, {phi});
-      } else {
-        tagged = AddNewNodeNoInputConversion<Float64ToTagged>(
-            block, pos, {phi}, ModeForRetaggingKind(kind));
+      switch (kind) {
+        case RetaggingKind::kSmi:
+          tagged = AddNewNodeNoInputConversion<UnsafeSmiTagFloat64>(block, pos,
+                                                                    {phi});
+          break;
+        case RetaggingKind::kHeapNumber:
+          tagged = AddNewNodeNoInputConversion<Float64ToHeapNumber>(block, pos,
+                                                                    {phi});
+          break;
+        case RetaggingKind::kAnyNumber:
+          tagged =
+              AddNewNodeNoInputConversion<Float64ToTagged>(block, pos, {phi});
+          break;
       }
       break;
     }
     case ValueRepresentation::kHoleyFloat64: {
-      if (kind == RetaggingKind::kSmi) {
-        tagged = AddNewNodeNoInputConversion<UnsafeSmiTagHoleyFloat64>(
-            block, pos, {phi});
-      } else {
-        tagged = AddNewNodeNoInputConversion<HoleyFloat64ToTagged>(
-            block, pos, {phi}, ModeForRetaggingKind(kind));
+      switch (kind) {
+        case RetaggingKind::kSmi:
+          tagged = AddNewNodeNoInputConversion<UnsafeSmiTagHoleyFloat64>(
+              block, pos, {phi});
+          break;
+        case RetaggingKind::kHeapNumber:
+          tagged =
+              AddNewNodeNoInputConversion<HoleyFloat64ToHeapNumberOrUndefined>(
+                  block, pos, {phi});
+          break;
+        case RetaggingKind::kAnyNumber:
+          tagged = AddNewNodeNoInputConversion<HoleyFloat64ToTagged>(block, pos,
+                                                                     {phi});
+          break;
       }
       break;
     }
     case ValueRepresentation::kInt32:
-      if (kind == RetaggingKind::kSmi) {
-        tagged =
-            AddNewNodeNoInputConversion<UnsafeSmiTagInt32>(block, pos, {phi});
-      } else {
-        tagged = AddNewNodeNoInputConversion<Int32ToNumber>(
-            block, pos, {phi}, ModeForRetaggingKind(kind));
+      switch (kind) {
+        case RetaggingKind::kSmi:
+          tagged =
+              AddNewNodeNoInputConversion<UnsafeSmiTagInt32>(block, pos, {phi});
+          break;
+        case RetaggingKind::kHeapNumber:
+          tagged =
+              AddNewNodeNoInputConversion<Int32ToHeapNumber>(block, pos, {phi});
+          break;
+        case RetaggingKind::kAnyNumber:
+          tagged =
+              AddNewNodeNoInputConversion<Int32ToNumber>(block, pos, {phi});
+          break;
       }
       break;
     case ValueRepresentation::kAnyTagged:

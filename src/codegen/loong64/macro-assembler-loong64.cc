@@ -6,6 +6,7 @@
 
 #if V8_TARGET_ARCH_LOONG64
 
+#include <cstdint>
 #include <optional>
 
 #include "src/base/bits.h"
@@ -258,6 +259,17 @@ void MacroAssembler::PreCheckSkippedWriteBarrier(Register object,
   DCHECK(!AreAliased(object, scratch));
   DCHECK(!AreAliased(value, scratch));
 
+#if CONTIGUOUS_COMPRESSED_READ_ONLY_SPACE_BOOL
+  // The value may already be decompressed. Ignore the cage base.
+  And(scratch, value, Operand(kContiguousReadOnlySpaceMask));
+  Branch(ok, eq, scratch, Operand(zero_reg));
+#else   // !CONTIGUOUS_COMPRESSED_READ_ONLY_SPACE_BOOL
+  // Write barrier can also be removed if value is in read-only space.
+  CheckPageFlag(value, MemoryChunk::kIsInReadOnlyHeapMask, ne, ok);
+#endif  // !CONTIGUOUS_COMPRESSED_READ_ONLY_SPACE_BOOL
+
+  Label check_in_young;
+
   // The most common case: Static write barrier elimination is allowed on the
   // last young allocation.
   {
@@ -266,15 +278,8 @@ void MacroAssembler::PreCheckSkippedWriteBarrier(Register object,
     Sub_d(scratch, object, kHeapObjectTag);
     Ld_d(scratch1, MemOperand(kRootRegister,
                               IsolateData::last_young_allocation_offset()));
-    Branch(ok, Condition::kEqual, scratch, Operand(scratch1));
+    Branch(&check_in_young, Condition::kEqual, scratch, Operand(scratch1));
   }
-
-#if CONTIGUOUS_COMPRESSED_READ_ONLY_SPACE_BOOL
-  JumpIfUnsignedLessThan(value, kContiguousReadOnlyReservationSize, ok);
-#else   // !CONTIGUOUS_COMPRESSED_READ_ONLY_SPACE_BOOL
-  // Write barier can also be removed if value is in read-only space.
-  CheckPageFlag(value, MemoryChunk::kIsInReadOnlyHeapMask, ne, ok);
-#endif  // !CONTIGUOUS_COMPRESSED_READ_ONLY_SPACE_BOOL
 
   Label not_ok;
 
@@ -300,8 +305,16 @@ void MacroAssembler::PreCheckSkippedWriteBarrier(Register object,
     // Check (object address+1) < LAB top.
     Ld_d(scratch, MemOperand(kRootRegister,
                              IsolateData::new_allocation_info_top_offset()));
-    Branch(ok, Condition::kUnsignedLessThan, object, Operand(scratch));
+    Branch(&not_ok, Condition::kUnsignedGreaterThanEqual, object,
+           Operand(scratch));
   }
+
+  // Only skip the C++ check if the host is actually on a young-generation page
+  // (when young allocations are routed to old space, last_young_allocation_ or
+  // the new-space LAB may refer to a non-young page and must be checked in
+  // C++).
+  bind(&check_in_young);
+  CheckPageFlag(object, MemoryChunk::kIsInYoungGenerationMask, ne, ok);
 
   // Slow path: Potentially check more cases in C++.
   bind(&not_ok);
@@ -1808,6 +1821,21 @@ void MacroAssembler::Vld(VRegister vd, const MemOperand& vj, int* trap_pc) {
 
 void MacroAssembler::Vmove(VRegister dst, VRegister src) {
   if (dst != src) vaddi_bu(dst, src, 0);
+}
+
+void MacroAssembler::Vmove(VRegister dst, const int64_t (&vals)[2]) {
+  if (const std::optional<int16_t> imm13 = EncodeVldiImmediate(vals)) {
+    vldi(dst, *imm13);
+    return;
+  }
+  UseScratchRegisterScope temps(this);
+  Register scratch = temps.Acquire();
+  li(scratch, Operand(vals[0]));
+  vreplgr2vr_d(dst, scratch);
+  if (vals[0] != vals[1]) {
+    li(scratch, Operand(vals[1]));
+    vinsgr2vr_d(dst, scratch, 1);
+  }
 }
 
 void MacroAssembler::AdjustBaseAndOffsetVldrepl(
@@ -4634,6 +4662,8 @@ Operand MacroAssembler::ClearedValue() const {
   return Operand(static_cast<int32_t>(i::kClearedWeakValue.ptr()));
 }
 
+// Must preserve s2: InvokeFunctionCode loads the code entry point into it
+// before calling this.
 void MacroAssembler::InvokePrologue(Register expected_parameter_count,
                                     Register actual_parameter_count,
                                     InvokeType type) {
@@ -4794,19 +4824,29 @@ void MacroAssembler::InvokeFunctionCode(
     LoadRoot(a3, RootIndex::kUndefinedValue);
   }
 
-  Register scratch = s1;
-  if (argument_adaption_mode == ArgumentAdaptionMode::kAdapt) {
-    Register expected_parameter_count = a2;
-    LoadParameterCountFromJSDispatchTable(expected_parameter_count,
-                                          dispatch_handle, scratch);
-    InvokePrologue(expected_parameter_count, actual_parameter_count, type);
-  }
-
   // We call indirectly through the code field in the function to
   // allow recompilation to take effect without changing any of the
   // call sites.
-  LoadEntrypointFromJSDispatchTable(kJavaScriptCallCodeStartRegister,
-                                    dispatch_handle, scratch);
+  Register scratch = s1;
+  if (argument_adaption_mode == ArgumentAdaptionMode::kAdapt) {
+    // InvokePrologue clobbers a2 but preserves s2.
+    Register expected_parameter_count = a2;
+    Register entrypoint = s2;
+    LoadEntrypointAndParameterCountFromJSDispatchTable(
+        entrypoint, expected_parameter_count, dispatch_handle, scratch);
+    InvokePrologue(expected_parameter_count, actual_parameter_count, type);
+    if (v8_flags.debug_code) {
+      Register reloaded_entrypoint = expected_parameter_count;
+      LoadEntrypointFromJSDispatchTable(reloaded_entrypoint, dispatch_handle,
+                                        scratch);
+      Check(eq, AbortReason::kWrongFunctionCodeStart, entrypoint,
+            Operand(reloaded_entrypoint));
+    }
+    mov(kJavaScriptCallCodeStartRegister, entrypoint);
+  } else {
+    LoadEntrypointFromJSDispatchTable(kJavaScriptCallCodeStartRegister,
+                                      dispatch_handle, scratch);
+  }
   Label done;
   switch (type) {
     case InvokeType::kCall:
@@ -5288,7 +5328,14 @@ void MacroAssembler::StubPrologue(StackFrame::Type type) {
   PushCommonFrame(scratch);
 }
 
-void MacroAssembler::Prologue() { PushStandardFrame(a1); }
+void MacroAssembler::Prologue() {
+#ifdef V8_ENABLE_SANDBOX
+  // Ensure the pushed context is inside the pointer compression cage so an
+  // uncaged Smi cannot forge a StackFrame::Type marker at kContextOffset.
+  DecompressTagged(kContextRegister, kContextRegister);
+#endif  // V8_ENABLE_SANDBOX
+  PushStandardFrame(a1);
+}
 
 void MacroAssembler::EnterFrame(StackFrame::Type type) {
   ASM_CODE_COMMENT(this);

@@ -2,6 +2,7 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
+#include <iterator>
 #include <optional>
 
 #include "src/base/bits.h"
@@ -322,8 +323,7 @@ RUNTIME_FUNCTION(Runtime_WasmThrow) {
   isolate->set_context(context);
   DirectHandle<WasmExceptionTag> tag(Cast<WasmExceptionTag>(args[0]), isolate);
   DirectHandle<FixedArray> values(Cast<FixedArray>(args[1]), isolate);
-  auto js_tag = Cast<WasmTagObject>(context->wasm_js_tag());
-  if (*tag == js_tag->tag()) {
+  if (*tag == ReadOnlyRoots(isolate).wasm_js_exception_tag()) {
     return isolate->Throw(values->get(0));
   } else {
     DirectHandle<WasmExceptionPackage> exception =
@@ -2971,11 +2971,11 @@ RUNTIME_FUNCTION(Runtime_WasmStringFromCodePoint) {
   };
   DirectHandle<SeqTwoByteString> result =
       (shared ? isolate->factory()->NewRawSharedTwoByteString(
-                    arraysize(char_buffer))
-              : isolate->factory()->NewRawTwoByteString(arraysize(char_buffer)))
+                    std::size(char_buffer))
+              : isolate->factory()->NewRawTwoByteString(std::size(char_buffer)))
           .ToHandleChecked();
   DisallowGarbageCollection no_gc;
-  CopyChars(result->GetChars(no_gc), char_buffer, arraysize(char_buffer));
+  CopyChars(result->GetChars(no_gc), char_buffer, std::size(char_buffer));
   return *result;
 }
 

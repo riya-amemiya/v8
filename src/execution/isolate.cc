@@ -419,10 +419,15 @@ void Isolate::SetEmbeddedBlob(const uint8_t* code, uint32_t code_size,
 
 void Isolate::ClearEmbeddedBlob() {
   CHECK(enable_embedded_blob_refcounting_);
-  CHECK_EQ(embedded_blob_code_, CurrentEmbeddedBlobCode());
-  CHECK_EQ(embedded_blob_code_, StickyEmbeddedBlobCode());
-  CHECK_EQ(embedded_blob_data_, CurrentEmbeddedBlobData());
-  CHECK_EQ(embedded_blob_data_, StickyEmbeddedBlobData());
+  if (!is_short_builtin_calls_enabled()) {
+    // When short builtin calls are enabled,
+    // MaybeRemapEmbeddedBuiltinsIntoCodeRange may point per-Isolate
+    // embedded_blob_{code,data}_ at CodeRange's copy.
+    CHECK_EQ(embedded_blob_code_, StickyEmbeddedBlobCode());
+    CHECK_EQ(embedded_blob_data_, StickyEmbeddedBlobData());
+  }
+  CHECK_EQ(CurrentEmbeddedBlobCode(), StickyEmbeddedBlobCode());
+  CHECK_EQ(CurrentEmbeddedBlobData(), StickyEmbeddedBlobData());
 
   embedded_blob_code_ = nullptr;
   embedded_blob_code_size_ = 0;
@@ -3011,6 +3016,9 @@ Tagged<Object> Isolate::UnwindAndFindHandler() {
         isolate_data_.set_active_stack(active_stack);
         isolate_data()->set_active_suspender(suspender);
       }
+      // Every Active stack (including after unwinding or unstarted
+      // resume_throw*) has no active effect handler slice.
+      DCHECK_NULL(active_stack->effect_handlers());
     }
     // The unwinder is running on the central stack. If the target frame is in a
     // secondary stack, update the central stack flags and the stack limit.
@@ -5936,6 +5944,9 @@ void Isolate::MaybeRemapEmbeddedBuiltinsIntoCodeRange() {
     return;
   }
   if (V8_ENABLE_NEAR_CODE_RANGE_BOOL &&
+      heap_.code_range_->embedded_blob_code_copy() == nullptr &&
+      !(V8_ENABLE_BUILTINS_RESHUFFLING_BOOL &&
+        v8_flags.random_reshuffle_builtins) &&
       GetShortBuiltinsCallRegion().contains(heap_.code_region())) {
     // The embedded builtins are within the pc-relative reach from the code
     // range, so there's no need to remap embedded builtins.
@@ -5949,6 +5960,9 @@ void Isolate::MaybeRemapEmbeddedBuiltinsIntoCodeRange() {
   embedded_blob_code_ = heap_.code_range_->RemapEmbeddedBuiltins(
       this, embedded_blob_code_, embedded_blob_code_size_);
   CHECK_NOT_NULL(embedded_blob_code_);
+  if (const uint8_t* data_copy = heap_.code_range_->embedded_blob_data_copy()) {
+    embedded_blob_data_ = data_copy;
+  }
   // The un-embedded code blob is already a part of the registered code range
   // so it's not necessary to register it again.
 }

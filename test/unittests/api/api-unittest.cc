@@ -101,6 +101,7 @@
 
 #if V8_ENABLE_WEBASSEMBLY
 #include "src/wasm/wasm-engine.h"
+#include "src/wasm/wasm-module-sourcemap.h"
 #include "test/common/wasm/test-signatures.h"
 #include "test/common/wasm/wasm-macro-gen.h"
 #include "test/unittests/wasm/wasm-runner.h"
@@ -14539,6 +14540,7 @@ static void wasm_event_handler(const v8::JitCodeEvent* event) {
     case v8::JitCodeEvent::CODE_ADDED: {
       if (FunctionNameIs("main-0-turbofan", event)) {
         saw_wasm_main = true;
+        CHECK_NULL(event->wasm_source_info);
         // Make sure main function has line info.
         auto* entry = jitcode_line_info->Lookup(
             event->code_start, i::ComputePointerHash(event->code_start));
@@ -14605,6 +14607,58 @@ TEST_F(ApiTest, WasmSetJitCodeEventHandler) {
   jitcode_line_info = nullptr;
   instruction_stream_map = nullptr;
 }
+
+#ifdef V8_ENABLE_TURBOFAN
+TEST_F(ApiTest, WasmJitCodeEventSourceInfo) {
+  if (v8_flags.jitless || v8_flags.wasm_jitless) {
+    GTEST_SKIP() << "Requires Wasm JIT code";
+  }
+
+  v8::Isolate* isolate = v8_isolate();
+  LocalContext env(isolate);
+  WasmRunner<int32_t, int32_t, int32_t> r(env.i_isolate(),
+                                          TestExecutionTier::kTurbofan);
+  // The test function body follows the leading byte and the name "main".
+  // KAAA maps generated offset 5 to the start of the source file.
+  auto map_json = v8::String::NewFromUtf8Literal(
+      isolate,
+      R"({"version":3,"sources":["wasm-source.cc"],"mappings":"KAAA"})");
+  auto source_map = std::make_unique<WasmModuleSourceMap>(isolate, map_json);
+  ASSERT_TRUE(source_map->IsValid());
+  r.builder().trusted_instance_data()->native_module()->SetWasmSourceMapIfUnset(
+      std::move(source_map));
+
+  bool saw_source_info = false;
+  isolate->SetData(0, &saw_source_info);
+  isolate->SetJitCodeEventHandler(
+      v8::kJitCodeEventDefault, [](const v8::JitCodeEvent* event) {
+        if (event->type != v8::JitCodeEvent::CODE_ADDED ||
+            event->code_type != v8::JitCodeEvent::WASM_CODE ||
+            !FunctionNameIs("main-0-turbofan", event)) {
+          return;
+        }
+        const auto* info = event->wasm_source_info;
+        ASSERT_NE(info, nullptr);
+        ASSERT_NE(info->filename, nullptr);
+        EXPECT_EQ("wasm-source.cc",
+                  std::string_view(info->filename, info->filename_size));
+        ASSERT_GT(info->line_number_table_size, 0u);
+        ASSERT_NE(info->line_number_table, nullptr);
+        EXPECT_LT(info->line_number_table[0].offset, event->code_len);
+        EXPECT_EQ(v8::JitCodeEvent::POSITION,
+                  info->line_number_table[0].position_type);
+        *static_cast<bool*>(event->isolate->GetData(0)) = true;
+      });
+  // An untaken recursive call keeps a source position in the compiled code.
+  r.Build({WASM_IF(WASM_I32_EQZ(WASM_LOCAL_GET(0)),
+                   WASM_LOCAL_SET(0, WASM_CALL_FUNCTION(0, WASM_I32V(1),
+                                                        WASM_LOCAL_GET(1)))),
+           WASM_I32_ADD(WASM_LOCAL_GET(0), WASM_LOCAL_GET(1))});
+  isolate->SetJitCodeEventHandler(v8::kJitCodeEventDefault, nullptr);
+  isolate->SetData(0, nullptr);
+  EXPECT_TRUE(saw_source_info);
+}
+#endif  // V8_ENABLE_TURBOFAN
 }  // namespace internal::wasm
 namespace api_unittest {
 #endif  // V8_ENABLE_WEBASSEMBLY
@@ -17531,8 +17585,9 @@ TEST_F(ApiTest, GetHeapSpaceStatistics) {
   }
   i::Heap* heap = this->i_isolate()->heap();
   const size_t max_size = heap->MaxOldGenerationSize();
-  const size_t allocated = heap->memory_allocator()->Size();
-  total_available_size += max_size < allocated ? 0 : max_size - allocated;
+  const size_t old_gen_capacity = heap->OldGenerationCapacity();
+  total_available_size +=
+      max_size < old_gen_capacity ? 0 : max_size - old_gen_capacity;
 
   CHECK_EQ(total_size, heap_statistics.total_heap_size());
   CHECK_EQ(total_used_size, heap_statistics.used_heap_size());
@@ -22384,6 +22439,166 @@ TEST_F(ApiTest, RequestInterruptDisallowsJavascript) {
 }
 #endif  // V8_DISALLOW_JS_IN_API_INTERRUPTS_IS_CHECKED
 
+namespace {
+enum class ArrayFlatMutationMode {
+  kDoubleToObject,
+  kSmiToObject,
+  kDoubleToCycle,
+};
+
+struct ArrayFlatInterruptState {
+  v8::Isolate* isolate = nullptr;
+  v8::Global<v8::Context> context;
+  v8::Global<v8::Object> sub;
+  v8::Global<v8::Object> replacement;
+  bool near_heap_limit_called = false;
+  bool mutated = false;
+};
+
+void ArrayFlatMutateSubOnInterrupt(v8::Isolate* isolate, void* data) {
+  auto* state = static_cast<ArrayFlatInterruptState*>(data);
+  if (state->mutated) return;
+  v8::HandleScope scope(isolate);
+  v8::Local<v8::Context> context = state->context.Get(isolate);
+  v8::Context::Scope context_scope(context);
+  v8::Local<v8::Object> sub = state->sub.Get(isolate);
+  v8::Local<v8::Object> replacement = state->replacement.Get(isolate);
+  CHECK(sub->Set(context, 0, replacement).FromJust());
+  state->mutated = true;
+}
+
+size_t ArrayFlatNearHeapLimitCallback(void* data, size_t current_heap_limit,
+                                      size_t initial_heap_limit) {
+  auto* state = static_cast<ArrayFlatInterruptState*>(data);
+  if (!state->near_heap_limit_called) {
+    state->near_heap_limit_called = true;
+    state->isolate->RequestInterrupt(ArrayFlatMutateSubOnInterrupt, state);
+  }
+  return current_heap_limit + 64 * i::MB;
+}
+
+void RunArrayFlatInterruptMutationTest(ArrayFlatMutationMode mode) {
+  i::FlagScope<bool> no_stress_concurrent(
+      &i::v8_flags.stress_concurrent_allocation, false);
+  i::FlagScope<bool> no_force_slow_path(&i::v8_flags.force_slow_path, false);
+  i::FlagScope<size_t> no_max_old_space(&i::v8_flags.max_old_space_size, 0);
+  i::FlagScope<size_t> no_max_heap(&i::v8_flags.max_heap_size, 0);
+
+  v8::Isolate::CreateParams create_params;
+  create_params.array_buffer_allocator = DefaultArrayBufferAllocator();
+  create_params.constraints.set_max_old_generation_size_in_bytes(16 * i::MB);
+  v8::Isolate* isolate = v8::Isolate::New(create_params);
+  {
+    v8::Isolate::Scope isolate_scope(isolate);
+    v8::HandleScope handle_scope(isolate);
+    LocalContext env(isolate);
+    v8::Local<v8::Context> context = env.local();
+
+    ArrayFlatInterruptState state;
+    state.isolate = isolate;
+    state.context.Reset(isolate, context);
+
+    // Create `sub` with PACKED_ELEMENTS containing a single number, plus many
+    // packed numeric sub-arrays so TryFastFlat's Pass 2 output allocation hits
+    // the near-heap-limit callback and schedules RequestInterrupt right before
+    // Pass 2's PerformStackCheck().
+    const bool is_double = mode != ArrayFlatMutationMode::kSmiToObject;
+    const char* setup = is_double
+                            ? "var sub = [1.1]; sub[0] = {}; sub[0] = 1.1;\n"
+                              "var chunk = new Array(200).fill(1.1);\n"
+                              "var outer = new Array(201);\n"
+                              "outer[0] = sub;\n"
+                              "for (var i = 1; i < outer.length; i++) {\n"
+                              "  outer[i] = chunk;\n"
+                              "}\n"
+                              "var results = new Array(2000);\n"
+                              "var count = 0;\n"
+                              "sub;"
+                            : "var sub = [1]; sub[0] = {}; sub[0] = 1;\n"
+                              "var chunk = new Array(200).fill(1);\n"
+                              "var outer = new Array(401);\n"
+                              "outer[0] = sub;\n"
+                              "for (var i = 1; i < outer.length; i++) {\n"
+                              "  outer[i] = chunk;\n"
+                              "}\n"
+                              "var results = new Array(2000);\n"
+                              "var count = 0;\n"
+                              "sub;";
+    v8::Local<v8::Object> sub =
+        CompileRunChecked(isolate, setup).As<v8::Object>();
+    state.sub.Reset(isolate, sub);
+    v8::Local<v8::Object> replacement =
+        mode == ArrayFlatMutationMode::kDoubleToCycle
+            ? sub
+            : v8::Object::New(isolate);
+    state.replacement.Reset(isolate, replacement);
+
+    const char* runner =
+        mode == ArrayFlatMutationMode::kDoubleToCycle
+            ? "() => { results[count++] = outer.flat(Infinity); }"
+            : "() => { results[count++] = outer.flat(); }";
+    v8::Local<v8::Function> flat_fn =
+        CompileRunChecked(isolate, runner).As<v8::Function>();
+
+    isolate->AddNearHeapLimitCallback(ArrayFlatNearHeapLimitCallback, &state);
+    v8::TryCatch try_catch(isolate);
+    int iterations = 0;
+    while (!state.mutated) {
+      CHECK_LT(iterations++, 2000);
+      v8::MaybeLocal<v8::Value> res =
+          flat_fn->Call(context, context->Global(), 0, nullptr);
+      if (mode == ArrayFlatMutationMode::kDoubleToCycle && state.mutated) {
+        CHECK(res.IsEmpty());
+        CHECK(try_catch.HasCaught());
+        CHECK(try_catch.Exception()->IsNativeError());
+        break;
+      }
+      res.ToLocalChecked();
+    }
+    isolate->RemoveNearHeapLimitCallback(ArrayFlatNearHeapLimitCallback, 0);
+
+    CHECK(state.near_heap_limit_called);
+    CHECK(state.mutated);
+
+    if (mode != ArrayFlatMutationMode::kDoubleToCycle) {
+      v8::Local<v8::Array> last =
+          CompileRunChecked(isolate, "results[count - 1]").As<v8::Array>();
+      v8::Local<v8::Value> elem0 = last->Get(context, 0).ToLocalChecked();
+      CHECK(elem0->StrictEquals(state.replacement.Get(isolate)));
+
+      // Verify the returned JSArray's ElementsKind matches its contents (e.g.
+      // a PACKED_SMI_ELEMENTS array must not contain a JSObject).
+      i::DirectHandle<i::JSArray> i_last =
+          i::Cast<i::JSArray>(v8::Utils::OpenDirectHandle(*last));
+      CHECK(i::IsObjectElementsKind(i_last->GetElementsKind()));
+#ifdef VERIFY_HEAP
+      i::Object::ObjectVerify(*i_last, reinterpret_cast<i::Isolate*>(isolate));
+#endif
+      // Also exercise transitioning/flattening the returned array with a
+      // double, which would crash or corrupt the element if `last` had a stale
+      // PACKED_SMI_ELEMENTS kind.
+      v8::Local<v8::Value> elem0_after =
+          CompileRunChecked(isolate,
+                            "var r = results[count - 1];\n"
+                            "r.push(1.1);\n"
+                            "[r, [2.2]].flat()[0];");
+      CHECK(elem0_after->StrictEquals(state.replacement.Get(isolate)));
+    }
+
+    state.sub.Reset();
+    state.replacement.Reset();
+    state.context.Reset();
+  }
+  isolate->Dispose();
+}
+}  // namespace
+
+TEST_F(ApiTest, ArrayFlatInterruptMutatesElements) {
+  RunArrayFlatInterruptMutationTest(ArrayFlatMutationMode::kDoubleToObject);
+  RunArrayFlatInterruptMutationTest(ArrayFlatMutationMode::kSmiToObject);
+  RunArrayFlatInterruptMutationTest(ArrayFlatMutationMode::kDoubleToCycle);
+}
+
 static v8::Global<Value> function_new_expected_env_global;
 static void FunctionNewCallback(const v8::FunctionCallbackInfo<Value>& info) {
   v8::Isolate* isolate = info.GetIsolate();
@@ -22439,6 +22654,28 @@ void Verify(v8::Isolate* isolate, Local<v8::Object> obj) {
 }
 
 }  // namespace
+
+#ifdef V8_TEMPORAL_SUPPORT
+// regression: Temporal.Now must accept a system time before 1970.
+TEST_F(ApiTest, TemporalNowBefore1970) {
+  LocalContext env;
+  v8::HandleScope scope(isolate());
+  env.local()->SetTemporalHostSystemUTCEpochNanosecondsCallback(
+      [](Local<Context>) -> int64_t { return -3'599'165'000'000; });
+  ExpectString("Temporal.Now.instant().toString()", "1969-12-31T23:00:00.835Z");
+  ExpectString("String(Temporal.Now.instant().epochNanoseconds)",
+               "-3599165000000");
+  ExpectString("Temporal.Now.plainDateISO('UTC').toString()", "1969-12-31");
+  ExpectString("Temporal.Now.zonedDateTimeISO('UTC').toString()",
+               "1969-12-31T23:00:00.835+00:00[UTC]");
+
+  env.local()->SetTemporalHostSystemUTCEpochNanosecondsCallback(
+      [](Local<Context>) -> int64_t { return 1'000'000'001; });
+  ExpectString("Temporal.Now.instant().toString()",
+               "1970-01-01T00:00:01.000000001Z");
+  env.local()->SetTemporalHostSystemUTCEpochNanosecondsCallback(nullptr);
+}
+#endif  // V8_TEMPORAL_SUPPORT
 
 THREADED_TEST(ApiTest, ObjectNew) {
   LocalContext env;

@@ -1458,6 +1458,15 @@ void MaglevAssembler::CompareIntPtrAndJumpIf(Register r1, Register r2,
   CompareAndBranch(r1.X(), r2.X(), cond, target);
 }
 
+inline void MaglevAssembler::JumpIfInt32IndexOutOfBounds(Register index,
+                                                         Register length,
+                                                         Label* target) {
+  // Sign-extending the index in the operand also handles negative indices,
+  // and leaves the zero-extended register as it is.
+  Cmp(length.X(), Operand(index.W(), SXTW));
+  JumpIf(kUnsignedLessThanEqual, target);
+}
+
 void MaglevAssembler::CompareIntPtrAndJumpIf(Register r1, int32_t value,
                                              Condition cond, Label* target,
                                              Label::Distance distance) {
@@ -1548,7 +1557,7 @@ inline void MaglevAssembler::CompareSmiAndJumpIf(Register r1, Tagged<Smi> value,
                                                  Condition cond, Label* target,
                                                  Label::Distance distance) {
   AssertSmi(r1);
-  CompareTaggedAndBranch(r1, Immediate(value), cond, target);
+  CompareTaggedAndJumpIf(r1, value, cond, target, distance);
 }
 
 inline void MaglevAssembler::CompareSmiAndAssert(Register r1, Tagged<Smi> value,
@@ -1574,7 +1583,7 @@ inline void MaglevAssembler::CompareTaggedAndJumpIf(Register r1,
                                                     Condition cond,
                                                     Label* target,
                                                     Label::Distance distance) {
-  CompareTaggedAndBranch(r1, Immediate(value), cond, target);
+  MacroAssembler::CompareTaggedAndBranch(r1, Immediate(value), cond, target);
 }
 
 inline void MaglevAssembler::CompareTaggedAndJumpIf(Register r1,

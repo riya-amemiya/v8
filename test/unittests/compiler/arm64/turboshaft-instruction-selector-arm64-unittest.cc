@@ -123,7 +123,6 @@ const uint64_t kLogical64Immediates[] = {
 // ARM64 arithmetic instructions.
 struct AddSub {
   MachInst2 mi;
-  ArchOpcode negate_arch_opcode;
 };
 
 std::ostream& operator<<(std::ostream& os, const AddSub& op) {
@@ -131,14 +130,10 @@ std::ostream& operator<<(std::ostream& os, const AddSub& op) {
 }
 
 const AddSub kAddSubInstructions[] = {
-    {{TSBinop::kWord32Add, "Word32Add", kArm64Add32, MachineType::Int32()},
-     kArm64Sub32},
-    {{TSBinop::kWord64Add, "Word64Add", kArm64Add, MachineType::Int64()},
-     kArm64Sub},
-    {{TSBinop::kWord32Sub, "Int32Sub", kArm64Sub32, MachineType::Int32()},
-     kArm64Add32},
-    {{TSBinop::kWord64Sub, "Word64Sub", kArm64Sub, MachineType::Int64()},
-     kArm64Add}};
+    {{TSBinop::kWord32Add, "Word32Add", kArm64Add32, MachineType::Int32()}},
+    {{TSBinop::kWord64Add, "Word64Add", kArm64Add, MachineType::Int64()}},
+    {{TSBinop::kWord32Sub, "Int32Sub", kArm64Sub32, MachineType::Int32()}},
+    {{TSBinop::kWord64Sub, "Word64Sub", kArm64Sub, MachineType::Int64()}}};
 
 // ARM64 Add/Sub immediates: 12-bit immediate optionally shifted by 12.
 // Below is a combination of a random subset and some edge values.
@@ -520,10 +515,10 @@ TEST_P(TurboshaftInstructionSelectorAddSubTest, NegImmediateOnRight) {
     m.Return(m.Emit(dpi.mi.op, m.Parameter(0), BuildConstant(&m, type, -imm)));
     Stream s = m.Build();
     ASSERT_EQ(1U, s.size());
-    EXPECT_EQ(dpi.negate_arch_opcode, s[0]->arch_opcode());
+    EXPECT_EQ(dpi.mi.arch_opcode, s[0]->arch_opcode());
     ASSERT_EQ(2U, s[0]->InputCount());
     ASSERT_TRUE(s[0]->InputAt(1)->IsImmediate());
-    EXPECT_EQ(imm, s.ToInt32(s[0]->InputAt(1)));
+    EXPECT_EQ(-imm, s.ToInt64(s[0]->InputAt(1)));
     EXPECT_EQ(1U, s[0]->OutputCount());
   }
 }
@@ -832,10 +827,10 @@ TEST_F(TurboshaftInstructionSelectorTest, AddNegImmediateOnLeft) {
     Stream s = m.Build();
 
     ASSERT_EQ(1U, s.size());
-    EXPECT_EQ(kArm64Sub32, s[0]->arch_opcode());
+    EXPECT_EQ(kArm64Add32, s[0]->arch_opcode());
     ASSERT_EQ(2U, s[0]->InputCount());
     ASSERT_TRUE(s[0]->InputAt(1)->IsImmediate());
-    EXPECT_EQ(imm, s.ToInt32(s[0]->InputAt(1)));
+    EXPECT_EQ(-imm, s.ToInt32(s[0]->InputAt(1)));
     EXPECT_EQ(1U, s[0]->OutputCount());
   }
 
@@ -847,10 +842,10 @@ TEST_F(TurboshaftInstructionSelectorTest, AddNegImmediateOnLeft) {
     Stream s = m.Build();
 
     ASSERT_EQ(1U, s.size());
-    EXPECT_EQ(kArm64Sub, s[0]->arch_opcode());
+    EXPECT_EQ(kArm64Add, s[0]->arch_opcode());
     ASSERT_EQ(2U, s[0]->InputCount());
     ASSERT_TRUE(s[0]->InputAt(1)->IsImmediate());
-    EXPECT_EQ(imm, s.ToInt64(s[0]->InputAt(1)));
+    EXPECT_EQ(-imm, s.ToInt64(s[0]->InputAt(1)));
     EXPECT_EQ(1U, s[0]->OutputCount());
   }
 }
@@ -1959,6 +1954,87 @@ TEST_F(TurboshaftInstructionSelectorTest, CompareAgainstZeroAndTrap) {
     EXPECT_EQ(s.ToVreg(p0), s.ToVreg(s[0]->InputAt(0)));
   }
 }
+
+TEST_F(TurboshaftInstructionSelectorTest, TestAndBranchTrap) {
+  {
+    StreamBuilder m(this, MachineType::Int32(), MachineType::Int32());
+    OpIndex p0 = m.Parameter(0);
+    m.TrapIf(m.Word32BitwiseAnd(p0, m.Int32Constant(1 << 5)),
+             TrapId::kTrapIllegalCast);
+    m.Return(m.Int32Constant(0));
+    Stream s = m.Build();
+    ASSERT_LE(1U, s.size());
+    EXPECT_EQ(kArm64TestAndBranch32, s[0]->arch_opcode());
+    EXPECT_EQ(kFlags_trap, s[0]->flags_mode());
+    EXPECT_EQ(kNotEqual, s[0]->flags_condition());
+    EXPECT_EQ(3U, s[0]->InputCount());
+    EXPECT_EQ(s.ToVreg(p0), s.ToVreg(s[0]->InputAt(0)));
+    EXPECT_EQ(5, s.ToInt32(s[0]->InputAt(1)));
+  }
+  {
+    StreamBuilder m(this, MachineType::Int32(), MachineType::Int32());
+    OpIndex p0 = m.Parameter(0);
+    m.TrapIfNot(m.Word32BitwiseAnd(p0, m.Int32Constant(1)),
+                TrapId::kTrapIllegalCast);
+    m.Return(m.Int32Constant(0));
+    Stream s = m.Build();
+    ASSERT_LE(1U, s.size());
+    EXPECT_EQ(kArm64TestAndBranch32, s[0]->arch_opcode());
+    EXPECT_EQ(kFlags_trap, s[0]->flags_mode());
+    EXPECT_EQ(kEqual, s[0]->flags_condition());
+    EXPECT_EQ(3U, s[0]->InputCount());
+    EXPECT_EQ(s.ToVreg(p0), s.ToVreg(s[0]->InputAt(0)));
+    EXPECT_EQ(0, s.ToInt32(s[0]->InputAt(1)));
+  }
+  {
+    StreamBuilder m(this, MachineType::Int32(), MachineType::Int64());
+    OpIndex p0 = m.Parameter(0);
+    m.TrapIf(m.Word64Equal(
+                 m.Word64BitwiseAnd(p0, m.Int64Constant(uint64_t{1} << 40)),
+                 m.Int64Constant(0)),
+             TrapId::kTrapIllegalCast);
+    m.Return(m.Int32Constant(0));
+    Stream s = m.Build();
+    ASSERT_LE(1U, s.size());
+    EXPECT_EQ(kArm64TestAndBranch, s[0]->arch_opcode());
+    EXPECT_EQ(kFlags_trap, s[0]->flags_mode());
+    EXPECT_EQ(kEqual, s[0]->flags_condition());
+    EXPECT_EQ(3U, s[0]->InputCount());
+    EXPECT_EQ(s.ToVreg(p0), s.ToVreg(s[0]->InputAt(0)));
+    EXPECT_EQ(40, s.ToInt32(s[0]->InputAt(1)));
+  }
+  {
+    StreamBuilder m(this, MachineType::Int32(), MachineType::Int32());
+    OpIndex p0 = m.Parameter(0);
+    m.TrapIf(m.Word32Equal(m.Word32BitwiseAnd(p0, m.Int32Constant(1 << 3)),
+                           m.Int32Constant(1 << 3)),
+             TrapId::kTrapIllegalCast);
+    m.Return(m.Int32Constant(0));
+    Stream s = m.Build();
+    ASSERT_LE(1U, s.size());
+    EXPECT_EQ(kArm64TestAndBranch32, s[0]->arch_opcode());
+    EXPECT_EQ(kFlags_trap, s[0]->flags_mode());
+    EXPECT_EQ(kNotEqual, s[0]->flags_condition());
+    EXPECT_EQ(3U, s[0]->InputCount());
+    EXPECT_EQ(s.ToVreg(p0), s.ToVreg(s[0]->InputAt(0)));
+    EXPECT_EQ(3, s.ToInt32(s[0]->InputAt(1)));
+  }
+  {
+    StreamBuilder m(this, MachineType::Int32(), MachineType::Int32());
+    OpIndex p0 = m.Parameter(0);
+    m.TrapIf(m.Int32LessThan(p0, m.Int32Constant(0)),
+             TrapId::kTrapMemOutOfBounds);
+    m.Return(m.Int32Constant(0));
+    Stream s = m.Build();
+    ASSERT_LE(1U, s.size());
+    EXPECT_EQ(kArm64TestAndBranch32, s[0]->arch_opcode());
+    EXPECT_EQ(kFlags_trap, s[0]->flags_mode());
+    EXPECT_EQ(kNotEqual, s[0]->flags_condition());
+    EXPECT_EQ(3U, s[0]->InputCount());
+    EXPECT_EQ(s.ToVreg(p0), s.ToVreg(s[0]->InputAt(0)));
+    EXPECT_EQ(31, s.ToInt32(s[0]->InputAt(1)));
+  }
+}
 #endif  // V8_ENABLE_WEBASSEMBLY
 
 TEST_F(TurboshaftInstructionSelectorTest, ConditionalBranches) {
@@ -2141,6 +2217,21 @@ TEST_F(TurboshaftInstructionSelectorTest, CcmpBranchCascadeEligible) {
     Stream s = m.Build();
     EXPECT_NE(nullptr, FindFusedCcmpBranch(s));
   }
+  {
+    // Negated immediates in -31..-1 fold into ccmp (MacroAssembler emits ccmn).
+    StreamBuilder m(this, MachineType::Int32(), MachineType::Int32());
+    OpIndex x = m.Parameter(0);
+    Block *t = m.NewBlock(), *b = m.NewBlock(), *f = m.NewBlock();
+    m.Branch(m.Word32Equal(x, m.Int32Constant(-1)), t, b);
+    m.Bind(b);
+    m.Branch(m.Word32Equal(x, m.Int32Constant(-31)), t, f);
+    m.Bind(t);
+    m.Return(m.Int32Constant(11));
+    m.Bind(f);
+    m.Return(m.Int32Constant(22));
+    Stream s = m.Build();
+    EXPECT_NE(nullptr, FindFusedCcmpBranch(s));
+  }
 }
 
 TEST_F(TurboshaftInstructionSelectorTest, CcmpBranchCascadeIneligible) {
@@ -2217,6 +2308,21 @@ TEST_F(TurboshaftInstructionSelectorTest, CcmpBranchCascadeIneligible) {
     Stream s = m.Build();
     EXPECT_EQ(nullptr, FindFusedCcmpBranch(s))
         << "fused constant outside ccmp immediate range";
+  }
+  {
+    StreamBuilder m(this, MachineType::Int32(), MachineType::Int32());
+    OpIndex x = m.Parameter(0);
+    Block *t = m.NewBlock(), *b = m.NewBlock(), *f = m.NewBlock();
+    m.Branch(m.Word32Equal(x, m.Int32Constant(-1)), t, b);
+    m.Bind(b);
+    m.Branch(m.Word32Equal(x, m.Int32Constant(-32)), t, f);
+    m.Bind(t);
+    m.Return(m.Int32Constant(11));
+    m.Bind(f);
+    m.Return(m.Int32Constant(22));
+    Stream s = m.Build();
+    EXPECT_EQ(nullptr, FindFusedCcmpBranch(s))
+        << "negative fused constant outside ccmp immediate range";
   }
   {
     StreamBuilder m(this, MachineType::Int32(), MachineType::Int32());
@@ -3183,6 +3289,94 @@ TEST_P(TurboshaftInstructionSelectorSIMDIntNarrowingTest, Parameter) {
 INSTANTIATE_TEST_SUITE_P(TurboshaftInstructionSelectorTest,
                          TurboshaftInstructionSelectorSIMDIntNarrowingTest,
                          ::testing::ValuesIn(kSIMDIntNarrowingInstructions));
+
+namespace {
+
+struct SIMDIntTruncateInst {
+  const char* name;
+  TSBinop operation;
+  int lane_size;
+};
+
+std::ostream& operator<<(std::ostream& os, const SIMDIntTruncateInst& inst) {
+  return os << inst.name;
+}
+
+const SIMDIntTruncateInst kSIMDIntTruncateInstructions[] = {
+    {"I8x16TruncateI16x8", TSBinop::kI8x16TruncateI16x8, 8},
+    {"I16x8TruncateI32x4", TSBinop::kI16x8TruncateI32x4, 16},
+};
+
+}  // namespace
+
+using TurboshaftInstructionSelectorSIMDIntTruncateTest =
+    TurboshaftInstructionSelectorTestWithParam<SIMDIntTruncateInst>;
+
+TEST_P(TurboshaftInstructionSelectorSIMDIntTruncateTest, Truncate) {
+  const SIMDIntTruncateInst param = GetParam();
+  const MachineType type = MachineType::Simd128();
+  StreamBuilder builder(this, type, type, type);
+  const V<Simd128> low = builder.Parameter(0);
+  const V<Simd128> high = builder.Parameter(1);
+  const OpIndex result = builder.Emit(param.operation, low, high);
+  builder.Return(result);
+  const Stream stream = builder.Build();
+
+  ASSERT_EQ(1U, stream.size());
+
+  EXPECT_EQ(kArm64S128UnzipLeft, stream[0]->arch_opcode());
+  EXPECT_EQ(param.lane_size,
+            LaneSizeBits(LaneSizeField::decode(stream[0]->opcode())));
+  ASSERT_EQ(2U, stream[0]->InputCount());
+  ASSERT_EQ(1U, stream[0]->OutputCount());
+  EXPECT_EQ(stream.ToVreg(low), stream.ToVreg(stream[0]->InputAt(0)));
+  EXPECT_EQ(stream.ToVreg(high), stream.ToVreg(stream[0]->InputAt(1)));
+  EXPECT_EQ(stream.ToVreg(result), stream.ToVreg(stream[0]->Output()));
+}
+
+TEST_P(TurboshaftInstructionSelectorSIMDIntTruncateTest, ZeroUpperHalf) {
+  const SIMDIntTruncateInst config = GetParam();
+  const MachineType type = MachineType::Simd128();
+  StreamBuilder builder(this, type, type);
+  const V<Simd128> low = builder.Parameter(0);
+  const V<Simd128> zero = builder.Simd128Constant(Simd128ConstantOp::kZero);
+  const OpIndex result = builder.Emit(config.operation, low, zero);
+  builder.Return(result);
+  const Stream stream = builder.Build();
+
+  ASSERT_EQ(1U, stream.size());
+  EXPECT_EQ(kArm64S128ExtractNarrow, stream[0]->arch_opcode());
+  EXPECT_EQ(config.lane_size,
+            LaneSizeBits(LaneSizeField::decode(stream[0]->opcode())));
+  EXPECT_EQ(64,
+            VectorLengthBits(VectorLengthField::decode(stream[0]->opcode())));
+  ASSERT_EQ(1U, stream[0]->InputCount());
+  ASSERT_EQ(1U, stream[0]->OutputCount());
+  EXPECT_EQ(stream.ToVreg(low), stream.ToVreg(stream[0]->InputAt(0)));
+  EXPECT_EQ(stream.ToVreg(result), stream.ToVreg(stream[0]->Output()));
+}
+
+TEST_P(TurboshaftInstructionSelectorSIMDIntTruncateTest, ZeroLowerHalf) {
+  const SIMDIntTruncateInst config = GetParam();
+  const MachineType type = MachineType::Simd128();
+  StreamBuilder builder(this, type, type);
+  const V<Simd128> zero = builder.Simd128Constant(Simd128ConstantOp::kZero);
+  const V<Simd128> high = builder.Parameter(0);
+  builder.Return(builder.Emit(config.operation, zero, high));
+  const Stream stream = builder.Build();
+
+  ASSERT_EQ(2U, stream.size());
+  EXPECT_EQ(kArm64S128Const, stream[0]->arch_opcode());
+  EXPECT_EQ(kArm64S128UnzipLeft, stream[1]->arch_opcode());
+  ASSERT_EQ(2U, stream[1]->InputCount());
+  EXPECT_EQ(stream.ToVreg(stream[0]->Output()),
+            stream.ToVreg(stream[1]->InputAt(0)));
+  EXPECT_EQ(stream.ToVreg(high), stream.ToVreg(stream[1]->InputAt(1)));
+}
+
+INSTANTIATE_TEST_SUITE_P(TurboshaftInstructionSelectorTest,
+                         TurboshaftInstructionSelectorSIMDIntTruncateTest,
+                         ::testing::ValuesIn(kSIMDIntTruncateInstructions));
 
 struct SIMDShiftInst {
   const char* shift_constructor_name;
@@ -4932,6 +5126,93 @@ INSTANTIATE_TEST_SUITE_P(TurboshaftInstructionSelectorTest,
                          TurboshaftInstructionSelectorS128ShuffleTest,
                          ::testing::ValuesIn(kShuffles));
 
+// Two-input patterns that only select from one input.
+const S128ShuffleInst kSwizzles[] = {
+    {"kArm64S128ZipLeft",
+     kArm64S128ZipLeft,
+     8,
+     {{0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7}}},
+    {"kArm64S128ZipRight",
+     kArm64S128ZipRight,
+     16,
+     {{8, 9, 8, 9, 10, 11, 10, 11, 12, 13, 12, 13, 14, 15, 14, 15}}},
+    {"kArm64S128UnzipLeft",
+     kArm64S128UnzipLeft,
+     32,
+     {{0, 1, 2, 3, 8, 9, 10, 11, 0, 1, 2, 3, 8, 9, 10, 11}}},
+    {"kArm64S128UnzipRight",
+     kArm64S128UnzipRight,
+     8,
+     {{1, 3, 5, 7, 9, 11, 13, 15, 1, 3, 5, 7, 9, 11, 13, 15}}},
+    {"kArm64S128TransposeLeft",
+     kArm64S128TransposeLeft,
+     16,
+     {{0, 1, 0, 1, 4, 5, 4, 5, 8, 9, 8, 9, 12, 13, 12, 13}}},
+    {"kArm64S128TransposeRight",
+     kArm64S128TransposeRight,
+     32,
+     {{4, 5, 6, 7, 4, 5, 6, 7, 12, 13, 14, 15, 12, 13, 14, 15}}},
+};
+
+using TurboshaftInstructionSelectorS128SwizzleTest =
+    TurboshaftInstructionSelectorTestWithParam<S128ShuffleInst>;
+
+TEST_P(TurboshaftInstructionSelectorS128SwizzleTest, CanonicalTest) {
+  const S128ShuffleInst inst = GetParam();
+  const MachineType type = MachineType::Simd128();
+  // Either both inputs are the same, or only the second one is selected from.
+  for (bool same_input : {true, false}) {
+    std::array<uint8_t, kSimd128Size> shuffle = inst.shuffle;
+    if (!same_input) {
+      for (uint8_t& lane : shuffle) lane += kSimd128Size;
+    }
+    StreamBuilder m(this, type, type, type);
+    OpIndex input = m.Parameter(same_input ? 0 : 1);
+    m.Return(m.Simd128Shuffle(same_input ? input : m.Parameter(0), input,
+                              Simd128ShuffleOp::Kind::kI8x16, shuffle.data()));
+    Stream s = m.Build();
+    ASSERT_EQ(1U, s.size());
+    EXPECT_EQ(inst.arch_opcode, s[0]->arch_opcode());
+    EXPECT_EQ(inst.lane_size,
+              LaneSizeBits(LaneSizeField::decode(s[0]->opcode())));
+    EXPECT_EQ(s.ToVreg(input), s.ToVreg(s[0]->InputAt(0)));
+    EXPECT_EQ(s.ToVreg(input), s.ToVreg(s[0]->InputAt(1)));
+    EXPECT_EQ(1U, s[0]->OutputCount());
+  }
+}
+
+INSTANTIATE_TEST_SUITE_P(TurboshaftInstructionSelectorTest,
+                         TurboshaftInstructionSelectorS128SwizzleTest,
+                         ::testing::ValuesIn(kSwizzles));
+
+TEST_F(TurboshaftInstructionSelectorTest, NarrowSwizzle) {
+  const MachineType type = MachineType::Simd128();
+  const struct {
+    Simd128ShuffleOp::Kind kind;
+    ArchOpcode arch_opcode;
+    std::array<uint8_t, kSimd128HalfSize> shuffle;
+  } kCases[] = {
+      {Simd128ShuffleOp::Kind::kI8x8,
+       kArm64S128ZipLeft,
+       {{0, 0, 1, 1, 2, 2, 3, 3}}},
+      {Simd128ShuffleOp::Kind::kI8x8,
+       kArm64S128ZipRight,
+       {{8, 8, 9, 9, 10, 10, 11, 11}}},
+      {Simd128ShuffleOp::Kind::kI8x4, kArm64S128ZipLeft, {{0, 0, 1, 1}}},
+  };
+  for (const auto& test : kCases) {
+    StreamBuilder m(this, type, type);
+    m.Return(m.Simd128Shuffle(m.Parameter(0), m.Parameter(0), test.kind,
+                              test.shuffle.data()));
+    Stream s = m.Build();
+    ASSERT_EQ(1U, s.size());
+    EXPECT_EQ(test.arch_opcode, s[0]->arch_opcode());
+    EXPECT_EQ(8, LaneSizeBits(LaneSizeField::decode(s[0]->opcode())));
+    EXPECT_EQ(s.ToVreg(m.Parameter(0)), s.ToVreg(s[0]->InputAt(0)));
+    EXPECT_EQ(s.ToVreg(m.Parameter(0)), s.ToVreg(s[0]->InputAt(1)));
+  }
+}
+
 namespace {
 
 struct S128HalfShuffleInst {
@@ -5091,185 +5372,6 @@ INSTANTIATE_TEST_SUITE_P(TurboshaftInstructionSelectorTest,
 
 namespace {
 
-struct I8x4ShuffleInst {
-  const char* constructor_name;
-  ArchOpcode first_arch_opcode;
-  ArchOpcode second_arch_opcode;
-  int lane_size;
-  const std::array<uint8_t, 4> shuffle;
-};
-
-std::ostream& operator<<(std::ostream& os, const I8x4ShuffleInst& inst) {
-  return os << inst.constructor_name
-            << (inst.lane_size > 0 ? "." + std::to_string(inst.lane_size) : "");
-}
-
-const I8x4ShuffleInst kDeinterleaveShuffles[] = {
-    {"Even, Even",
-     kArm64S128UnzipLeft,
-     kArm64S128UnzipLeft,
-     8,
-     {{0, 4, 8, 12}}},
-    {"Odd, Even",
-     kArm64S128UnzipRight,
-     kArm64S128UnzipLeft,
-     8,
-     {{1, 5, 9, 13}}},
-    {"Even, Odd",
-     kArm64S128UnzipLeft,
-     kArm64S128UnzipRight,
-     8,
-     {{2, 6, 10, 14}}},
-    {"Odd, Odd",
-     kArm64S128UnzipRight,
-     kArm64S128UnzipRight,
-     8,
-     {{3, 7, 11, 15}}},
-};
-
-}  // namespace
-
-using TurboshaftInstructionSelectorI8x4ShuffleTest =
-    TurboshaftInstructionSelectorTestWithParam<I8x4ShuffleInst>;
-
-TEST_P(TurboshaftInstructionSelectorI8x4ShuffleTest, S128Deinterleave4) {
-  const I8x4ShuffleInst inst = GetParam();
-  const MachineType type = MachineType::Simd128();
-  StreamBuilder m(this, type, type, type, type);
-  m.Return(m.Simd128Shuffle(m.Parameter(0), m.Parameter(1),
-                            Simd128ShuffleOp::Kind::kI8x4,
-                            inst.shuffle.data()));
-  Stream s = m.Build();
-  ASSERT_EQ(2U, s.size());
-  EXPECT_EQ(inst.first_arch_opcode, s[0]->arch_opcode());
-  EXPECT_EQ(inst.lane_size,
-            LaneSizeBits(LaneSizeField::decode(s[0]->opcode())));
-  EXPECT_EQ(inst.second_arch_opcode, s[1]->arch_opcode());
-  EXPECT_EQ(inst.lane_size,
-            LaneSizeBits(LaneSizeField::decode(s[1]->opcode())));
-  EXPECT_EQ(s.ToVreg(s[0]->Output()), s.ToVreg(s[1]->InputAt(0)));
-  EXPECT_EQ(s.ToVreg(s[0]->Output()), s.ToVreg(s[1]->InputAt(1)));
-  EXPECT_EQ(1U, s[0]->OutputCount());
-}
-
-INSTANTIATE_TEST_SUITE_P(TurboshaftInstructionSelectorTest,
-                         TurboshaftInstructionSelectorI8x4ShuffleTest,
-                         ::testing::ValuesIn(kDeinterleaveShuffles));
-
-namespace {
-
-struct I8x4TripleShuffleInst {
-  const char* constructor_name;
-  ArchOpcode first_arch_opcode;
-  ArchOpcode second_arch_opcode;
-  ArchOpcode third_arch_opcode;
-  int lane_size;
-  const std::array<uint8_t, 4> shuffle;
-};
-
-std::ostream& operator<<(std::ostream& os, const I8x4TripleShuffleInst& inst) {
-  return os << inst.constructor_name;
-}
-
-const I8x4TripleShuffleInst kQuarterDeinterleaveShuffles[] = {
-    {"Even, Even, Even",
-     kArm64S128UnzipLeft,
-     kArm64S128UnzipLeft,
-     kArm64S128UnzipLeft,
-     8,
-     {{0, 8, 16, 24}}},
-    {"Odd, Even, Even",
-     kArm64S128UnzipRight,
-     kArm64S128UnzipLeft,
-     kArm64S128UnzipLeft,
-     8,
-     {{1, 9, 17, 25}}},
-    {"Even, Odd, Even",
-     kArm64S128UnzipLeft,
-     kArm64S128UnzipRight,
-     kArm64S128UnzipLeft,
-     8,
-     {{2, 10, 18, 26}}},
-    {"Odd, Odd, Even",
-     kArm64S128UnzipRight,
-     kArm64S128UnzipRight,
-     kArm64S128UnzipLeft,
-     8,
-     {{3, 11, 19, 27}}},
-    {"Even, Even, Odd",
-     kArm64S128UnzipLeft,
-     kArm64S128UnzipLeft,
-     kArm64S128UnzipRight,
-     8,
-     {{4, 12, 20, 28}}},
-    {"Odd, Even, Odd",
-     kArm64S128UnzipRight,
-     kArm64S128UnzipLeft,
-     kArm64S128UnzipRight,
-     8,
-     {{5, 13, 21, 29}}},
-    {"Even, Odd, Odd",
-     kArm64S128UnzipLeft,
-     kArm64S128UnzipRight,
-     kArm64S128UnzipRight,
-     8,
-     {{6, 14, 22, 30}}},
-    {"Odd, Odd, Odd",
-     kArm64S128UnzipRight,
-     kArm64S128UnzipRight,
-     kArm64S128UnzipRight,
-     8,
-     {{7, 15, 23, 31}}},
-};
-
-}  // namespace
-
-using TurboshaftInstructionSelectorI8x4TripleShuffleTest =
-    TurboshaftInstructionSelectorTestWithParam<I8x4TripleShuffleInst>;
-
-TEST_P(TurboshaftInstructionSelectorI8x4TripleShuffleTest,
-       S128Deinterleave4ThreeStage) {
-  const I8x4TripleShuffleInst inst = GetParam();
-  const MachineType type = MachineType::Simd128();
-  StreamBuilder m(this, type, type, type, type);
-  m.Return(m.Simd128Shuffle(m.Parameter(0), m.Parameter(1),
-                            Simd128ShuffleOp::Kind::kI8x4,
-                            inst.shuffle.data()));
-  Stream s = m.Build();
-
-  ASSERT_EQ(3U, s.size());
-  EXPECT_EQ(inst.first_arch_opcode, s[0]->arch_opcode());
-  EXPECT_EQ(inst.lane_size,
-            LaneSizeBits(LaneSizeField::decode(s[0]->opcode())));
-  EXPECT_EQ(inst.second_arch_opcode, s[1]->arch_opcode());
-  EXPECT_EQ(inst.lane_size,
-            LaneSizeBits(LaneSizeField::decode(s[1]->opcode())));
-  EXPECT_EQ(inst.third_arch_opcode, s[2]->arch_opcode());
-  EXPECT_EQ(inst.lane_size,
-            LaneSizeBits(LaneSizeField::decode(s[2]->opcode())));
-
-  // First shuffle consumes both inputs.
-  EXPECT_EQ(s.ToVreg(m.Parameter(0)), s.ToVreg(s[0]->InputAt(0)));
-  EXPECT_EQ(s.ToVreg(m.Parameter(1)), s.ToVreg(s[0]->InputAt(1)));
-  EXPECT_EQ(1U, s[0]->OutputCount());
-
-  // Second shuffle operates on the temp produced by the first.
-  EXPECT_EQ(s.ToVreg(s[0]->Output()), s.ToVreg(s[1]->InputAt(0)));
-  EXPECT_EQ(s.ToVreg(s[0]->Output()), s.ToVreg(s[1]->InputAt(1)));
-  EXPECT_EQ(1U, s[1]->OutputCount());
-
-  // Third shuffle consumes the second's output and produces the result.
-  EXPECT_EQ(s.ToVreg(s[1]->Output()), s.ToVreg(s[2]->InputAt(0)));
-  EXPECT_EQ(s.ToVreg(s[1]->Output()), s.ToVreg(s[2]->InputAt(1)));
-  EXPECT_EQ(1U, s[2]->OutputCount());
-}
-
-INSTANTIATE_TEST_SUITE_P(TurboshaftInstructionSelectorTest,
-                         TurboshaftInstructionSelectorI8x4TripleShuffleTest,
-                         ::testing::ValuesIn(kQuarterDeinterleaveShuffles));
-
-namespace {
-
 struct DupAndShuffleInst {
   const char* constructor_name;
   ArchOpcode arch_opcode;
@@ -5310,6 +5412,14 @@ const DupAndShuffleInst kDupAndShuffles[] = {
      0,
      true,
      {{2, 3, 6, 7, 10, 11, 14, 15, 0, 1, 0, 1, 0, 1, 0, 1}}},
+    {"Dup 5 and swizzle ZipLeft",
+     kArm64S128ZipLeft,
+     3,
+     0,
+     8,
+     5,
+     true,
+     {{0, 0, 1, 1, 2, 2, 3, 3, 5, 5, 5, 5, 5, 5, 5, 5}}},
     {"Dup 8 and UnzipRight",
      kArm64S128UnzipRight,
      3,
@@ -5975,7 +6085,7 @@ TEST_F(TurboshaftInstructionSelectorTest, Shuffle8x4Test) {
 
 namespace {
 
-struct AddSubHighNarrowConvertConfig {
+struct AddSubHighNarrowTruncateConfig {
   const char* name;
   TSBinop operation;
   int lane_size;
@@ -5986,36 +6096,43 @@ struct AddSubHighNarrowConvertConfig {
 };
 
 std::ostream& operator<<(std::ostream& os,
-                         const AddSubHighNarrowConvertConfig& config) {
+                         const AddSubHighNarrowTruncateConfig& config) {
   return os << config.name;
 }
 
-const AddSubHighNarrowConvertConfig kAddSubHighNarrowConvertConfigs[] = {
-    {"I16x8SConvertI32x4Add", TSBinop::kI16x8SConvertI32x4, 32,
+const AddSubHighNarrowTruncateConfig kAddSubHighNarrowTruncateConfigs[] = {
+    {"I16x8TruncateI32x4AddShrS", TSBinop::kI16x8TruncateI32x4, 32,
      TSBinop::kI32x4Add, TSBinop::kI32x4ShrS, kArm64Addhn, kArm64Addhn2},
-    {"I16x8SConvertI32x4Sub", TSBinop::kI16x8SConvertI32x4, 32,
+    {"I16x8TruncateI32x4SubShrS", TSBinop::kI16x8TruncateI32x4, 32,
      TSBinop::kI32x4Sub, TSBinop::kI32x4ShrS, kArm64Subhn, kArm64Subhn2},
-    {"I16x8UConvertI32x4Add", TSBinop::kI16x8UConvertI32x4, 32,
+    {"I16x8TruncateI32x4AddShrU", TSBinop::kI16x8TruncateI32x4, 32,
      TSBinop::kI32x4Add, TSBinop::kI32x4ShrU, kArm64Addhn, kArm64Addhn2},
-    {"I16x8UConvertI32x4Sub", TSBinop::kI16x8UConvertI32x4, 32,
+    {"I16x8TruncateI32x4SubShrU", TSBinop::kI16x8TruncateI32x4, 32,
      TSBinop::kI32x4Sub, TSBinop::kI32x4ShrU, kArm64Subhn, kArm64Subhn2},
-    {"I8x16SConvertI16x8Add", TSBinop::kI8x16SConvertI16x8, 16,
+    {"I8x16TruncateI16x8AddShrS", TSBinop::kI8x16TruncateI16x8, 16,
      TSBinop::kI16x8Add, TSBinop::kI16x8ShrS, kArm64Addhn, kArm64Addhn2},
-    {"I8x16SConvertI16x8Sub", TSBinop::kI8x16SConvertI16x8, 16,
+    {"I8x16TruncateI16x8SubShrS", TSBinop::kI8x16TruncateI16x8, 16,
      TSBinop::kI16x8Sub, TSBinop::kI16x8ShrS, kArm64Subhn, kArm64Subhn2},
-    {"I8x16UConvertI16x8Add", TSBinop::kI8x16UConvertI16x8, 16,
+    {"I8x16TruncateI16x8AddShrU", TSBinop::kI8x16TruncateI16x8, 16,
      TSBinop::kI16x8Add, TSBinop::kI16x8ShrU, kArm64Addhn, kArm64Addhn2},
-    {"I8x16UConvertI16x8Sub", TSBinop::kI8x16UConvertI16x8, 16,
+    {"I8x16TruncateI16x8SubShrU", TSBinop::kI8x16TruncateI16x8, 16,
      TSBinop::kI16x8Sub, TSBinop::kI16x8ShrU, kArm64Subhn, kArm64Subhn2},
 };
 
 }  // namespace
 
-using TurboshaftInstructionSelectorAddSubHighNarrowConvertTest =
-    TurboshaftInstructionSelectorTestWithParam<AddSubHighNarrowConvertConfig>;
+using TurboshaftInstructionSelectorAddSubHighNarrowTruncateTest =
+    TurboshaftInstructionSelectorTestWithParam<AddSubHighNarrowTruncateConfig>;
 
-TEST_P(TurboshaftInstructionSelectorAddSubHighNarrowConvertTest,
+TEST_P(TurboshaftInstructionSelectorAddSubHighNarrowTruncateTest,
        ShiftedAddSub) {
+  // Input:
+  //   Truncate(
+  //       Shr{S,U}(Add/Sub(left_low, right_low), {8, 16}),
+  //       Shr{S,U}(Add/Sub(left_high, right_high), {8, 16}))
+  // Expected:
+  //   low = ADDHN/SUBHN(left_low, right_low)
+  //   ADDHN2/SUBHN2(low, left_high, right_high)
   const auto& param = GetParam();
   const MachineType type = MachineType::Simd128();
   StreamBuilder m(this, type, type, type, type, type);
@@ -6048,10 +6165,41 @@ TEST_P(TurboshaftInstructionSelectorAddSubHighNarrowConvertTest,
   EXPECT_EQ(s.ToVreg(result), s.ToVreg(s[1]->Output()));
 }
 
+TEST_P(TurboshaftInstructionSelectorAddSubHighNarrowTruncateTest,
+       TruncateZeroUpperHalf) {
+  // Input:
+  //   Truncate(Shr{S,U}(Add/Sub(left, right), {8, 16}), zero)
+  // Expected:
+  //   ADDHN/SUBHN(left, right)
+  const AddSubHighNarrowTruncateConfig& config = GetParam();
+  const MachineType type = MachineType::Simd128();
+  StreamBuilder builder(this, type, type, type);
+  const OpIndex value =
+      builder.Emit(config.binop, builder.Parameter(0), builder.Parameter(1));
+  const OpIndex shifted = builder.Emit(
+      config.shift, value, builder.Int32Constant(config.lane_size / 2));
+  const V<Simd128> zero = builder.Simd128Constant(Simd128ConstantOp::kZero);
+  const OpIndex result = builder.Emit(config.operation, shifted, zero);
+  builder.Return(result);
+  const Stream stream = builder.Build();
+
+  ASSERT_EQ(1U, stream.size());
+  EXPECT_EQ(config.hn_opcode, stream[0]->arch_opcode());
+  EXPECT_EQ(config.lane_size,
+            LaneSizeBits(LaneSizeField::decode(stream[0]->opcode())));
+  ASSERT_EQ(2U, stream[0]->InputCount());
+  ASSERT_EQ(1U, stream[0]->OutputCount());
+  EXPECT_EQ(stream.ToVreg(builder.Parameter(0)),
+            stream.ToVreg(stream[0]->InputAt(0)));
+  EXPECT_EQ(stream.ToVreg(builder.Parameter(1)),
+            stream.ToVreg(stream[0]->InputAt(1)));
+  EXPECT_EQ(stream.ToVreg(result), stream.ToVreg(stream[0]->Output()));
+}
+
 INSTANTIATE_TEST_SUITE_P(
     TurboshaftInstructionSelectorTest,
-    TurboshaftInstructionSelectorAddSubHighNarrowConvertTest,
-    ::testing::ValuesIn(kAddSubHighNarrowConvertConfigs));
+    TurboshaftInstructionSelectorAddSubHighNarrowTruncateTest,
+    ::testing::ValuesIn(kAddSubHighNarrowTruncateConfigs));
 
 TEST_F(TurboshaftInstructionSelectorTest, Shuffle8x8Test) {
   const MachineType type = MachineType::Simd128();
@@ -6082,134 +6230,6 @@ TEST_F(TurboshaftInstructionSelectorTest, Shuffle8x8Test) {
     EXPECT_EQ(s.ToVreg(m.Parameter(1)), s.ToVreg(s[0]->InputAt(0)));
     EXPECT_EQ(s.ToVreg(m.Parameter(1)), s.ToVreg(s[0]->InputAt(1)));
     EXPECT_EQ(1U, s[0]->OutputCount());
-  }
-  {
-    const uint8_t shuffle[] = {
-        0, 4, 8, 12, 16, 20, 24, 28,
-    };
-    StreamBuilder m(this, type, type, type, type);
-    m.Return(m.Simd128Shuffle(m.Parameter(0), m.Parameter(1),
-                              Simd128ShuffleOp::Kind::kI8x8, shuffle));
-    Stream s = m.Build();
-    ASSERT_EQ(2U, s.size());
-    EXPECT_EQ(kArm64S128UnzipLeft, s[0]->arch_opcode());
-    EXPECT_EQ(s.ToVreg(m.Parameter(0)), s.ToVreg(s[0]->InputAt(0)));
-    EXPECT_EQ(s.ToVreg(m.Parameter(1)), s.ToVreg(s[0]->InputAt(1)));
-    EXPECT_EQ(kArm64S128UnzipLeft, s[1]->arch_opcode());
-    EXPECT_EQ(s.ToVreg(s[0]->OutputAt(0)), s.ToVreg(s[1]->InputAt(0)));
-    EXPECT_EQ(s.ToVreg(s[0]->OutputAt(0)), s.ToVreg(s[1]->InputAt(1)));
-    EXPECT_EQ(1U, s[1]->OutputCount());
-  }
-  {
-    const uint8_t shuffle[] = {
-        1, 5, 9, 13, 17, 21, 25, 29,
-    };
-    StreamBuilder m(this, type, type, type, type);
-    m.Return(m.Simd128Shuffle(m.Parameter(0), m.Parameter(1),
-                              Simd128ShuffleOp::Kind::kI8x8, shuffle));
-    Stream s = m.Build();
-    ASSERT_EQ(2U, s.size());
-    EXPECT_EQ(kArm64S128UnzipRight, s[0]->arch_opcode());
-    EXPECT_EQ(s.ToVreg(m.Parameter(0)), s.ToVreg(s[0]->InputAt(0)));
-    EXPECT_EQ(s.ToVreg(m.Parameter(1)), s.ToVreg(s[0]->InputAt(1)));
-    EXPECT_EQ(kArm64S128UnzipLeft, s[1]->arch_opcode());
-    EXPECT_EQ(s.ToVreg(s[0]->OutputAt(0)), s.ToVreg(s[1]->InputAt(0)));
-    EXPECT_EQ(s.ToVreg(s[0]->OutputAt(0)), s.ToVreg(s[1]->InputAt(1)));
-    EXPECT_EQ(1U, s[1]->OutputCount());
-  }
-  {
-    const uint8_t shuffle[] = {
-        2, 6, 10, 14, 18, 22, 26, 30,
-    };
-    StreamBuilder m(this, type, type, type, type);
-    m.Return(m.Simd128Shuffle(m.Parameter(0), m.Parameter(1),
-                              Simd128ShuffleOp::Kind::kI8x8, shuffle));
-    Stream s = m.Build();
-    ASSERT_EQ(2U, s.size());
-    EXPECT_EQ(kArm64S128UnzipLeft, s[0]->arch_opcode());
-    EXPECT_EQ(s.ToVreg(m.Parameter(0)), s.ToVreg(s[0]->InputAt(0)));
-    EXPECT_EQ(s.ToVreg(m.Parameter(1)), s.ToVreg(s[0]->InputAt(1)));
-    EXPECT_EQ(kArm64S128UnzipRight, s[1]->arch_opcode());
-    EXPECT_EQ(s.ToVreg(s[0]->OutputAt(0)), s.ToVreg(s[1]->InputAt(0)));
-    EXPECT_EQ(s.ToVreg(s[0]->OutputAt(0)), s.ToVreg(s[1]->InputAt(1)));
-    EXPECT_EQ(1U, s[1]->OutputCount());
-  }
-  {
-    const uint8_t shuffle[] = {
-        3, 7, 11, 15, 19, 23, 27, 31,
-    };
-    StreamBuilder m(this, type, type, type, type);
-    m.Return(m.Simd128Shuffle(m.Parameter(0), m.Parameter(1),
-                              Simd128ShuffleOp::Kind::kI8x8, shuffle));
-    Stream s = m.Build();
-    ASSERT_EQ(2U, s.size());
-    EXPECT_EQ(kArm64S128UnzipRight, s[0]->arch_opcode());
-    EXPECT_EQ(s.ToVreg(m.Parameter(0)), s.ToVreg(s[0]->InputAt(0)));
-    EXPECT_EQ(s.ToVreg(m.Parameter(1)), s.ToVreg(s[0]->InputAt(1)));
-    EXPECT_EQ(kArm64S128UnzipRight, s[1]->arch_opcode());
-    EXPECT_EQ(s.ToVreg(s[0]->OutputAt(0)), s.ToVreg(s[1]->InputAt(0)));
-    EXPECT_EQ(s.ToVreg(s[0]->OutputAt(0)), s.ToVreg(s[1]->InputAt(1)));
-    EXPECT_EQ(1U, s[1]->OutputCount());
-  }
-  {
-    const uint8_t shuffle[] = {0, 1, 8, 9, 16, 17, 24, 25};
-    StreamBuilder m(this, type, type, type, type);
-    m.Return(m.Simd128Shuffle(m.Parameter(0), m.Parameter(1),
-                              Simd128ShuffleOp::Kind::kI8x8, shuffle));
-    Stream s = m.Build();
-    ASSERT_EQ(2U, s.size());
-    EXPECT_EQ(kArm64S128UnzipLeft, s[0]->arch_opcode());
-    EXPECT_EQ(s.ToVreg(m.Parameter(0)), s.ToVreg(s[0]->InputAt(0)));
-    EXPECT_EQ(s.ToVreg(m.Parameter(1)), s.ToVreg(s[0]->InputAt(1)));
-    EXPECT_EQ(kArm64S128UnzipLeft, s[1]->arch_opcode());
-    EXPECT_EQ(s.ToVreg(s[0]->OutputAt(0)), s.ToVreg(s[1]->InputAt(0)));
-    EXPECT_EQ(s.ToVreg(s[0]->OutputAt(0)), s.ToVreg(s[1]->InputAt(1)));
-    EXPECT_EQ(1U, s[1]->OutputCount());
-  }
-  {
-    const uint8_t shuffle[] = {2, 3, 10, 11, 18, 19, 26, 27};
-    StreamBuilder m(this, type, type, type, type);
-    m.Return(m.Simd128Shuffle(m.Parameter(0), m.Parameter(1),
-                              Simd128ShuffleOp::Kind::kI8x8, shuffle));
-    Stream s = m.Build();
-    ASSERT_EQ(2U, s.size());
-    EXPECT_EQ(kArm64S128UnzipRight, s[0]->arch_opcode());
-    EXPECT_EQ(s.ToVreg(m.Parameter(0)), s.ToVreg(s[0]->InputAt(0)));
-    EXPECT_EQ(s.ToVreg(m.Parameter(1)), s.ToVreg(s[0]->InputAt(1)));
-    EXPECT_EQ(kArm64S128UnzipLeft, s[1]->arch_opcode());
-    EXPECT_EQ(s.ToVreg(s[0]->OutputAt(0)), s.ToVreg(s[1]->InputAt(0)));
-    EXPECT_EQ(s.ToVreg(s[0]->OutputAt(0)), s.ToVreg(s[1]->InputAt(1)));
-    EXPECT_EQ(1U, s[1]->OutputCount());
-  }
-  {
-    const uint8_t shuffle[] = {4, 5, 12, 13, 20, 21, 28, 29};
-    StreamBuilder m(this, type, type, type, type);
-    m.Return(m.Simd128Shuffle(m.Parameter(0), m.Parameter(1),
-                              Simd128ShuffleOp::Kind::kI8x8, shuffle));
-    Stream s = m.Build();
-    ASSERT_EQ(2U, s.size());
-    EXPECT_EQ(kArm64S128UnzipLeft, s[0]->arch_opcode());
-    EXPECT_EQ(s.ToVreg(m.Parameter(0)), s.ToVreg(s[0]->InputAt(0)));
-    EXPECT_EQ(s.ToVreg(m.Parameter(1)), s.ToVreg(s[0]->InputAt(1)));
-    EXPECT_EQ(kArm64S128UnzipRight, s[1]->arch_opcode());
-    EXPECT_EQ(s.ToVreg(s[0]->OutputAt(0)), s.ToVreg(s[1]->InputAt(0)));
-    EXPECT_EQ(s.ToVreg(s[0]->OutputAt(0)), s.ToVreg(s[1]->InputAt(1)));
-    EXPECT_EQ(1U, s[1]->OutputCount());
-  }
-  {
-    const uint8_t shuffle[] = {6, 7, 14, 15, 22, 23, 30, 31};
-    StreamBuilder m(this, type, type, type, type);
-    m.Return(m.Simd128Shuffle(m.Parameter(0), m.Parameter(1),
-                              Simd128ShuffleOp::Kind::kI8x8, shuffle));
-    Stream s = m.Build();
-    ASSERT_EQ(2U, s.size());
-    EXPECT_EQ(kArm64S128UnzipRight, s[0]->arch_opcode());
-    EXPECT_EQ(s.ToVreg(m.Parameter(0)), s.ToVreg(s[0]->InputAt(0)));
-    EXPECT_EQ(s.ToVreg(m.Parameter(1)), s.ToVreg(s[0]->InputAt(1)));
-    EXPECT_EQ(kArm64S128UnzipRight, s[1]->arch_opcode());
-    EXPECT_EQ(s.ToVreg(s[0]->OutputAt(0)), s.ToVreg(s[1]->InputAt(0)));
-    EXPECT_EQ(s.ToVreg(s[0]->OutputAt(0)), s.ToVreg(s[1]->InputAt(1)));
-    EXPECT_EQ(1U, s[1]->OutputCount());
   }
 }
 
@@ -8320,10 +8340,10 @@ TEST_P(TurboshaftInstructionSelectorMemoryAccessTest,
         EXPECT_EQ(s.ToVreg(m.Parameter(0)), s.ToVreg(load->InputAt(0)));
       } else {
         ASSERT_EQ(2U, s.size());
-        EXPECT_EQ(offset > 0 ? kArm64Add : kArm64Sub, s[0]->arch_opcode());
+        EXPECT_EQ(kArm64Add, s[0]->arch_opcode());
         ASSERT_EQ(2U, s[0]->InputCount());
         EXPECT_EQ(s.ToVreg(m.Parameter(0)), s.ToVreg(s[0]->InputAt(0)));
-        EXPECT_EQ(std::abs(offset), s.ToInt64(s[0]->InputAt(1)));
+        EXPECT_EQ(offset, s.ToInt64(s[0]->InputAt(1)));
         ASSERT_EQ(1U, s[0]->OutputCount());
         EXPECT_EQ(s.ToVreg(s[0]->Output()), s.ToVreg(load->InputAt(0)));
       }
@@ -8406,10 +8426,10 @@ TEST_P(TurboshaftInstructionSelectorMemoryAccessTest,
         EXPECT_EQ(s.ToVreg(m.Parameter(0)), s.ToVreg(store->InputAt(1)));
       } else {
         ASSERT_EQ(2U, s.size());
-        EXPECT_EQ(offset > 0 ? kArm64Add : kArm64Sub, s[0]->arch_opcode());
+        EXPECT_EQ(kArm64Add, s[0]->arch_opcode());
         ASSERT_EQ(2U, s[0]->InputCount());
         EXPECT_EQ(s.ToVreg(m.Parameter(0)), s.ToVreg(s[0]->InputAt(0)));
-        EXPECT_EQ(std::abs(offset), s.ToInt64(s[0]->InputAt(1)));
+        EXPECT_EQ(offset, s.ToInt64(s[0]->InputAt(1)));
         ASSERT_EQ(1U, s[0]->OutputCount());
         EXPECT_EQ(s.ToVreg(s[0]->Output()), s.ToVreg(store->InputAt(1)));
       }
@@ -8506,7 +8526,7 @@ TEST_P(TurboshaftInstructionSelectorMemoryAccessTest,
        ShiftedIndexWithOtherUses) {
   const MemoryAccess memacc = GetParam();
   const int shift = memacc.memory_rep.SizeInBytesLog2();
-  // The shift is also stored, so it is not folded into the access.
+  // The shift is also stored. The access still scales x itself.
   {
     StreamBuilder m(this, memacc.memory_rep.ToMachineType(),
                     MachineType::Pointer(), MachineType::Int64());
@@ -8520,11 +8540,14 @@ TEST_P(TurboshaftInstructionSelectorMemoryAccessTest,
     ASSERT_EQ(4U, s.size());
     EXPECT_EQ(kArm64Lsl, s[0]->arch_opcode());
     EXPECT_EQ(kArm64Add, s[2]->arch_opcode());
+    EXPECT_EQ(s.ToVreg(m.Parameter(0)), s.ToVreg(s[2]->InputAt(0)));
+    EXPECT_EQ(8, s.ToInt64(s[2]->InputAt(1)));
     EXPECT_EQ(memacc.ldr_opcode, s[3]->arch_opcode());
-    EXPECT_EQ(kMode_MRR, s[3]->addressing_mode());
-    ASSERT_EQ(2U, s[3]->InputCount());
-    EXPECT_EQ(s.ToVreg(m.Parameter(0)), s.ToVreg(s[3]->InputAt(0)));
-    EXPECT_EQ(s.ToVreg(s[2]->Output()), s.ToVreg(s[3]->InputAt(1)));
+    EXPECT_EQ(kMode_Operand2_R_LSL_I, s[3]->addressing_mode());
+    ASSERT_EQ(3U, s[3]->InputCount());
+    EXPECT_EQ(s.ToVreg(s[2]->Output()), s.ToVreg(s[3]->InputAt(0)));
+    EXPECT_EQ(s.ToVreg(m.Parameter(1)), s.ToVreg(s[3]->InputAt(1)));
+    EXPECT_EQ(shift, s.ToInt32(s[3]->InputAt(2)));
   }
   {
     StreamBuilder m(this, MachineType::Int32(), MachineType::Pointer(),
@@ -8540,11 +8563,162 @@ TEST_P(TurboshaftInstructionSelectorMemoryAccessTest,
     ASSERT_EQ(4U, s.size());
     EXPECT_EQ(kArm64Lsl, s[0]->arch_opcode());
     EXPECT_EQ(kArm64Add, s[2]->arch_opcode());
+    EXPECT_EQ(s.ToVreg(m.Parameter(0)), s.ToVreg(s[2]->InputAt(0)));
     EXPECT_EQ(memacc.str_opcode, s[3]->arch_opcode());
-    EXPECT_EQ(kMode_MRR, s[3]->addressing_mode());
-    ASSERT_EQ(3U, s[3]->InputCount());
-    EXPECT_EQ(s.ToVreg(m.Parameter(0)), s.ToVreg(s[3]->InputAt(1)));
-    EXPECT_EQ(s.ToVreg(s[2]->Output()), s.ToVreg(s[3]->InputAt(2)));
+    EXPECT_EQ(kMode_Operand2_R_LSL_I, s[3]->addressing_mode());
+    ASSERT_EQ(4U, s[3]->InputCount());
+    EXPECT_EQ(s.ToVreg(s[2]->Output()), s.ToVreg(s[3]->InputAt(1)));
+    EXPECT_EQ(s.ToVreg(m.Parameter(1)), s.ToVreg(s[3]->InputAt(2)));
+    EXPECT_EQ(shift, s.ToInt32(s[3]->InputAt(3)));
+  }
+  // The add is also stored, so it stays the index.
+  {
+    StreamBuilder m(this, memacc.memory_rep.ToMachineType(),
+                    MachineType::Pointer(), MachineType::Int64());
+    OpIndex index =
+        m.Word64Add(m.Word64ShiftLeft(m.Parameter(1), m.Int32Constant(shift)),
+                    m.Int64Constant(8));
+    m.Store(MemoryRepresentation::Uint64(), m.Parameter(0), m.Int64Constant(0),
+            index, kNoWriteBarrier);
+    m.Return(
+        m.Load(memacc.memory_rep, memacc.result_rep, m.Parameter(0), index));
+    Stream s = m.Build();
+    const Instruction* load = s[s.size() - 1];
+    EXPECT_EQ(memacc.ldr_opcode, load->arch_opcode());
+    EXPECT_EQ(kMode_MRR, load->addressing_mode());
+    ASSERT_EQ(2U, load->InputCount());
+    EXPECT_EQ(s.ToVreg(m.Parameter(0)), s.ToVreg(load->InputAt(0)));
+  }
+}
+
+TEST_P(TurboshaftInstructionSelectorMemoryAccessTest,
+       OtherShiftedIndexAndOffset) {
+  const MemoryAccess memacc = GetParam();
+  // A shift that is not the scale of the access. Offset 8 is a load/store
+  // immediate for every access size.
+  const int shift = memacc.memory_rep.SizeInBytesLog2() + 1;
+  // add tmp, base, x, lsl #k; [tmp, #8]
+  {
+    StreamBuilder m(this, memacc.memory_rep.ToMachineType(),
+                    MachineType::Pointer(), MachineType::Int64());
+    OpIndex index =
+        m.Word64Add(m.Word64ShiftLeft(m.Parameter(1), m.Int32Constant(shift)),
+                    m.Int64Constant(8));
+    m.Return(
+        m.Load(memacc.memory_rep, memacc.result_rep, m.Parameter(0), index));
+    Stream s = m.Build();
+    ASSERT_EQ(2U, s.size());
+    EXPECT_EQ(kArm64Add, s[0]->arch_opcode());
+    EXPECT_EQ(kMode_Operand2_R_LSL_I, s[0]->addressing_mode());
+    ASSERT_EQ(3U, s[0]->InputCount());
+    EXPECT_EQ(s.ToVreg(m.Parameter(0)), s.ToVreg(s[0]->InputAt(0)));
+    EXPECT_EQ(s.ToVreg(m.Parameter(1)), s.ToVreg(s[0]->InputAt(1)));
+    EXPECT_EQ(shift, s.ToInt32(s[0]->InputAt(2)));
+    EXPECT_EQ(memacc.ldr_opcode, s[1]->arch_opcode());
+    EXPECT_EQ(kMode_MRI, s[1]->addressing_mode());
+    ASSERT_EQ(2U, s[1]->InputCount());
+    EXPECT_EQ(s.ToVreg(s[0]->Output()), s.ToVreg(s[1]->InputAt(0)));
+    EXPECT_EQ(8, s.ToInt32(s[1]->InputAt(1)));
+  }
+  {
+    StreamBuilder m(this, MachineType::Int32(), MachineType::Pointer(),
+                    MachineType::Int64(), memacc.memory_rep.ToMachineType());
+    OpIndex index =
+        m.Word64Add(m.Word64ShiftLeft(m.Parameter(1), m.Int32Constant(shift)),
+                    m.Int64Constant(8));
+    m.Store(memacc.memory_rep, m.Parameter(0), index, m.Parameter(2),
+            kNoWriteBarrier);
+    m.Return(m.Int32Constant(0));
+    Stream s = m.Build();
+    ASSERT_EQ(2U, s.size());
+    EXPECT_EQ(kArm64Add, s[0]->arch_opcode());
+    EXPECT_EQ(kMode_Operand2_R_LSL_I, s[0]->addressing_mode());
+    EXPECT_EQ(shift, s.ToInt32(s[0]->InputAt(2)));
+    EXPECT_EQ(memacc.str_opcode, s[1]->arch_opcode());
+    EXPECT_EQ(kMode_MRI, s[1]->addressing_mode());
+    ASSERT_EQ(3U, s[1]->InputCount());
+    EXPECT_EQ(s.ToVreg(s[0]->Output()), s.ToVreg(s[1]->InputAt(1)));
+    EXPECT_EQ(8, s.ToInt32(s[1]->InputAt(2)));
+  }
+  // An offset that is a sub immediate but not a load/store immediate stays in
+  // the index.
+  {
+    StreamBuilder m(this, memacc.memory_rep.ToMachineType(),
+                    MachineType::Pointer(), MachineType::Int64());
+    OpIndex index =
+        m.Word64Add(m.Word64ShiftLeft(m.Parameter(1), m.Int32Constant(shift)),
+                    m.Int64Constant(-300));
+    m.Return(
+        m.Load(memacc.memory_rep, memacc.result_rep, m.Parameter(0), index));
+    Stream s = m.Build();
+    const Instruction* load = s[s.size() - 1];
+    EXPECT_EQ(memacc.ldr_opcode, load->arch_opcode());
+    EXPECT_EQ(kMode_MRR, load->addressing_mode());
+  }
+}
+
+TEST_P(TurboshaftInstructionSelectorMemoryAccessTest,
+       ScaledIndexAndLoadStoreOnlyOffset) {
+  const MemoryAccess memacc = GetParam();
+  const int shift = memacc.memory_rep.SizeInBytesLog2();
+  // Every one-byte load/store immediate is also an add or sub immediate.
+  if (shift == 0) return;
+  // A scaled load/store immediate that is not an add or sub immediate.
+  const int offset = 4096 + (1 << shift);
+  // add tmp, base, x, lsl #k; [tmp, #c]
+  StreamBuilder m(this, memacc.memory_rep.ToMachineType(),
+                  MachineType::Pointer(), MachineType::Int64());
+  OpIndex index =
+      m.Word64Add(m.Word64ShiftLeft(m.Parameter(1), m.Int32Constant(shift)),
+                  m.Int64Constant(offset));
+  m.Return(m.Load(memacc.memory_rep, memacc.result_rep, m.Parameter(0), index));
+  Stream s = m.Build();
+  ASSERT_EQ(2U, s.size());
+  EXPECT_EQ(kArm64Add, s[0]->arch_opcode());
+  EXPECT_EQ(kMode_Operand2_R_LSL_I, s[0]->addressing_mode());
+  ASSERT_EQ(3U, s[0]->InputCount());
+  EXPECT_EQ(s.ToVreg(m.Parameter(0)), s.ToVreg(s[0]->InputAt(0)));
+  EXPECT_EQ(s.ToVreg(m.Parameter(1)), s.ToVreg(s[0]->InputAt(1)));
+  EXPECT_EQ(shift, s.ToInt32(s[0]->InputAt(2)));
+  EXPECT_EQ(memacc.ldr_opcode, s[1]->arch_opcode());
+  EXPECT_EQ(kMode_MRI, s[1]->addressing_mode());
+  ASSERT_EQ(2U, s[1]->InputCount());
+  EXPECT_EQ(s.ToVreg(s[0]->Output()), s.ToVreg(s[1]->InputAt(0)));
+  EXPECT_EQ(offset, s.ToInt32(s[1]->InputAt(1)));
+}
+
+TEST_P(TurboshaftInstructionSelectorMemoryAccessTest,
+       SharedShiftedIndexWithOffsets) {
+  const MemoryAccess memacc = GetParam();
+  const int shift = memacc.memory_rep.SizeInBytesLog2();
+  // Two accesses share x << k. Both scale x themselves, so no shift is left:
+  //   add tmp, base, #c; [tmp, x, lsl #k]
+  StreamBuilder m(this, MachineType::Int32(), MachineType::Pointer(),
+                  MachineType::Int64(), memacc.memory_rep.ToMachineType());
+  OpIndex shifted = m.Word64ShiftLeft(m.Parameter(1), m.Int32Constant(shift));
+  const int offsets[] = {16, 32};
+  for (int offset : offsets) {
+    m.Store(memacc.memory_rep, m.Parameter(0),
+            m.Word64Add(shifted, m.Int64Constant(offset)), m.Parameter(2),
+            kNoWriteBarrier);
+  }
+  m.Return(m.Int32Constant(0));
+  Stream s = m.Build();
+  ASSERT_EQ(4U, s.size());
+  for (int i = 0; i < 2; i++) {
+    SCOPED_TRACE(i);
+    const Instruction* add = s[2 * i];
+    const Instruction* store = s[2 * i + 1];
+    EXPECT_EQ(kArm64Add, add->arch_opcode());
+    EXPECT_EQ(kMode_None, add->addressing_mode());
+    EXPECT_EQ(s.ToVreg(m.Parameter(0)), s.ToVreg(add->InputAt(0)));
+    EXPECT_EQ(offsets[i], s.ToInt32(add->InputAt(1)));
+    EXPECT_EQ(memacc.str_opcode, store->arch_opcode());
+    EXPECT_EQ(kMode_Operand2_R_LSL_I, store->addressing_mode());
+    ASSERT_EQ(4U, store->InputCount());
+    EXPECT_EQ(s.ToVreg(add->Output()), s.ToVreg(store->InputAt(1)));
+    EXPECT_EQ(s.ToVreg(m.Parameter(1)), s.ToVreg(store->InputAt(2)));
+    EXPECT_EQ(shift, s.ToInt32(store->InputAt(3)));
   }
 }
 
@@ -8661,7 +8835,7 @@ TEST_F(TurboshaftInstructionSelectorTest, AtomicStoreWithWriteBarrier) {
   m.Return(m.Int32Constant(0));
   Stream s = m.Build(kAllExceptNopInstructions);
   ASSERT_EQ(3U, s.size());
-  EXPECT_EQ(kArm64Sub, s[0]->arch_opcode());
+  EXPECT_EQ(kArm64Add, s[0]->arch_opcode());
   EXPECT_EQ(kArchAtomicStoreWithWriteBarrier, s[1]->arch_opcode());
   EXPECT_EQ(kMode_MRR, s[1]->addressing_mode());
   EXPECT_EQ(RecordWriteModeField::decode(s[1]->opcode()),
@@ -9161,6 +9335,68 @@ TEST_F(TurboshaftInstructionSelectorTest, CmnWithImmediateOnLeft) {
       EXPECT_EQ(cmp.cond, s[0]->flags_condition());
       EXPECT_EQ(imm, s.ToInt32(s[0]->InputAt(1)));
     }
+  }
+}
+
+TEST_F(TurboshaftInstructionSelectorTest, NegatedImmediateCompareAndOverflow) {
+  // Cmp32(x, -1) keeps #-1 immediate (MacroAssembler::Cmp emits cmn w, #1).
+  {
+    StreamBuilder m(this, MachineType::Int32(), MachineType::Int32());
+    m.Return(m.Int32LessThan(m.Parameter(0), m.Int32Constant(-1)));
+    Stream s = m.Build();
+    ASSERT_EQ(1U, s.size());
+    EXPECT_EQ(kArm64Cmp32, s[0]->arch_opcode());
+    ASSERT_TRUE(s[0]->InputAt(1)->IsImmediate());
+    EXPECT_EQ(-1, s.ToInt32(s[0]->InputAt(1)));
+    EXPECT_EQ(kSignedLessThan, s[0]->flags_condition());
+  }
+  // Cmp(-4095, x) commutes operand and condition (MacroAssembler::Cmp emits
+  // cmn x, #4095).
+  {
+    StreamBuilder m(this, MachineType::Int32(), MachineType::Int64());
+    m.Return(m.Int64LessThan(m.Int64Constant(-4095), m.Parameter(0)));
+    Stream s = m.Build();
+    ASSERT_EQ(1U, s.size());
+    EXPECT_EQ(kArm64Cmp, s[0]->arch_opcode());
+    ASSERT_TRUE(s[0]->InputAt(1)->IsImmediate());
+    EXPECT_EQ(-4095, s.ToInt64(s[0]->InputAt(1)));
+    EXPECT_EQ(kSignedGreaterThan, s[0]->flags_condition());
+  }
+  // INT32_MIN cannot be negated as an arithmetic immediate.
+  {
+    StreamBuilder m(this, MachineType::Int32(), MachineType::Int32());
+    m.Return(m.Word32Equal(
+        m.Parameter(0), m.Int32Constant(std::numeric_limits<int32_t>::min())));
+    Stream s = m.Build();
+    ASSERT_EQ(1U, s.size());
+    EXPECT_EQ(kArm64Cmp32, s[0]->arch_opcode());
+    EXPECT_FALSE(s[0]->InputAt(1)->IsImmediate());
+  }
+  // Int32AddCheckOverflow(x, -6) keeps #-6 immediate (MacroAssembler::Adds
+  // emits subs w, w, #6).
+  {
+    StreamBuilder m(this, MachineType::Int32(), MachineType::Int32());
+    OpIndex n = m.Int32AddCheckOverflow(m.Parameter(0), m.Int32Constant(-6));
+    m.Return(m.Projection(n, 1));
+    Stream s = m.Build();
+    ASSERT_EQ(1U, s.size());
+    EXPECT_EQ(kArm64Add32, s[0]->arch_opcode());
+    ASSERT_TRUE(s[0]->InputAt(1)->IsImmediate());
+    EXPECT_EQ(-6, s.ToInt32(s[0]->InputAt(1)));
+    EXPECT_EQ(kOverflow, s[0]->flags_condition());
+  }
+  // Int32SubCheckOverflow(x, -6) keeps #-6 immediate (MacroAssembler::Subs
+  // emits adds w, w, #6).
+  {
+    StreamBuilder m(this, MachineType::Int32(), MachineType::Int32());
+    OpIndex n = m.Int32SubCheckOverflow(m.Parameter(0), m.Int32Constant(-6));
+    m.Return(m.Projection(n, 1));
+    Stream s = m.Build();
+    ASSERT_EQ(1U, s.size());
+    EXPECT_EQ(kArm64Sub32, s[0]->arch_opcode());
+    ASSERT_TRUE(s[0]->InputAt(1)->IsImmediate());
+    EXPECT_EQ(-6, s.ToInt32(s[0]->InputAt(1)));
+    EXPECT_EQ(kOverflow, s[0]->flags_condition());
   }
 }
 

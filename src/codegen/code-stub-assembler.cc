@@ -8,6 +8,7 @@
 
 #include <array>
 #include <functional>
+#include <iterator>
 #include <optional>
 #include <type_traits>
 
@@ -1683,19 +1684,7 @@ TNode<HeapObject> CodeStubAssembler::AllocateRaw(TNode<IntPtrT> size_in_bytes,
 
   bool needs_double_alignment = flags & AllocationFlag::kDoubleAlignment;
 
-  {
-    Label next(this);
-    GotoIf(IsRegularHeapObjectSize(size_in_bytes), &next);
-
-    TNode<Smi> runtime_flags = SmiConstant(
-        Smi::FromInt(needs_double_alignment ? kDoubleAligned : kTaggedAligned));
-    result = CallRuntime(
-        Runtime::kAllocateInYoungGeneration, NoContextConstant(),
-        SmiTag(WordShr(size_in_bytes, kTaggedSizeLog2)), runtime_flags);
-    Goto(&out);
-
-    BIND(&next);
-  }
+  GotoIfNot(IsRegularHeapObjectSize(size_in_bytes), &runtime_call);
 
   TVARIABLE(IntPtrT, adjusted_size, size_in_bytes);
 
@@ -2661,10 +2650,6 @@ TNode<Int32T> CodeStubAssembler::LoadMapBitField2(TNode<Map> map) {
       LoadObjectField<Uint8T>(map, offsetof(Map, bit_field2_)));
 }
 
-TNode<Uint32T> CodeStubAssembler::LoadMapBitField3(TNode<Map> map) {
-  return LoadObjectField<Uint32T>(map, offsetof(Map, bit_field3_));
-}
-
 TNode<Uint16T> CodeStubAssembler::LoadMapInstanceType(TNode<Map> map) {
   return LoadObjectField<Uint16T>(map, offsetof(Map, instance_type_));
 }
@@ -3523,10 +3508,10 @@ TNode<Numeric> CodeStubAssembler::LoadFixedTypedArrayElementAsTagged(
       TYPED_ARRAYS(TYPED_ARRAY_CASE)
 #undef TYPED_ARRAY_CASE
   };
-  static_assert(arraysize(elements_kinds) == arraysize(elements_kind_labels));
+  static_assert(std::size(elements_kinds) == std::size(elements_kind_labels));
 
   Switch(elements_kind, &if_unknown_type, elements_kinds, elements_kind_labels,
-         arraysize(elements_kinds));
+         std::size(elements_kinds));
 
   BIND(&if_unknown_type);
   Unreachable();
@@ -3643,7 +3628,7 @@ TNode<Object> CodeStubAssembler::LoadFixedArrayBaseElementAsTagged(
                      &if_packed_double,
                      // HOLEY_DOUBLE_ELEMENTS
                      &if_holey_double};
-  Switch(elements_kind, &if_dictionary, kinds, labels, arraysize(kinds));
+  Switch(elements_kind, &if_dictionary, kinds, labels, std::size(kinds));
 
   BIND(&if_packed);
   {
@@ -6484,6 +6469,8 @@ void CodeStubAssembler::FillFixedArrayWithValue(ElementsKind kind,
 
   // Determine the value to initialize the {array} based on the
   // {value_root_index} and the elements {kind}.
+  if (from_index == to_index) return;
+
   if (IsDoubleElementsKind(kind)) {
     if (value_root_index == RootIndex::kTheHoleValue) {
       BuildFastArrayForEach(
@@ -6506,6 +6493,68 @@ void CodeStubAssembler::FillFixedArrayWithValue(ElementsKind kind,
 #endif
     }
   } else {
+#ifdef V8_COMPRESS_POINTERS
+    if (UnalignedStoreSupported(MachineRepresentation::kWord64)) {
+      static_assert(kTaggedSize == kInt32Size);
+      static_assert(kSystemPointerSize == kInt64Size);
+      static_assert(OFFSET_OF_DATA_START(FixedArray) ==
+                    OFFSET_OF_DATA_START(FixedDoubleArray));
+      static_assert(OFFSET_OF_DATA_START(FixedArray) % kInt64Size == 0);
+      constexpr int first_element_offset =
+          OFFSET_OF_DATA_START(FixedArray) - kHeapObjectTag;
+
+#if V8_STATIC_ROOTS_BOOL
+      Tagged_t compressed = StaticReadOnlyRootsPointerTable[static_cast<size_t>(
+          value_root_index)];
+      TNode<Word64T> packed_value = Uint64Constant(
+          (static_cast<uint64_t>(compressed) << 32) | compressed);
+#else
+      TNode<Object> value = LoadRoot(value_root_index);
+      TNode<Uint64T> low = ChangeUint32ToUint64(
+          Unsigned(TruncateIntPtrToInt32(BitcastTaggedToWord(value))));
+      TNode<Word64T> packed_value =
+          Word64Or(Word64Shl(low, Uint64Constant(32)), low);
+#endif  // V8_STATIC_ROOTS_BOOL
+
+      TNode<IntPtrT> start_offset = ElementOffsetFromIndex(from_index, kind, 0);
+      TNode<IntPtrT> end_offset = ElementOffsetFromIndex(to_index, kind, 0);
+
+      intptr_t start_off;
+      intptr_t end_off;
+      if (TryToIntPtrConstant(start_offset, &start_off) &&
+          TryToIntPtrConstant(end_offset, &end_off)) {
+        intptr_t byte_length = end_off - start_off;
+        DCHECK_GE(byte_length, 0);
+        DCHECK_EQ(byte_length % kTaggedSize, 0);
+        if (byte_length <= kElementLoopUnrollThreshold * kTaggedSize) {
+          intptr_t off = first_element_offset + start_off;
+          intptr_t end = first_element_offset + end_off;
+          for (; off + kInt64Size <= end; off += kInt64Size) {
+            StoreNoWriteBarrier(MachineRepresentation::kWord64, array,
+                                IntPtrConstant(off), packed_value);
+          }
+          if (off < end) {
+            StoreNoWriteBarrier(MachineRepresentation::kWord32, array,
+                                IntPtrConstant(off),
+                                TruncateInt64ToInt32(Signed(packed_value)));
+          }
+          return;
+        }
+      }
+
+      // Pack two compressed read-only roots per Word64. A safepoint can occur
+      // between allocation and fill (see
+      // AllocateUninitializedJSArrayWithElements), so {array} may be scanned
+      // concurrently. FillElementBytesForward only emits 8-byte-aligned Word64
+      // stores, which preserves 32-bit slot atomicity.
+      TNode<IntPtrT> dst = IntPtrAdd(
+          BitcastTaggedToWord(array),
+          IntPtrAdd(start_offset, IntPtrConstant(first_element_offset)));
+      TNode<IntPtrT> byte_length = IntPtrSub(end_offset, start_offset);
+      FillElementBytesForward(dst, byte_length, packed_value, kTaggedSize);
+      return;
+    }
+#endif  // V8_COMPRESS_POINTERS
     TNode<Object> value = LoadRoot(value_root_index);
     BuildFastArrayForEach(
         array, kind, from_index, to_index,
@@ -6681,8 +6730,10 @@ void CodeStubAssembler::CopyElementBytesForward(TNode<IntPtrT> dst,
                                                 TNode<IntPtrT> src,
                                                 TNode<IntPtrT> byte_length,
                                                 int element_size) {
-  DCHECK(kInlineShortElementCopies);
+  DCHECK(Is64() && UnalignedLoadSupported(MachineRepresentation::kWord64) &&
+         UnalignedStoreSupported(MachineRepresentation::kWord64));
   DCHECK(element_size == 4 || element_size == 8);
+  CSA_DCHECK(this, IntPtrGreaterThanOrEqual(byte_length, IntPtrConstant(0)));
   TVARIABLE(RawPtrT, var_src, ReinterpretCast<RawPtrT>(src));
   TVARIABLE(RawPtrT, var_dst, ReinterpretCast<RawPtrT>(dst));
   TNode<RawPtrT> end_16 = RawPtrAdd(
@@ -6728,6 +6779,73 @@ void CodeStubAssembler::CopyElementBytesForward(TNode<IntPtrT> dst,
       TNode<Uint32T> v = Load<Uint32T>(var_src.value(), IntPtrConstant(0));
       StoreNoWriteBarrier(MachineRepresentation::kWord32, var_dst.value(),
                           IntPtrConstant(0), v);
+      Goto(&after_4);
+    }
+    BIND(&after_4);
+  }
+}
+
+void CodeStubAssembler::FillElementBytesForward(TNode<IntPtrT> dst,
+                                                TNode<IntPtrT> byte_length,
+                                                TNode<Word64T> packed_value,
+                                                int element_size) {
+  DCHECK(Is64() && UnalignedStoreSupported(MachineRepresentation::kWord64));
+  DCHECK(element_size == 4 || element_size == 8);
+  CSA_DCHECK(this, IntPtrGreaterThanOrEqual(byte_length, IntPtrConstant(0)));
+  TVARIABLE(RawPtrT, var_dst, ReinterpretCast<RawPtrT>(dst));
+  TVARIABLE(IntPtrT, var_byte_length, byte_length);
+  if (element_size == 4) {
+    // Align {dst} to 8 bytes so that all Word64 stores below are aligned.
+    Label aligned(this);
+    GotoIf(WordIsAligned(dst, kInt64Size), &aligned);
+    GotoIf(IntPtrEqual(byte_length, IntPtrConstant(0)), &aligned);
+    StoreNoWriteBarrier(MachineRepresentation::kWord32, var_dst.value(),
+                        IntPtrConstant(0),
+                        TruncateInt64ToInt32(Signed(packed_value)));
+    var_dst = RawPtrAdd(var_dst.value(), IntPtrConstant(4));
+    var_byte_length = IntPtrSub(byte_length, IntPtrConstant(4));
+    Goto(&aligned);
+    BIND(&aligned);
+  }
+  byte_length = var_byte_length.value();
+  TNode<RawPtrT> end_16 = RawPtrAdd(
+      var_dst.value(), Signed(WordAnd(byte_length, IntPtrConstant(~15))));
+
+  Label loop_16(this, {&var_dst});
+  Label after_16(this);
+  Goto(&loop_16);
+  BIND(&loop_16);
+  {
+    GotoIf(UintPtrGreaterThanOrEqual(var_dst.value(), end_16), &after_16);
+    StoreNoWriteBarrier(MachineRepresentation::kWord64, var_dst.value(),
+                        IntPtrConstant(0), packed_value);
+    StoreNoWriteBarrier(MachineRepresentation::kWord64, var_dst.value(),
+                        IntPtrConstant(8), packed_value);
+    var_dst = RawPtrAdd(var_dst.value(), IntPtrConstant(16));
+    Goto(&loop_16);
+  }
+
+  BIND(&after_16);
+  Label after_8(this);
+  GotoIf(WordEqual(WordAnd(byte_length, IntPtrConstant(8)), IntPtrConstant(0)),
+         &after_8);
+  {
+    StoreNoWriteBarrier(MachineRepresentation::kWord64, var_dst.value(),
+                        IntPtrConstant(0), packed_value);
+    var_dst = RawPtrAdd(var_dst.value(), IntPtrConstant(8));
+    Goto(&after_8);
+  }
+  BIND(&after_8);
+
+  if (element_size == 4) {
+    Label after_4(this);
+    GotoIf(
+        WordEqual(WordAnd(byte_length, IntPtrConstant(4)), IntPtrConstant(0)),
+        &after_4);
+    {
+      StoreNoWriteBarrier(MachineRepresentation::kWord32, var_dst.value(),
+                          IntPtrConstant(0),
+                          TruncateInt64ToInt32(Signed(packed_value)));
       Goto(&after_4);
     }
     BIND(&after_4);
@@ -7009,9 +7127,6 @@ void CodeStubAssembler::CopyFixedArrayElements(
       !needs_write_barrier &&
       (kTaggedSize == kDoubleSize ||
        IsDoubleElementsKind(from_kind) == IsDoubleElementsKind(to_kind));
-  TNode<UintPtrT> double_hole =
-      Is64() ? ReinterpretCast<UintPtrT>(Int64Constant(kHoleNanInt64))
-             : ReinterpretCast<UintPtrT>(Int32Constant(kHoleNanLower32));
 
   // If copying might trigger a GC, we pre-initialize the FixedArray such that
   // it's always in a consistent state.
@@ -7033,6 +7148,36 @@ void CodeStubAssembler::CopyFixedArrayElements(
     FillFixedArrayWithValue(to_kind, to_array, element_count, capacity,
                             RootIndex::kTheHoleValue);
   }
+
+  if (from_double_elements == to_double_elements && !needs_write_barrier &&
+      convert_holes == HoleConversionMode::kDontConvert && Is64() &&
+      UnalignedLoadSupported(MachineRepresentation::kWord64) &&
+      UnalignedStoreSupported(MachineRepresentation::kWord64)) {
+    static_assert(kDoubleSize == kInt64Size);
+    DCHECK_NULL(var_holes_converted);
+    // Copy raw bits forward: for doubles this skips per-element hole checks
+    // and preserves hole/undefined sNaNs; {to_array} is freshly allocated and
+    // unpublished (disjoint from {from_array}).
+    CSA_DCHECK(this,
+               Word32Or(TaggedNotEqual(from_array, to_array),
+                        IntPtrOrSmiEqual(element_count,
+                                         IntPtrOrSmiConstant<TIndex>(0))));
+    TNode<IntPtrT> src = IntPtrAdd(
+        BitcastTaggedToWord(from_array),
+        ElementOffsetFromIndex(first_element, from_kind, first_element_offset));
+    TNode<IntPtrT> dst = IntPtrAdd(BitcastTaggedToWord(to_array),
+                                   IntPtrConstant(first_element_offset));
+    TNode<IntPtrT> byte_length =
+        ElementOffsetFromIndex(element_count, from_kind, 0);
+    const int element_size = from_double_elements ? kDoubleSize : kTaggedSize;
+    CopyElementBytesForward(dst, src, byte_length, element_size);
+    Comment("] CopyFixedArrayElements");
+    return;
+  }
+
+  TNode<UintPtrT> double_hole =
+      Is64() ? ReinterpretCast<UintPtrT>(Int64Constant(kHoleNanInt64))
+             : ReinterpretCast<UintPtrT>(Int32Constant(kHoleNanLower32));
 
   TNode<IntPtrT> first_from_element_offset =
       ElementOffsetFromIndex(first_element, from_kind, 0);
@@ -9857,11 +10002,11 @@ TNode<String> ToDirectStringAssembler::TryToDirect(Label* if_bailout) {
     Label* labels[] = {
         &out, &if_iscons, &if_isexternal, &if_issliced, &if_isthin,
     };
-    static_assert(arraysize(values) == arraysize(labels));
+    static_assert(std::size(values) == std::size(labels));
 
     const TNode<Int32T> representation = Word32And(
         var_instance_type_.value(), Int32Constant(kStringRepresentationMask));
-    Switch(representation, if_bailout, values, labels, arraysize(values));
+    Switch(representation, if_bailout, values, labels, std::size(values));
 #endif
   }
 
@@ -10204,7 +10349,7 @@ TNode<String> CodeStubAssembler::NumberToString(TNode<Number> input,
   }
   BIND(&not_smi);
   {
-    result = Float64ToString(float64_input, bailout);
+    result = NonSmiFloat64ToString(float64_input, bailout);
     Goto(&done);
   }
   BIND(&done);
@@ -10295,9 +10440,9 @@ TNode<String> CodeStubAssembler::SmiToString(TNode<Smi> smi_input,
   return result.value();
 }
 
-TNode<String> CodeStubAssembler::Float64ToString(TNode<Float64T> input,
-                                                 Label* bailout) {
-  Comment("Float64ToString");
+TNode<String> CodeStubAssembler::NonSmiFloat64ToString(TNode<Float64T> input,
+                                                       Label* bailout) {
+  Comment("NonSmiFloat64ToString");
   Counters* counters = isolate()->counters();
   TVARIABLE(String, result);
   Label done(this, &result);
@@ -10362,11 +10507,20 @@ TNode<String> CodeStubAssembler::NumberToString(TNode<Number> input) {
 
 TNode<String> CodeStubAssembler::Float64ToString(TNode<Float64T> input) {
   TVARIABLE(String, result);
-  Label runtime(this, Label::kDeferred), done(this, &result);
+  Label not_smi(this), runtime(this, Label::kDeferred), done(this, &result);
 
   GotoIfForceSlowPath(&runtime);
 
-  result = Float64ToString(input, &runtime);
+  // Canonicalize Smi-valued doubles (matching NumberToString) so they hit the
+  // preallocated number string table and SmiStringCache instead of colliding in
+  // DoubleStringCache, whose low^high hash maps exact integers to few slots.
+  // Both TryFloat64ToSmi and DoubleToSmiInteger reject -0.0.
+  TNode<Smi> smi_input = TryFloat64ToSmi(input, &not_smi);
+  result = SmiToString(smi_input, &runtime);
+  Goto(&done);
+
+  BIND(&not_smi);
+  result = NonSmiFloat64ToString(input, &runtime);
   Goto(&done);
 
   BIND(&runtime);
@@ -13304,8 +13458,8 @@ void CodeStubAssembler::TryLookupElement(
       &if_rab_gsab_typedarray,
   };
   // clang-format on
-  static_assert(arraysize(values) == arraysize(labels));
-  Switch(elements_kind, if_bailout, values, labels, arraysize(values));
+  static_assert(std::size(values) == std::size(labels));
+  Switch(elements_kind, if_bailout, values, labels, std::size(values));
 
   BIND(&if_isobjectorsmi);
   {
@@ -17549,10 +17703,10 @@ TNode<Boolean> CodeStubAssembler::Equal(TNode<Object> left, TNode<Object> right,
       {
         Label if_right_heapnumber(this), if_right_bigint(this),
             if_right_string(this), if_right_boolean(this);
-        CombineFeedback(var_type_feedback, CompareOperationFeedback::kBigInt);
 
-        GotoIf(IsHeapNumberMap(right_map), &if_right_heapnumber);
         GotoIf(IsBigIntInstanceType(right_type), &if_right_bigint);
+        OverwriteFeedback(var_type_feedback, CompareOperationFeedback::kAny);
+        GotoIf(IsHeapNumberMap(right_map), &if_right_heapnumber);
         GotoIf(IsStringInstanceType(right_type), &if_right_string);
         GotoIf(IsBooleanMap(right_map), &if_right_boolean);
         Branch(IsJSReceiverInstanceType(right_type), &use_symmetry,
@@ -17560,9 +17714,6 @@ TNode<Boolean> CodeStubAssembler::Equal(TNode<Object> left, TNode<Object> right,
 
         BIND(&if_right_heapnumber);
         {
-          CombineFeedback(var_type_feedback, CompareOperationFeedback::kNumber);
-          // OverwriteFeedback(var_type_feedback,
-          // CompareOperationFeedback::kAny);
           result = CAST(CallRuntime(Runtime::kBigIntEqualToNumber,
                                     NoContextConstant(), left, right));
           Goto(&end);
@@ -17575,8 +17726,8 @@ TNode<Boolean> CodeStubAssembler::Equal(TNode<Object> left, TNode<Object> right,
             GotoIfLargeBigInt(CAST(left), &if_both_bigint);
             GotoIfLargeBigInt(CAST(right), &if_both_bigint);
 
-            OverwriteFeedback(var_type_feedback,
-                              CompareOperationFeedback::kBigInt64);
+            CombineFeedback(var_type_feedback,
+                            CompareOperationFeedback::kBigInt64);
             BigInt64Comparison(Operation::kEqual, left, right, &if_equal,
                                &if_notequal);
             BIND(&if_both_bigint);
@@ -17590,9 +17741,6 @@ TNode<Boolean> CodeStubAssembler::Equal(TNode<Object> left, TNode<Object> right,
 
         BIND(&if_right_string);
         {
-          // OverwriteFeedback(var_type_feedback,
-          // CompareOperationFeedback::kAny);
-          CombineFeedback(var_type_feedback, CompareOperationFeedback::kString);
           result = CAST(CallRuntime(Runtime::kBigIntEqualToString,
                                     NoContextConstant(), left, right));
           Goto(&end);
@@ -17600,10 +17748,6 @@ TNode<Boolean> CodeStubAssembler::Equal(TNode<Object> left, TNode<Object> right,
 
         BIND(&if_right_boolean);
         {
-          // OverwriteFeedback(var_type_feedback,
-          // CompareOperationFeedback::kAny);
-          CombineFeedback(var_type_feedback,
-                          CompareOperationFeedback::kBoolean);
           var_right =
               LoadObjectField(CAST(right), offsetof(Oddball, to_number_));
           Goto(&loop);
@@ -20306,9 +20450,9 @@ TNode<Code> CodeStubAssembler::GetSharedFunctionInfoCode(
         &check_is_wasm_resume,
 #endif  // V8_ENABLE_WEBASSEMBLY
     };
-    static_assert(arraysize(case_values) == arraysize(case_labels));
+    static_assert(std::size(case_values) == std::size(case_labels));
     Switch(data_type, &unknown_data, case_values, case_labels,
-           arraysize(case_labels));
+           std::size(case_labels));
 
     // IsFunctionTemplateInfo: API call
     BIND(&check_is_function_template_info);

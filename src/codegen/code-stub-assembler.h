@@ -859,6 +859,12 @@ class V8_EXPORT_PRIVATE CodeStubAssembler
         return UncheckedCast<A>(
             Word64Select(condition, true_value, false_value));
       }
+    } else if constexpr (std::is_convertible_v<TNode<A>, TNode<Smi>>) {
+      if (IsWordSelectSupported()) {
+        return UncheckedCast<A>(BitcastWordToTaggedSigned(WordSelect(
+            condition, BitcastTaggedToWordForTagAndSmiBits(true_value),
+            BitcastTaggedToWordForTagAndSmiBits(false_value))));
+      }
     }
     return Select<A>(
         condition, [=] { return true_value; }, [=] { return false_value; });
@@ -1500,7 +1506,7 @@ class V8_EXPORT_PRIVATE CodeStubAssembler
   // Load bit field 2 of a map.
   TNode<Int32T> LoadMapBitField2(TNode<Map> map);
   // Load bit field 3 of a map.
-  TNode<Uint32T> LoadMapBitField3(TNode<Map> map);
+  using CodeAssembler::LoadMapBitField3;
   // Load the instance type of a map.
   TNode<Uint16T> LoadMapInstanceType(TNode<Map> map);
   // Load the ElementsKind of a map.
@@ -2440,6 +2446,10 @@ class V8_EXPORT_PRIVATE CodeStubAssembler
                                        TNode<Object> originalArray,
                                        TNode<Number> len);
 
+  // Initializes [{from_index}, {to_index}) in {array} with the read-only root
+  // {value_root_index} (the_hole or undefined). Under pointer compression, may
+  // emit Word64 stores; these are 8-byte aligned unless the range is a small
+  // constant, in which case {array} must be freshly allocated / unpublished.
   template <typename TIndex>
   void FillFixedArrayWithValue(ElementsKind kind, TNode<FixedArrayBase> array,
                                TNode<TIndex> from_index, TNode<TIndex> to_index,
@@ -2529,7 +2539,9 @@ class V8_EXPORT_PRIVATE CodeStubAssembler
 
   // Copies |element_count| elements from |from_array| starting from element
   // |first_element| to |to_array| of |capacity| size respecting both array's
-  // elements kinds.
+  // elements kinds. When copying same-size elements without write barriers or
+  // hole conversion, |to_array| must be freshly allocated / unpublished
+  // (disjoint from |from_array|).
   // |convert_holes| tells the function whether to convert holes to undefined.
   // |var_holes_converted| can be used to signify that the conversion happened
   // (i.e. that there were holes). If |convert_holes_to_undefined| is
@@ -2558,6 +2570,12 @@ class V8_EXPORT_PRIVATE CodeStubAssembler
   // The regions may overlap if |dst| is below |src|.
   void CopyElementBytesForward(TNode<IntPtrT> dst, TNode<IntPtrT> src,
                                TNode<IntPtrT> byte_length, int element_size);
+
+  // Fills |byte_length| bytes at |dst| with |packed_value| inline, iterating
+  // forward. |packed_value| must hold two identical 32-bit values when
+  // |element_size| is 4. All Word64 stores are 8-byte aligned.
+  void FillElementBytesForward(TNode<IntPtrT> dst, TNode<IntPtrT> byte_length,
+                               TNode<Word64T> packed_value, int element_size);
 
   // Efficiently copy elements from one array to another. The ElementsKind
   // needs to be the same. Copy from src_elements at
@@ -3259,7 +3277,6 @@ class V8_EXPORT_PRIVATE CodeStubAssembler
   TNode<String> SmiToString(TNode<Smi> input, Label* bailout = nullptr);
 
   TNode<String> Float64ToString(TNode<Float64T> input);
-  TNode<String> Float64ToString(TNode<Float64T> input, Label* bailout);
 
   TNode<String> TryMatchPreallocatedNumberString(TNode<Int32T> value,
                                                  Label* bailout);
@@ -5121,6 +5138,10 @@ class V8_EXPORT_PRIVATE CodeStubAssembler
   TNode<Object> TryMatchRootRange(TNode<Int32T> value, unsigned range_start,
                                   RootIndex table_start, unsigned table_size,
                                   Label* out_of_range);
+
+  // Probes DoubleStringCache for a double that is not representable as a Smi;
+  // callers must run TryFloat64ToSmi first so SmiStringCache is not bypassed.
+  TNode<String> NonSmiFloat64ToString(TNode<Float64T> input, Label* bailout);
 
   // Helpers for DoubleStringCache access.
   TNode<IntPtrT> DoubleStringCacheEntryToOffset(TNode<Word32T> entry);

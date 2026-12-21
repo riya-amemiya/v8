@@ -224,16 +224,11 @@ class MarkingVerifier final : public ObjectVisitorWithCageBases,
       CHECK(current >= next_object_must_be_here_or_later);
       VisitObject(heap_->isolate(), object, this);
       next_object_must_be_here_or_later = current + size.value();
-      // The object is either part of a black area of black allocation or a
-      // regular black object.
       const MarkingBitmap* bitmap = page->marking_bitmap();
-      CHECK(bitmap->AllBitsSetInRange(MarkingBitmap::AddressToIndex(current),
-                                      MarkingBitmap::LimitAddressToIndex(
-                                          next_object_must_be_here_or_later)) ||
-            bitmap->AllBitsClearInRange(
-                MarkingBitmap::AddressToIndex(current) + 1,
-                MarkingBitmap::LimitAddressToIndex(
-                    next_object_must_be_here_or_later)));
+      CHECK(bitmap->AllBitsClearInRange(
+          MarkingBitmap::AddressToIndex(current) + 1,
+          MarkingBitmap::LimitAddressToIndex(
+              next_object_must_be_here_or_later)));
       current = next_object_must_be_here_or_later;
     }
   }
@@ -270,8 +265,7 @@ class MarkingVerifier final : public ObjectVisitorWithCageBases,
     }
 
     CHECK(HeapLayout::InReadOnlySpace(heap_object) ||
-          (v8_flags.black_allocated_pages &&
-           TrustedHeapLayout::InBlackAllocatedPage(heap_object)) ||
+          TrustedHeapLayout::InBlackAllocatedPage(heap_object) ||
           marking_state_->IsMarked(heap_object));
   }
 
@@ -308,37 +302,6 @@ class MarkingVerifier final : public ObjectVisitorWithCageBases,
 // ==================================================================
 
 namespace {
-
-class ExternalStringTableCleanerVisitor final : public RootVisitor {
- public:
-  explicit ExternalStringTableCleanerVisitor(Heap* heap) : heap_(heap) {}
-
-  void VisitRootPointers(Root root, const char* description,
-                         FullObjectSlot start, FullObjectSlot end) final {
-    // Visit all HeapObject pointers in [start, end).
-    DCHECK_EQ(static_cast<int>(root),
-              static_cast<int>(Root::kExternalStringsTable));
-    NonAtomicMarkingState* marking_state = heap_->non_atomic_marking_state();
-    Tagged<Object> the_hole = ReadOnlyRoots(heap_).the_hole_value();
-    for (FullObjectSlot p = start; p < end; ++p) {
-      Tagged<Object> o = *p;
-      if (!IsHeapObject(o)) continue;
-      Tagged<HeapObject> heap_object = Cast<HeapObject>(o);
-      if (MarkingHelper::IsMarkedOrAlwaysLive(heap_, marking_state,
-                                              heap_object)) {
-        continue;
-      }
-      // The original external string may have been internalized.
-      DCHECK(IsExternalString(o) || IsThinString(o));
-      // Set the entry to the_hole_value (as deleted). The resource is disposed
-      // by the ExternalStringResourceWrapper destructor.
-      p.store(the_hole);
-    }
-  }
-
- private:
-  Heap* heap_;
-};
 
 bool IsCppHeapMarkingFinished(
     Heap* heap, MarkingWorklists::Local* local_marking_worklists) {
@@ -1309,74 +1272,6 @@ class InternalizedStringTableCleaner final : public RootVisitor {
   int pointers_removed_ = 0;
 };
 
-#ifdef V8_COMPRESS_POINTERS
-class MarkExternalPointerFromExternalStringTable : public RootVisitor {
- public:
-  explicit MarkExternalPointerFromExternalStringTable(
-      ExternalPointerTable* shared_table, ExternalPointerTable::Space* space)
-      : visitor(shared_table, space) {}
-
-  void VisitRootPointers(Root root, const char* description,
-                         FullObjectSlot start, FullObjectSlot end) override {
-    // Visit all HeapObject pointers in [start, end).
-    for (FullObjectSlot p = start; p < end; ++p) {
-      Tagged<Object> o = *p;
-      if (IsHeapObject(o)) {
-        Tagged<HeapObject> heap_object = Cast<HeapObject>(o);
-        if (IsExternalString(heap_object)) {
-          Tagged<ExternalString> string = Cast<ExternalString>(heap_object);
-          string->VisitExternalPointers(&visitor);
-        } else {
-          // The original external string may have been internalized.
-          DCHECK(IsThinString(o));
-        }
-      }
-    }
-  }
-
- private:
-  class MarkExternalPointerTableVisitor : public ObjectVisitor {
-   public:
-    explicit MarkExternalPointerTableVisitor(ExternalPointerTable* table,
-                                             ExternalPointerTable::Space* space)
-        : table_(table), space_(space) {}
-    void VisitExternalPointer(Tagged<HeapObject> host,
-                              ExternalPointerSlot slot) override {
-      DCHECK(!slot.tag_range().IsEmpty());
-      DCHECK(IsSharedExternalPointerType(slot.tag_range()));
-      ExternalPointerHandle handle = slot.Relaxed_LoadHandle();
-      table_->Mark(space_, handle, slot.address(), slot.tag_range());
-    }
-    void VisitPointers(Tagged<HeapObject> host, ObjectSlot start,
-                       ObjectSlot end) override {
-      UNREACHABLE();
-    }
-    void VisitPointers(Tagged<HeapObject> host, MaybeObjectSlot start,
-                       MaybeObjectSlot end) override {
-      UNREACHABLE();
-    }
-    void VisitInstructionStreamPointer(Tagged<Code> host,
-                                       InstructionStreamSlot slot) override {
-      UNREACHABLE();
-    }
-    void VisitCodeTarget(Tagged<InstructionStream> host,
-                         RelocInfo* rinfo) override {
-      UNREACHABLE();
-    }
-    void VisitEmbeddedPointer(Tagged<InstructionStream> host,
-                              RelocInfo* rinfo) override {
-      UNREACHABLE();
-    }
-
-   private:
-    ExternalPointerTable* table_;
-    ExternalPointerTable::Space* space_;
-  };
-
-  MarkExternalPointerTableVisitor visitor;
-};
-#endif  // V8_COMPRESS_POINTERS
-
 // Implementation of WeakObjectRetainer for mark compact GCs. All marked objects
 // are retained.
 class MarkCompactWeakObjectRetainer final : public WeakObjectRetainer {
@@ -2221,18 +2116,6 @@ void MarkCompactCollector::MarkObjectsFromClientHeap(Isolate* client) {
       page->ReleaseSlotSet(TRUSTED_TO_SHARED_TRUSTED);
     }
   }
-
-#ifdef V8_COMPRESS_POINTERS
-  DCHECK(IsSharedExternalPointerType(kExternalStringResourceDataTag));
-  // All ExternalString resources are stored in the shared external pointer
-  // table. Mark entries from client heaps.
-  ExternalPointerTable& shared_table = client->shared_external_pointer_table();
-  ExternalPointerTable::Space* shared_space =
-      client->shared_external_pointer_space();
-  MarkExternalPointerFromExternalStringTable external_string_visitor(
-      &shared_table, shared_space);
-  client_heap->external_string_table_.Iterate(&external_string_visitor);
-#endif  // V8_COMPRESS_POINTERS
 }
 
 bool MarkCompactCollector::MarkTransitiveClosureFixpoint() {
@@ -2607,6 +2490,16 @@ bool ShouldRetainMap(Heap* heap, MarkingState* marking_state, Tagged<Map> map,
   if (age == 0) {
     // The map has aged. Do not retain this map.
     return false;
+  }
+  const auto instance_type = map->instance_type();
+  if (instance_type == JS_GENERATOR_OBJECT_TYPE ||
+      instance_type == JS_ASYNC_GENERATOR_OBJECT_TYPE) {
+    // Generator initial maps use the realm's empty function as constructor so
+    // they do not pin closures across minor GC. Check the root map instead so
+    // dead generator maps are not retained while live transition trees still
+    // are.
+    return !MarkingHelper::IsUnmarkedAndNotAlwaysLive(heap, marking_state,
+                                                      map->FindRootMap());
   }
   Tagged<Object> constructor = map->GetConstructor();
   if (!IsHeapObject(constructor) ||
@@ -2991,17 +2884,6 @@ void MarkCompactCollector::ClearNonLiveReferences() {
     }
   }
 
-  auto clear_external_string_table =
-      MakeParallelItem("ClearExternalStringTable", [this](
-                                                       ParallelItem*,
-                                                       JobDelegate* delegate) {
-        TRACE_GC1(heap_->tracer(),
-                  GCTracer::Scope::MC_CLEAR_EXTERNAL_STRING_TABLE, delegate);
-        ExternalStringTableCleanerVisitor external_visitor(heap_);
-        heap_->external_string_table_.Iterate(&external_visitor);
-        heap_->external_string_table_.CleanUp();
-      }).Enqueue(parallel_clearing_job);
-
   auto clear_weak_global_handles =
       MakeParallelItem("ClearWeakGlobalHandles", [this, isolate](
                                                      ParallelItem*,
@@ -3217,16 +3099,10 @@ void MarkCompactCollector::ClearNonLiveReferences() {
         isolate->cpp_heap_pointer_table().SweepAndCompact(
             isolate->heap()->cpp_heap_pointer_space(), isolate->counters());
       })
-      // The external string table needs to be processed first. Dropping
-      // external strings also updates their entries in the external pointer
-      // table.
-      .DependsOn(clear_external_string_table)
       // CollectPhantomCallbackData() accesses the external pointer table for
       // embedder fields.
       .DependsOn(clear_weak_global_handles)
       .Enqueue(parallel_clearing_job);
-#else
-  USE(clear_external_string_table);
 #endif  // V8_COMPRESS_POINTERS
 
 #ifdef V8_ENABLE_SANDBOX
@@ -4063,8 +3939,7 @@ void MarkCompactCollector::ClearNonTrivialWeakReferences() {
         // The value of the weak reference is alive.
         RecordSlot(slot.heap_object, HeapObjectSlot(location), value);
       } else {
-        DCHECK_IMPLIES(v8_flags.black_allocated_pages,
-                       !TrustedHeapLayout::InBlackAllocatedPage(value));
+        DCHECK(!TrustedHeapLayout::InBlackAllocatedPage(value));
         Tagged<Map> dead_map;
         if (!TryCast<Map>(value, &dead_map) ||
             !SpecialClearMapSlot(slot.heap_object, dead_map, slot.slot)) {
@@ -4456,20 +4331,6 @@ class PointersUpdatingVisitor final : public ObjectVisitorWithCageBases,
 
   IsolateForSandbox isolate_;
 };
-
-static Tagged<String> UpdateReferenceInExternalStringTableEntry(
-    Heap* heap, FullObjectSlot p) {
-  Tagged<HeapObject> old_string = Cast<HeapObject>(*p);
-  MapWord map_word = old_string->map_word(kRelaxedLoad);
-
-  if (map_word.IsForwardingAddress()) {
-    Tagged<String> new_string =
-        Cast<String>(map_word.ToForwardingAddress(old_string));
-    return new_string;
-  }
-
-  return Cast<String>(*p);
-}
 
 void MarkCompactCollector::EvacuatePrologue() {
   // New space.
@@ -5113,8 +4974,7 @@ void MarkCompactCollector::EvacuatePagesInParallel() {
       LargePage* current = *(it++);
       Tagged<HeapObject> object = current->GetObject();
       // The black-allocated flag was already cleared in SweepLargeSpace().
-      DCHECK_IMPLIES(v8_flags.black_allocated_pages,
-                     !TrustedHeapLayout::InBlackAllocatedPage(object));
+      DCHECK(!TrustedHeapLayout::InBlackAllocatedPage(object));
       if (marking_state_->IsMarked(object)) {
         heap_->lo_space()->PromoteNewLargeObject(current);
         current->set_will_be_promoted(true);
@@ -5638,12 +5498,10 @@ void MarkCompactCollector::UpdatePointersAfterEvacuation() {
   {
     TRACE_GC(heap_->tracer(),
              GCTracer::Scope::MC_EVACUATE_UPDATE_POINTERS_TO_NEW_ROOTS);
-    // The external string table is updated at the end.
     PointersUpdatingVisitor updating_visitor(heap_);
     heap_->IterateRootsIncludingClients(
         &updating_visitor,
-        base::EnumSet<SkipRoot>{SkipRoot::kExternalStringTable,
-                                SkipRoot::kConservativeStack,
+        base::EnumSet<SkipRoot>{SkipRoot::kConservativeStack,
                                 SkipRoot::kReadOnlyBuiltins});
   }
 
@@ -5706,10 +5564,6 @@ void MarkCompactCollector::UpdatePointersAfterEvacuation() {
   {
     TRACE_GC(heap_->tracer(),
              GCTracer::Scope::MC_EVACUATE_UPDATE_POINTERS_WEAK);
-    // Update pointers from external string table.
-    heap_->external_string_table_.UpdateReferences(
-        &UpdateReferenceInExternalStringTableEntry);
-
     EvacuationWeakObjectRetainer evacuation_object_retainer;
     heap_->ProcessWeakListRoots(&evacuation_object_retainer);
   }
@@ -5889,8 +5743,7 @@ void ReRecordPage(Heap* heap, Address failed_start, NormalPage* page) {
   // might not have recorded them in first place.
 
   // Remove mark bits in evacuated area.
-  page->marking_bitmap()->ClearRange<AccessMode::NON_ATOMIC>(
-      MarkingBitmap::AddressToIndex(page->area_start()),
+  page->marking_bitmap()->ClearUntil(
       MarkingBitmap::LimitAddressToIndex(failed_start));
 
   // Remove outdated slots.

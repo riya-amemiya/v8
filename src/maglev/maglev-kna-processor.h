@@ -5,6 +5,7 @@
 #ifndef V8_MAGLEV_MAGLEV_KNA_PROCESSOR_H_
 #define V8_MAGLEV_MAGLEV_KNA_PROCESSOR_H_
 
+#include <algorithm>
 #include <type_traits>
 
 #include "src/base/base-export.h"
@@ -226,7 +227,11 @@ class RecomputeKnownNodeAspectsProcessor {
   template <IsNodeT NodeT>
   ProcessResult Process(NodeT* node, const ProcessingState& state) {
     current_node_ = node;
-    MarkPossibleSideEffect(node);
+    if constexpr (!std::is_same_v<NodeT, TransitionElementsKind>) {
+      MarkPossibleSideEffect(node);
+    } else {
+      static_assert(!TransitionElementsKind::kProperties.can_throw());
+    }
     if constexpr (NodeT::kProperties.can_throw()) {
       ProcessThrowingNode(node);
     }
@@ -582,15 +587,8 @@ class RecomputeKnownNodeAspectsProcessor {
   // alternative of its input, so a later tagging use can reuse it.
   template <typename NodeT>
   void RegisterTaggedAlternative(NodeT* tagged) {
-    if constexpr (requires { tagged->conversion_mode(); }) {
-      // GetTaggedValue only creates Smi-canonicalizing taggings, so a
-      // kForceHeapNumber tagging must not become the tagged alternative.
-      // TODO(b/496266449): This might need revisiting if we encode Sminess in
-      // the representation rather than in the type.
-      if (tagged->conversion_mode() == NumberConversionMode::kForceHeapNumber) {
-        return;
-      }
-    }
+    static_assert(NodeT::kProperties.value_representation() !=
+                  ValueRepresentation::kTaggedPointer);
     // Like in GetTaggedValue, an existing tagged alternative is kept, even if
     // the input later gets a Smi type and an UnsafeSmiTag would be possible.
     NodeInfo* info = GetOrCreateInfoFor(tagged->input_node(0));
@@ -599,6 +597,12 @@ class RecomputeKnownNodeAspectsProcessor {
     }
   }
 
+// Int32ToHeapNumber, Float64ToHeapNumber, and
+// HoleyFloat64ToHeapNumberOrUndefined are intentionally omitted because
+// GetTaggedValue / GetSmiValue assume alternative().tagged() is
+// Smi-canonicalizing.
+// TODO(496266449): Cache kTaggedPointer conversions once alternative() tracks
+// them separately.
 #define PROCESS_TAGGING_CONV(Node)        \
   ProcessResult ProcessNode(Node* node) { \
     RegisterTaggedAlternative(node);      \
@@ -631,6 +635,14 @@ class RecomputeKnownNodeAspectsProcessor {
     return RecordMaps(node->ReceiverInput().node(), node->maps());
   }
 
+  ProcessResult ProcessNode(CheckHomomorphicMap* node) {
+    // Homomorphic IC caches reject Smis and all instance types <=
+    // LAST_SPECIAL_RECEIVER_TYPE, so a passing check guarantees a JSReceiver.
+    static_assert(FIRST_JS_RECEIVER_TYPE <= LAST_SPECIAL_RECEIVER_TYPE);
+    static_assert(LAST_JS_RECEIVER_TYPE == LAST_HEAP_OBJECT_TYPE);
+    return RecordType(node->ObjectInput().node(), NodeType::kJSReceiver);
+  }
+
   ProcessResult ProcessNode(StoreMap* node) {
     compiler::MapRef map = node->map();
     ValueNode* object = node->ValueInput().node();
@@ -640,6 +652,62 @@ class RecomputeKnownNodeAspectsProcessor {
       return OnContradiction();
     }
     if (!map.is_stable()) {
+      known_node_aspects().MarkSideEffectsRequireInvalidation();
+    }
+    return ProcessResult::kContinue;
+  }
+
+  ProcessResult ProcessNode(TransitionElementsKind* node) {
+    ValueNode* object = node->ObjectInput().node();
+    // Capture {object}'s fresh possible maps before MarkPossibleSideEffect
+    // marks source-map aliases stale. Only refresh {object}'s maps if they
+    // were already fresh and matched at least one transition source; otherwise
+    // keep the existing unknown/stale state.
+    PossibleMaps updated_maps;
+    bool matched_source = false;
+    bool any_map_is_unstable = false;
+    NodeType updated_type = NodeType::kNone;
+    if (const NodeInfo* info =
+            known_node_aspects().TryGetInfoWithFreshMaps(object)) {
+      compiler::MapRef target = node->transition_target();
+      for (compiler::MapRef map : info->possible_maps()) {
+        compiler::MapRef next = map;
+        if (std::ranges::any_of(
+                node->transition_sources(),
+                [&](compiler::MapRef source) { return source.equals(map); })) {
+          next = target;
+          matched_source = true;
+        }
+        updated_maps.insert(next, zone());
+        any_map_is_unstable |= !next.is_stable();
+        updated_type =
+            UnionType(updated_type, StaticTypeForMap(next, broker()));
+      }
+    }
+    MarkPossibleSideEffect(node);
+    if (matched_source) {
+      if (!GetOrCreateInfoFor(object)->SetPossibleMaps(
+              updated_maps, any_map_is_unstable, updated_type, broker(),
+              known_node_aspects())) {
+        return OnContradiction();
+      }
+      if (any_map_is_unstable) {
+        known_node_aspects().MarkSideEffectsRequireInvalidation();
+      }
+    }
+    return ProcessResult::kContinue;
+  }
+
+  ProcessResult ProcessNode(TransitionElementsKindOrCheckMap* node) {
+    compiler::MapRef target = node->transition_target();
+    ValueNode* object = node->ObjectInput().node();
+    if (!GetOrCreateInfoFor(object)->SetPossibleMaps(
+            PossibleMaps{target}, !target.is_stable(),
+            StaticTypeForMap(target, broker()), broker(),
+            known_node_aspects())) {
+      return OnContradiction();
+    }
+    if (!target.is_stable()) {
       known_node_aspects().MarkSideEffectsRequireInvalidation();
     }
     return ProcessResult::kContinue;

@@ -1094,9 +1094,84 @@ StubCache* IC::stub_cache() {
   }
 }
 
+namespace {
+
+enum class InlineStubCacheResult {
+  kInlined,
+  kSkipInvalidated,
+  kFallbackToHandler,
+};
+
+InlineStubCacheResult TrySetInlineLoadStubCache(Isolate* isolate,
+                                                Tagged<Name> name,
+                                                Tagged<Map> map,
+                                                Tagged<MaybeObject> handler) {
+  // Only inline strong LoadHandlers representing prototype-chain loads
+  // (kNonExistent or kConstantFromPrototype) whose value is a non-young
+  // main-cage HeapObject (never a Smi, so hot Smi handlers in StubCache can
+  // dispatch on TaggedIsSmi(value) without loading validity_cell).
+  Tagged<HeapObject> handler_obj;
+  if (!handler.GetHeapObjectIfStrong(&handler_obj) ||
+      !IsLoadHandler(handler_obj)) {
+    return InlineStubCacheResult::kFallbackToHandler;
+  }
+  Tagged<LoadHandler> load_handler = Cast<LoadHandler>(handler_obj);
+
+  Tagged<Object> maybe_cell = load_handler->validity_cell();
+  if (!IsCell(maybe_cell)) return InlineStubCacheResult::kFallbackToHandler;
+  Tagged<Cell> validity_cell = Cast<Cell>(maybe_cell);
+  if (validity_cell->maybe_value() == Map::kPrototypeChainInvalid) {
+    // Skip installing already-invalidated handlers (e.g. from
+    // CopyICToMegamorphicCache) so they don't evict live entries.
+    return InlineStubCacheResult::kSkipInvalidated;
+  }
+  if (HeapLayout::InYoungGeneration(validity_cell)) {
+    return InlineStubCacheResult::kFallbackToHandler;
+  }
+
+  Tagged<Object> maybe_smi_handler = load_handler->smi_handler();
+  if (!IsSmi(maybe_smi_handler)) {
+    return InlineStubCacheResult::kFallbackToHandler;
+  }
+  int smi_value = Cast<Smi>(maybe_smi_handler).value();
+  if (LoadHandler::DoAccessCheckOnLookupStartObjectBits::decode(smi_value) ||
+      LoadHandler::LookupOnLookupStartObjectBits::decode(smi_value) ||
+      map->is_dictionary_map() || map->is_access_check_needed() ||
+      map->has_named_interceptor() || IsPrimitiveMap(map)) {
+    return InlineStubCacheResult::kFallbackToHandler;
+  }
+
+  LoadHandler::Kind kind = LoadHandler::KindBits::decode(smi_value);
+  Tagged<HeapObject> inline_value;
+  if (kind == LoadHandler::Kind::kNonExistent) {
+    inline_value = ReadOnlyRoots(isolate).undefined_value();
+  } else if (kind == LoadHandler::Kind::kConstantFromPrototype) {
+    if (!load_handler->data1().GetHeapObjectIfWeak(&inline_value) ||
+        HeapLayout::InYoungGeneration(inline_value)) {
+      return InlineStubCacheResult::kFallbackToHandler;
+    }
+    DCHECK(!IsSharedFunctionInfo(inline_value));
+  } else {
+    return InlineStubCacheResult::kFallbackToHandler;
+  }
+
+#ifdef V8_COMPRESS_POINTERS
+  if (!Tagged<MaybeObject>(validity_cell).IsInMainCageBase() ||
+      !Tagged<MaybeObject>(inline_value).IsInMainCageBase()) {
+    return InlineStubCacheResult::kFallbackToHandler;
+  }
+#endif  // V8_COMPRESS_POINTERS
+
+  isolate->load_stub_cache()->Set(name, map, inline_value, validity_cell);
+  return InlineStubCacheResult::kInlined;
+}
+
+}  // namespace
+
 void IC::UpdateMegamorphicCache(DirectHandle<Map> map, DirectHandle<Name> name,
                                 const MaybeObjectDirectHandle& handler) {
   if (!IsAnyHas()) {
+    DCHECK(!IsLoadGlobalIC());
     if (LoadHandler::IsFastProxyHandler(*handler)) {
       // Special case for FastProxy: if we are seeing the same map again,
       // this means the inner loadIC or the inner callIC missed. We downgrade
@@ -1104,6 +1179,15 @@ void IC::UpdateMegamorphicCache(DirectHandle<Map> map, DirectHandle<Name> name,
       stub_cache()->Set(
           *name, *map,
           *MaybeObjectDirectHandle(LoadHandler::LoadProxy(isolate())));
+    } else if (IsAnyLoad()) {
+      switch (TrySetInlineLoadStubCache(isolate(), *name, *map, *handler)) {
+        case InlineStubCacheResult::kInlined:
+        case InlineStubCacheResult::kSkipInvalidated:
+          return;
+        case InlineStubCacheResult::kFallbackToHandler:
+          stub_cache()->Set(*name, *map, *handler);
+          return;
+      }
     } else {
       stub_cache()->Set(*name, *map, *handler);
     }
@@ -4396,10 +4480,15 @@ RUNTIME_FUNCTION(Runtime_StoreCallbackProperty) {
 
 namespace {
 
-bool MaybeCanCloneObjectForObjectAssign(DirectHandle<JSReceiver> source,
-                                        DirectHandle<Map> source_map,
-                                        DirectHandle<JSReceiver> target,
-                                        Isolate* isolate) {
+enum class ObjectAssignCloneResult {
+  kCanClone,
+  kCannotClone,
+  kException,
+};
+
+V8_WARN_UNUSED_RESULT ObjectAssignCloneResult CanCloneObjectForObjectAssign(
+    DirectHandle<JSReceiver> source, DirectHandle<Map> source_map,
+    DirectHandle<JSReceiver> target, Isolate* isolate) {
   FastCloneObjectMode clone_mode =
       GetCloneModeForMap(source_map, false, isolate);
   switch (clone_mode) {
@@ -4407,7 +4496,7 @@ bool MaybeCanCloneObjectForObjectAssign(DirectHandle<JSReceiver> source,
     case FastCloneObjectMode::kDifferentMap:
       break;
     case FastCloneObjectMode::kNotSupported:
-      return false;
+      return ObjectAssignCloneResult::kCannotClone;
     case FastCloneObjectMode::kEmptyObject:
     case FastCloneObjectMode::kMaybeSupported:
       // Cannot happen since we should only be called with JSObjects.
@@ -4417,10 +4506,11 @@ bool MaybeCanCloneObjectForObjectAssign(DirectHandle<JSReceiver> source,
   // We need to be sure that there are no setters or other nastiness installed
   // on the Object.prototype which clash with the properties we intende to copy.
   DirectHandle<FixedArray> keys;
-  auto res =
+  ASSIGN_RETURN_ON_EXCEPTION_VALUE(
+      isolate, keys,
       KeyAccumulator::GetKeys(isolate, source, KeyCollectionMode::kOwnOnly,
-                              ONLY_ENUMERABLE, GetKeysConversion::kKeepNumbers);
-  CHECK(res.ToHandle(&keys));
+                              ONLY_ENUMERABLE, GetKeysConversion::kKeepNumbers),
+      ObjectAssignCloneResult::kException);
   const uint32_t keys_len = keys->length().value();
   for (uint32_t i = 0; i < keys_len; ++i) {
     Handle<Object> next_key(keys->get(i), isolate);
@@ -4431,7 +4521,7 @@ bool MaybeCanCloneObjectForObjectAssign(DirectHandle<JSReceiver> source,
         continue;
       case LookupIterator::DATA:
         if (it.property_attributes() & PropertyAttributes::READ_ONLY) {
-          return false;
+          return ObjectAssignCloneResult::kCannotClone;
         }
         continue;
 
@@ -4443,13 +4533,13 @@ bool MaybeCanCloneObjectForObjectAssign(DirectHandle<JSReceiver> source,
       case LookupIterator::WASM_OBJECT:
       case LookupIterator::TYPED_ARRAY_INDEX_NOT_FOUND:
       case LookupIterator::ACCESSOR:
-        return false;
+        return ObjectAssignCloneResult::kCannotClone;
       case LookupIterator::STRING_LOOKUP_START_OBJECT:
         UNREACHABLE();
     }
     UNREACHABLE();
   }
-  return true;
+  return ObjectAssignCloneResult::kCanClone;
 }
 
 }  // namespace
@@ -4511,29 +4601,35 @@ RUNTIME_FUNCTION(Runtime_ObjectAssignTryFastcase) {
     return roots.undefined_value();
   }
 
-  if (MaybeCanCloneObjectForObjectAssign(source, source_map, target, isolate)) {
-    CHECK(target->map()->OnlyHasSimpleProperties());
-    Maybe<bool> res = JSReceiver::SetOrCopyDataProperties(
-        isolate, target, source, PropertiesEnumerationMode::kEnumerationOrder);
-    DCHECK(res.FromJust());
-    USE(res);
-    Handle<Map> clone_target_map = handle(target->map(), isolate);
-    if (clone_target_map->IsInobjectSlackTrackingInProgress()) {
-      return roots.true_value();
-    }
-    if (CanFastCloneObjectToObjectLiteral(source_map, clone_target_map,
-                                          target_map, false, isolate)) {
-      CHECK(target->map()->OnlyHasSimpleProperties());
-      UpdateCache(clone_target_map);
-    } else {
+  switch (CanCloneObjectForObjectAssign(source, source_map, target, isolate)) {
+    case ObjectAssignCloneResult::kException:
+      return roots.exception();
+    case ObjectAssignCloneResult::kCannotClone:
       UpdateCacheNotClonable();
-    }
-    // We already did the copying here. Thus, returning true to cause the
-    // CSA builtin to skip assigning anything.
+      return roots.undefined_value();
+    case ObjectAssignCloneResult::kCanClone:
+      break;
+  }
+
+  CHECK(target->map()->OnlyHasSimpleProperties());
+  Maybe<bool> res = JSReceiver::SetOrCopyDataProperties(
+      isolate, target, source, PropertiesEnumerationMode::kEnumerationOrder);
+  if (res.IsNothing()) return roots.exception();
+  DCHECK(res.FromJust());
+  Handle<Map> clone_target_map = handle(target->map(), isolate);
+  if (clone_target_map->IsInobjectSlackTrackingInProgress()) {
     return roots.true_value();
   }
-  UpdateCacheNotClonable();
-  return roots.undefined_value();
+  if (CanFastCloneObjectToObjectLiteral(source_map, clone_target_map,
+                                        target_map, false, isolate)) {
+    CHECK(target->map()->OnlyHasSimpleProperties());
+    UpdateCache(clone_target_map);
+  } else {
+    UpdateCacheNotClonable();
+  }
+  // We already did the copying here. Thus, returning true to cause the
+  // CSA builtin to skip assigning anything.
+  return roots.true_value();
 }
 
 /**

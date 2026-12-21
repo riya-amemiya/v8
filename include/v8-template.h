@@ -58,9 +58,6 @@ class V8_EXPORT Template : public Data {
   void Set(Local<Name> name, Local<Data> value,
            PropertyAttribute attributes = None);
   void SetPrivate(Local<Private> name, Local<Data> value);
-  V8_DEPRECATED("Use the 2-parameter version without PropertyAttribute.")
-  void SetPrivate(Local<Private> name, Local<Data> value,
-                  PropertyAttribute attributes);
   V8_INLINE void Set(Isolate* isolate, const char* name, Local<Data> value,
                      PropertyAttribute attributes = None);
 
@@ -219,10 +216,6 @@ using NamedPropertyGetterCallback = Intercepted (*)(
 using NamedPropertySetterCallback =
     Intercepted (*)(Local<Name> property, Local<Value> value,
                     const PropertyCallbackInfo<Boolean>& info);
-// TODO(https://crbug.com/348660658): deprecate and remove.
-using NamedPropertySetterCallbackV2  //
-    V8_DEPRECATED("Use NamedPropertySetterCallback instead.") =
-        NamedPropertySetterCallback;
 
 /**
  * Intercepts all requests that query the attributes of the property,
@@ -318,10 +311,6 @@ using NamedPropertyEnumeratorCallback =
 using NamedPropertyDefinerCallback =
     Intercepted (*)(Local<Name> property, const PropertyDescriptor& desc,
                     const PropertyCallbackInfo<Boolean>& info);
-// TODO(https://crbug.com/348660658): deprecate and remove.
-using NamedPropertyDefinerCallbackV2  //
-    V8_DEPRECATED("Use NamedPropertyDefinerCallback instead.") =
-        NamedPropertyDefinerCallback;
 
 /**
  * Interceptor for [[GetOwnProperty]] requests on an object.

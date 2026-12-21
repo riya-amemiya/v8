@@ -1868,8 +1868,10 @@ struct BuiltinCallDescriptor {
 
     static constexpr bool kNeedsFrameState = false;
     static constexpr bool kNeedsContext = true;
-    static constexpr Operator::Properties kProperties = Operator::kNoWrite;
-    static constexpr OpEffects kEffects = base_effects.CanThrowOrTrap();
+    static constexpr Operator::Properties kProperties = Operator::kNoProperties;
+    // Updates WasmFastApiCallData::cached_map even when it does not throw.
+    static constexpr OpEffects kEffects =
+        base_effects.CanReadMemory().CanWriteHeapMemory().CanThrowOrTrap();
   };
 
   struct WasmPropagateException : public Descriptor<WasmPropagateException> {
@@ -1883,44 +1885,52 @@ struct BuiltinCallDescriptor {
     static constexpr OpEffects kEffects = base_effects.CanCallAnything();
   };
 
+  // WasmFX stack-switching builtins consume/produce raw off-heap arg/result
+  // buffers (holding unrooted tagged pointers or retired stack frames), so they
+  // need `CanDoRawHeapAccess()` to prevent allocations/GCs from being reordered
+  // between buffer accesses and the call.
   struct WasmFXResume : public Descriptor<WasmFXResume> {
     static constexpr auto kFunction = Builtin::kWasmFXResume;
-    // Target stack and arg buffer.
-    using arguments_t = std::tuple<V<WordPtr>, V<WordPtr>>;
+    // Target stack, arg buffer, and effect handler slice (or nullptr).
+    using arguments_t = std::tuple<V<WordPtr>, V<WordPtr>, V<WordPtr>>;
     // Return values buffer.
     using results_t = std::tuple<V<WordPtr>>;
 
     static constexpr bool kNeedsFrameState = false;
     static constexpr bool kNeedsContext = false;
     static constexpr Operator::Properties kProperties = Operator::kNoProperties;
-    static constexpr OpEffects kEffects = base_effects.CanCallAnything();
+    static constexpr OpEffects kEffects =
+        base_effects.CanCallAnything().CanDoRawHeapAccess();
   };
 
   struct WasmFXResumeThrow : public Descriptor<WasmFXResumeThrow> {
     static constexpr auto kFunction = Builtin::kWasmFXResumeThrow;
-    // Target stack, tag, exception array and instance.
-    using arguments_t = std::tuple<V<WordPtr>, V<WasmExceptionTag>,
-                                   V<FixedArray>, V<WasmTrustedInstanceData>>;
+    // Target stack, tag, exception array, instance, and effect handler slice.
+    using arguments_t =
+        std::tuple<V<WordPtr>, V<WasmExceptionTag>, V<FixedArray>,
+                   V<WasmTrustedInstanceData>, V<WordPtr>>;
     // Return values buffer.
     using results_t = std::tuple<V<WordPtr>>;
 
     static constexpr bool kNeedsFrameState = false;
     static constexpr bool kNeedsContext = false;
     static constexpr Operator::Properties kProperties = Operator::kNoProperties;
-    static constexpr OpEffects kEffects = base_effects.CanCallAnything();
+    static constexpr OpEffects kEffects =
+        base_effects.CanCallAnything().CanDoRawHeapAccess();
   };
 
   struct WasmFXResumeThrowRef : public Descriptor<WasmFXResumeThrowRef> {
     static constexpr auto kFunction = Builtin::kWasmFXResumeThrowRef;
-    // Target stack, and exnref.
-    using arguments_t = std::tuple<V<WordPtr>, V<Object>>;
+    // Target stack, exnref, and effect handler slice (or nullptr).
+    using arguments_t = std::tuple<V<WordPtr>, V<Object>, V<WordPtr>>;
     // Return values buffer.
     using results_t = std::tuple<V<WordPtr>>;
 
     static constexpr bool kNeedsFrameState = false;
     static constexpr bool kNeedsContext = false;
     static constexpr Operator::Properties kProperties = Operator::kNoProperties;
-    static constexpr OpEffects kEffects = base_effects.CanCallAnything();
+    static constexpr OpEffects kEffects =
+        base_effects.CanCallAnything().CanDoRawHeapAccess();
   };
 
   struct WasmFXSuspend : public Descriptor<WasmFXSuspend> {
@@ -1932,9 +1942,10 @@ struct BuiltinCallDescriptor {
     using results_t = std::tuple<V<WordPtr>>;
 
     static constexpr bool kNeedsFrameState = false;
-    static constexpr bool kNeedsContext = true;
+    static constexpr bool kNeedsContext = false;
     static constexpr Operator::Properties kProperties = Operator::kNoProperties;
-    static constexpr OpEffects kEffects = base_effects.CanCallAnything();
+    static constexpr OpEffects kEffects =
+        base_effects.CanCallAnything().CanDoRawHeapAccess();
   };
 
   struct WasmFXSwitch : public Descriptor<WasmFXSwitch> {
@@ -1949,7 +1960,8 @@ struct BuiltinCallDescriptor {
     static constexpr bool kNeedsFrameState = false;
     static constexpr bool kNeedsContext = true;
     static constexpr Operator::Properties kProperties = Operator::kNoProperties;
-    static constexpr OpEffects kEffects = base_effects.CanCallAnything();
+    static constexpr OpEffects kEffects =
+        base_effects.CanCallAnything().CanDoRawHeapAccess();
   };
 
 #endif  // V8_ENABLE_WEBASSEMBLY

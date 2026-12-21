@@ -1088,11 +1088,6 @@ void Template::SetPrivate(v8::Local<Private> name, v8::Local<Data> value) {
   Set(Local<Name>::Cast(name), value, v8::DontEnum);
 }
 
-void Template::SetPrivate(v8::Local<Private> name, v8::Local<Data> value,
-                          v8::PropertyAttribute attribute) {
-  Set(Local<Name>::Cast(name), value, attribute);
-}
-
 void Template::SetAccessorProperty(v8::Local<v8::Name> name,
                                    v8::Local<FunctionTemplate> getter,
                                    v8::Local<FunctionTemplate> setter,
@@ -3602,8 +3597,7 @@ bool ValueSerializer::Delegate::HasCustomHostObject(Isolate* v8_isolate) {
 
 Maybe<bool> ValueSerializer::Delegate::IsHostObject(Isolate* v8_isolate,
                                                     Local<Object> object) {
-  auto js_object = i::Cast<i::JSObject>(Utils::OpenDirectHandle(*object));
-  return Just<bool>(i::JSObject::GetEmbedderFieldCount(js_object->map()));
+  return Just(object->IsApiWrapper());
 }
 
 Maybe<uint32_t> ValueSerializer::Delegate::GetSharedArrayBufferId(
@@ -7313,17 +7307,21 @@ void Context::SetMicrotaskQueue(v8::MicrotaskQueue* queue) {
   Utils::ApiCheck(i::IsNativeContext(*context),
                   "v8::Context::SetMicrotaskQueue",
                   "Must be called on a native context");
+  Utils::ApiCheck(queue != nullptr, "v8::Context::SetMicrotaskQueue",
+                  "Microtask queue must not be null");
+  i::MicrotaskQueue* old_mq = context->microtask_queue();
   i::HandleScopeImplementer* impl = i_isolate->handle_scope_implementer();
-  Utils::ApiCheck(!context->microtask_queue()->IsRunningMicrotasks(),
+  Utils::ApiCheck(!old_mq->IsRunningMicrotasks(),
                   "v8::Context::SetMicrotaskQueue",
                   "Must not be running microtasks");
-  Utils::ApiCheck(context->microtask_queue()->GetMicrotasksScopeDepth() == 0,
+  Utils::ApiCheck(old_mq->GetMicrotasksScopeDepth() == 0,
                   "v8::Context::SetMicrotaskQueue",
                   "Must not have microtask scope pushed");
   Utils::ApiCheck(impl->EnteredContextCount() == 0,
                   "v8::Context::SetMicrotaskQueue()",
                   "Cannot set Microtask Queue with an entered context");
-  auto* mq = static_cast<i::MicrotaskQueue*>(queue);
+  i::MicrotaskQueue* mq = static_cast<i::MicrotaskQueue*>(queue);
+  old_mq->MoveMicrotasksForContext(*context, mq);
   context->set_microtask_queue(i_isolate, mq);
   if (i_isolate->current_microtask_native_context() == *context) {
     i_isolate->ClearCurrentMicrotaskQueueCache();

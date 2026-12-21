@@ -181,16 +181,6 @@ std::ostream& operator<<(std::ostream& os, UseRepresentation repr) {
   UNREACHABLE();
 }
 
-std::ostream& operator<<(std::ostream& os, NumberConversionMode mode) {
-  switch (mode) {
-    case NumberConversionMode::kForceHeapNumber:
-      return os << "kForceHeapNumber";
-    case NumberConversionMode::kCanonicalizeSmi:
-      return os << "kCanonicalizeSmi";
-  }
-  UNREACHABLE();
-}
-
 std::ostream& operator<<(std::ostream& os, const StringEqualInputMode mode) {
   switch (mode) {
     case StringEqualInputMode::kOnlyStrings:
@@ -759,19 +749,31 @@ NodeType GetStaticTypeFor(compiler::JSHeapBroker* broker, NodeT* node) {
 
 template <typename NodeT>
 Range GetStaticRangeFor(const NodeT* node) {
+  Range range = Range::All();
   if constexpr (ValueNodeWithRange<NodeT>) {
-    return node->range();
+    range = node->range();
   } else if constexpr (NodeT::kProperties.is_conversion()) {
-    return node->input_node(0)->GetStaticRange();
-  } else if constexpr (NodeT::kProperties.value_representation() ==
-                       ValueRepresentation::kInt32) {
-    // TODO(victorgomes): we could be more precise for Int32 operations.
-    return Range::Int32();
+    range = node->input_node(0)->GetStaticRange();
+  }
+  // Value-preserving conversions and Checked*Float64ToIndex forward input
+  // ranges that may exceed the node's representation. Fall back to the full
+  // representation range on an empty intersection (unreachable or
+  // always-deopting input) because callers such as MaglevReducer::UpdateRange
+  // require non-empty ranges.
+  if constexpr (NodeT::kProperties.value_representation() ==
+                ValueRepresentation::kInt32) {
+    Range clamped = Range::Intersect(range, Range::Int32());
+    return clamped.is_empty() ? Range::Int32() : clamped;
   } else if constexpr (NodeT::kProperties.value_representation() ==
                        ValueRepresentation::kUint32) {
-    return Range::Uint32();
+    Range clamped = Range::Intersect(range, Range::Uint32());
+    return clamped.is_empty() ? Range::Uint32() : clamped;
+  } else if constexpr (NodeT::kProperties.value_representation() ==
+                       ValueRepresentation::kTaggedSigned) {
+    Range clamped = Range::Intersect(range, Range::Smi());
+    return clamped.is_empty() ? Range::Smi() : clamped;
   } else {
-    return Range::All();
+    return range;
   }
 }
 }  // namespace
@@ -1962,6 +1964,28 @@ void AssertInt32::GenerateCode(MaglevAssembler* masm,
                            ToCondition(condition_), reason_);
 }
 
+void AssertTaggedSigned::SetValueLocationConstraints() {
+  UseRegister(ValueInput());
+}
+void AssertTaggedSigned::GenerateCode(MaglevAssembler* masm,
+                                      const ProcessingState& state) {
+  Label ok;
+  __ JumpIfSmi(ToRegister(ValueInput()), &ok);
+  __ Abort(AbortReason::kOperandIsNotASmi);
+  __ bind(&ok);
+}
+
+void AssertTaggedPointer::SetValueLocationConstraints() {
+  UseRegister(ValueInput());
+}
+void AssertTaggedPointer::GenerateCode(MaglevAssembler* masm,
+                                       const ProcessingState& state) {
+  Label ok;
+  __ JumpIfNotSmi(ToRegister(ValueInput()), &ok);
+  __ Abort(AbortReason::kOperandIsASmi);
+  __ bind(&ok);
+}
+
 void CheckUint32IsSmi::SetValueLocationConstraints() {
   UseRegister(ValueInput());
 }
@@ -2720,20 +2744,16 @@ void CheckHomomorphicMap::GenerateCode(MaglevAssembler* masm,
   Register scratch = temps.Acquire();
   Register scratch2 = temps.Acquire();
 
-  Label done, done_map_load;
+  Label done;
+  // Smis can deopt directly: UpdateHomomorphicIC only caches own-field Smi
+  // handlers and never caches heap_number_map.
+  static_assert(HEAP_NUMBER_TYPE <= LAST_SPECIAL_RECEIVER_TYPE);
   if (check_type() == CheckType::kOmitHeapObjectCheck) {
     __ AssertNotSmi(object);
-    __ LoadMap(map, object);
   } else {
-    Label not_smi;
-    __ JumpIfNotSmi(object, &not_smi);
-    __ Move(map, masm->isolate()->factory()->heap_number_map());
-    __ Jump(&done_map_load);
-
-    __ bind(&not_smi);
-    __ LoadMap(map, object);
-    __ bind(&done_map_load);
+    __ EmitEagerDeoptIfSmi(this, object, DeoptimizeReason::kWrongMap);
   }
+  __ LoadMap(map, object);
 
   uint32_t length = homomorphic_array().length().value();
   // The length is always a power of 2.
@@ -4558,11 +4578,8 @@ void CheckTypedArrayBounds::GenerateCode(MaglevAssembler* masm,
   } else {
     length = ToRegister(LengthInput());
   }
-  // This also handles negative indices.
-  __ SignExtend32To64Bits(index, index);
-  __ CompareIntPtrAndJumpIf(
-      index, length, kUnsignedGreaterThanEqual,
-      __ GetDeoptLabel(this, DeoptimizeReason::kOutOfBounds));
+  __ JumpIfInt32IndexOutOfBounds(
+      index, length, __ GetDeoptLabel(this, DeoptimizeReason::kOutOfBounds));
 }
 
 void CheckInt32Condition::SetValueLocationConstraints() {
@@ -6008,16 +6025,26 @@ void Int32ToNumber::GenerateCode(MaglevAssembler* masm,
       },
       object, value, input_output_alias ? res : Register::no_reg(), done, this);
 
-  if (force_heap_number()) {
-    __ Jump(allocate_heap_number);
-  } else {
-    __ SmiTagInt32AndJumpIfFail(res, value, allocate_heap_number);
+  __ SmiTagInt32AndJumpIfFail(res, value, allocate_heap_number);
 
-    if (input_output_alias) {
-      __ Move(object, res);
-    }
+  if (input_output_alias) {
+    __ Move(object, res);
   }
   __ bind(*done);
+}
+
+void Int32ToHeapNumber::SetValueLocationConstraints() {
+  UseRegister(ValueInput());
+  DefineAsRegister(this);
+}
+void Int32ToHeapNumber::GenerateCode(MaglevAssembler* masm,
+                                     const ProcessingState& state) {
+  Register object = ToRegister(result());
+  Register value = ToRegister(ValueInput());
+  MaglevAssembler::TemporaryRegisterScope temps(masm);
+  DoubleRegister double_value = temps.AcquireScratchDouble();
+  __ Int32ToDouble(double_value, value);
+  __ AllocateHeapNumber(register_snapshot(), object, double_value);
 }
 
 void Uint32ToNumber::SetValueLocationConstraints() {
@@ -6087,6 +6114,64 @@ void IntPtrToNumber::GenerateCode(MaglevAssembler* masm,
   __ bind(*done);
 }
 
+namespace {
+
+void GenerateHoleyFloat64ToHeapNumberOrUndefined(
+    MaglevAssembler* masm, DoubleRegister value, Register result,
+    const RegisterSnapshot& snapshot) {
+  ZoneLabelRef done(masm);
+  // Using return as scratch register.
+  __ JumpIfHoleNan(
+      value, result,
+      __ MakeDeferredCode(
+          [](MaglevAssembler* masm, Register result, ZoneLabelRef done) {
+            // TODO(leszeks): Evaluate whether this is worth deferring.
+            __ LoadRoot(result, RootIndex::kUndefinedValue);
+            __ Jump(*done);
+          },
+          result, done));
+#ifdef V8_ENABLE_UNDEFINED_DOUBLE
+  Label not_undefined;
+  __ JumpIfNotUndefinedNan(value, result, &not_undefined);
+  __ LoadRoot(result, RootIndex::kUndefinedValue);
+  __ Jump(*done, Label::kNear);
+  __ bind(&not_undefined);
+#endif  // V8_ENABLE_UNDEFINED_DOUBLE
+  __ AllocateHeapNumber(snapshot, result, value);
+  __ bind(*done);
+}
+
+}  // namespace
+
+void HoleyFloat64ToTagged::SetValueLocationConstraints() {
+  UseRegister(ValueInput());
+  DefineAsRegister(this);
+}
+void HoleyFloat64ToTagged::GenerateCode(MaglevAssembler* masm,
+                                        const ProcessingState& state) {
+  DoubleRegister value = ToDoubleRegister(ValueInput());
+  Register result_reg = ToRegister(result());
+  Label box, done;
+  __ TryTruncateDoubleToInt32(result_reg, value, &box);
+  __ SmiTagInt32AndJumpIfFail(result_reg, &box);
+  __ Jump(&done, Label::kNear);
+  __ bind(&box);
+  GenerateHoleyFloat64ToHeapNumberOrUndefined(masm, value, result_reg,
+                                              register_snapshot());
+  __ bind(&done);
+}
+
+void HoleyFloat64ToHeapNumberOrUndefined::SetValueLocationConstraints() {
+  UseRegister(ValueInput());
+  DefineAsRegister(this);
+}
+void HoleyFloat64ToHeapNumberOrUndefined::GenerateCode(
+    MaglevAssembler* masm, const ProcessingState& state) {
+  GenerateHoleyFloat64ToHeapNumberOrUndefined(
+      masm, ToDoubleRegister(ValueInput()), ToRegister(result()),
+      register_snapshot());
+}
+
 void Float64ToTagged::SetValueLocationConstraints() {
   UseRegister(ValueInput());
   DefineAsRegister(this);
@@ -6096,53 +6181,23 @@ void Float64ToTagged::GenerateCode(MaglevAssembler* masm,
   DoubleRegister value = ToDoubleRegister(ValueInput());
   Register object = ToRegister(result());
   Label box, done;
-  if (canonicalize_smi()) {
-    __ TryTruncateDoubleToInt32(object, value, &box);
-    __ SmiTagInt32AndJumpIfFail(object, &box);
-    __ Jump(&done, Label::kNear);
-    __ bind(&box);
-  }
+  __ TryTruncateDoubleToInt32(object, value, &box);
+  __ SmiTagInt32AndJumpIfFail(object, &box);
+  __ Jump(&done, Label::kNear);
+  __ bind(&box);
   __ AllocateHeapNumber(register_snapshot(), object, value);
-  if (canonicalize_smi()) {
-    __ bind(&done);
-  }
+  __ bind(&done);
 }
 
-void HoleyFloat64ToTagged::SetValueLocationConstraints() {
+void Float64ToHeapNumber::SetValueLocationConstraints() {
   UseRegister(ValueInput());
   DefineAsRegister(this);
 }
-void HoleyFloat64ToTagged::GenerateCode(MaglevAssembler* masm,
-                                        const ProcessingState& state) {
-  ZoneLabelRef done(masm);
+void Float64ToHeapNumber::GenerateCode(MaglevAssembler* masm,
+                                       const ProcessingState& state) {
   DoubleRegister value = ToDoubleRegister(ValueInput());
   Register object = ToRegister(result());
-  Label box;
-  if (canonicalize_smi()) {
-    __ TryTruncateDoubleToInt32(object, value, &box);
-    __ SmiTagInt32AndJumpIfFail(object, &box);
-    __ Jump(*done, Label::kNear);
-    __ bind(&box);
-  }
-  // Using return as scratch register.
-  __ JumpIfHoleNan(
-      value, ToRegister(result()),
-      __ MakeDeferredCode(
-          [](MaglevAssembler* masm, Register object, ZoneLabelRef done) {
-            // TODO(leszeks): Evaluate whether this is worth deferring.
-            __ LoadRoot(object, RootIndex::kUndefinedValue);
-            __ Jump(*done);
-          },
-          object, done));
-#ifdef V8_ENABLE_UNDEFINED_DOUBLE
-  Label not_undefined;
-  __ JumpIfNotUndefinedNan(value, ToRegister(result()), &not_undefined);
-  __ LoadRoot(object, RootIndex::kUndefinedValue);
-  __ Jump(*done, Label::kNear);
-  __ bind(&not_undefined);
-#endif  // V8_ENABLE_UNDEFINED_DOUBLE
   __ AllocateHeapNumber(register_snapshot(), object, value);
-  __ bind(*done);
 }
 
 void Float64RoundToFloat32::SetValueLocationConstraints() {
@@ -6787,16 +6842,58 @@ void StringEqual::GenerateCode(MaglevAssembler* masm,
   __ bind(&done);
 }
 
+namespace {
+
+// A tagged equality compare with a Smi constant input reads it as an
+// immediate instead of materializing it in a register. Only equality: it
+// commutes, so the constant can be either input.
+void UseRegisterOrSmiImmediateForEquality(Input left, Input right) {
+  if (right.node()->Is<SmiConstant>()) {
+    UseRegister(left);
+    UseAny(right);
+  } else if (left.node()->Is<SmiConstant>()) {
+    UseAny(left);
+    UseRegister(right);
+  } else {
+    UseRegister(left);
+    UseRegister(right);
+  }
+}
+
+struct SmiImmediateCompare {
+  Register reg;
+  Tagged<Smi> value;
+};
+
+// The register operand and immediate of a tagged equality compare whose other
+// input is a Smi constant, or nullopt when neither input is one.
+std::optional<SmiImmediateCompare> TryGetSmiImmediateForEquality(Input left,
+                                                                 Input right) {
+  if (auto* constant = right.node()->TryCast<SmiConstant>()) {
+    return SmiImmediateCompare{ToRegister(left), constant->value()};
+  }
+  if (auto* constant = left.node()->TryCast<SmiConstant>()) {
+    return SmiImmediateCompare{ToRegister(right), constant->value()};
+  }
+  return std::nullopt;
+}
+
+}  // namespace
+
 void TaggedEqual::SetValueLocationConstraints() {
-  UseRegister(LeftInput());
-  UseRegister(RightInput());
+  UseRegisterOrSmiImmediateForEquality(LeftInput(), RightInput());
   DefineAsRegister(this);
 }
 void TaggedEqual::GenerateCode(MaglevAssembler* masm,
                                const ProcessingState& state) {
   Label done, if_equal;
-  __ CmpTagged(ToRegister(LeftInput()), ToRegister(RightInput()));
-  __ JumpIf(kEqual, &if_equal, Label::Distance::kNear);
+  if (auto imm = TryGetSmiImmediateForEquality(LeftInput(), RightInput())) {
+    __ CompareTaggedAndJumpIf(imm->reg, imm->value, kEqual, &if_equal,
+                              Label::Distance::kNear);
+  } else {
+    __ CmpTagged(ToRegister(LeftInput()), ToRegister(RightInput()));
+    __ JumpIf(kEqual, &if_equal, Label::Distance::kNear);
+  }
   __ LoadRoot(ToRegister(result()), RootIndex::kFalseValue);
   __ Jump(&done);
   __ bind(&if_equal);
@@ -6805,15 +6902,19 @@ void TaggedEqual::GenerateCode(MaglevAssembler* masm,
 }
 
 void TaggedNotEqual::SetValueLocationConstraints() {
-  UseRegister(LeftInput());
-  UseRegister(RightInput());
+  UseRegisterOrSmiImmediateForEquality(LeftInput(), RightInput());
   DefineAsRegister(this);
 }
 void TaggedNotEqual::GenerateCode(MaglevAssembler* masm,
                                   const ProcessingState& state) {
   Label done, if_equal;
-  __ CmpTagged(ToRegister(LeftInput()), ToRegister(RightInput()));
-  __ JumpIf(kEqual, &if_equal, Label::Distance::kNear);
+  if (auto imm = TryGetSmiImmediateForEquality(LeftInput(), RightInput())) {
+    __ CompareTaggedAndJumpIf(imm->reg, imm->value, kEqual, &if_equal,
+                              Label::Distance::kNear);
+  } else {
+    __ CmpTagged(ToRegister(LeftInput()), ToRegister(RightInput()));
+    __ JumpIf(kEqual, &if_equal, Label::Distance::kNear);
+  }
   __ LoadRoot(ToRegister(result()), RootIndex::kTrueValue);
   __ Jump(&done);
   __ bind(&if_equal);
@@ -9127,11 +9228,15 @@ void BranchIfFloat64Compare::GenerateCode(MaglevAssembler* masm,
 }
 
 void BranchIfReferenceEqual::SetValueLocationConstraints() {
-  UseRegister(LeftInput());
-  UseRegister(RightInput());
+  UseRegisterOrSmiImmediateForEquality(LeftInput(), RightInput());
 }
 void BranchIfReferenceEqual::GenerateCode(MaglevAssembler* masm,
                                           const ProcessingState& state) {
+  if (auto imm = TryGetSmiImmediateForEquality(LeftInput(), RightInput())) {
+    __ CompareTaggedAndBranch(imm->reg, imm->value, kEqual, if_true(),
+                              if_false(), state.next_block());
+    return;
+  }
   Register left = ToRegister(LeftInput());
   Register right = ToRegister(RightInput());
   __ CmpTagged(left, right);

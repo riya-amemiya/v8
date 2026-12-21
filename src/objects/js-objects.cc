@@ -609,9 +609,10 @@ V8_WARN_UNUSED_RESULT Maybe<bool> FastAssign(
         // 4a ii 2. Perform ? CreateDataProperty(target, nextKey, propValue).
         // This is an OWN lookup, so constructing a named-mode LookupIterator
         // from {next_key} is safe.
-        CHECK(JSReceiver::CreateDataProperty(isolate, target, next_key,
-                                             prop_value, Just(kThrowOnError))
-                  .FromJust());
+        Maybe<bool> status = JSReceiver::CreateDataProperty(
+            isolate, target, next_key, prop_value, Just(kThrowOnError));
+        if (status.IsNothing()) return status;
+        CHECK(status.FromJust());
       }
     }
     if (mode == PropertiesEnumerationMode::kEnumerationOrder) {
@@ -710,9 +711,10 @@ Maybe<bool> JSReceiver::SetOrCopyDataProperties(
       } else {
         // 4a ii 2. Perform ! CreateDataProperty(target, nextKey, propValue).
         PropertyKey key(isolate, next_key);
-        CHECK(JSReceiver::CreateDataProperty(isolate, target, key, prop_value,
-                                             Just(kThrowOnError))
-                  .FromJust());
+        Maybe<bool> status = JSReceiver::CreateDataProperty(
+            isolate, target, key, prop_value, Just(kThrowOnError));
+        if (status.IsNothing()) return status;
+        CHECK(status.FromJust());
       }
     }
   }
@@ -803,7 +805,16 @@ GetConstructorHelper(Isolate* isolate, DirectHandle<JSReceiver> receiver) {
   // If the object was instantiated simply with base == new.target, the
   // constructor on the map provides the most accurate name.
   if (!IsJSProxy(*receiver) && receiver->map()->new_target_is_base()) {
-    Tagged<Object> maybe_constructor = receiver->map()->GetConstructor();
+    Tagged<Object> maybe_constructor;
+    if (Tagged<JSGeneratorObject> generator;
+        TryCast<JSGeneratorObject>(*receiver, &generator) &&
+        !IsJSAsyncFunctionObject(generator)) {
+      // Generator initial maps store the realm's empty function as constructor.
+      maybe_constructor = generator->function();
+    } else {
+      maybe_constructor = receiver->map()->GetConstructor();
+    }
+
     DirectHandle<String> name;
     if (GetTemplateClassName(isolate, maybe_constructor).ToHandle(&name)) {
       return std::make_pair(MaybeHandle<JSFunction>(), name);

@@ -2188,18 +2188,14 @@ class RepresentationSelector {
                                         CFunctionInfo::Int64Representation repr,
                                         FeedbackSource const& feedback) {
     uint8_t flags = uint8_t(type.GetFlags());
-    START_ALLOW_USE_DEPRECATED()
-    if (flags & uint8_t(CTypeInfo::Flags::kEnforceRangeBit) ||
-        flags & uint8_t(CTypeInfo::Flags::kClampBit)) {
+    if (flags & uint8_t(CTypeInfo::Flags::kClampBit)) {
       DCHECK(repr != CFunctionInfo::Int64Representation::kBigInt);
-      // If the parameter is marked as `kEnforceRange` or `kClampBit`, then
-      // special type conversion gets added explicitly to the generated
-      // code. Therefore it is sufficient here to only require here that the
-      // value is a Float64, even though the C++ signature actually asks for
-      // an `int32_t`.
+      // If the parameter is marked as `kClampBit`, then special type conversion
+      // gets added explicitly to the generated code. Therefore it is sufficient
+      // here to only require that the value is a Float64, even though the C++
+      // signature actually asks for an `int32_t`.
       return UseInfo::CheckedNumberAsFloat64(kIdentifyZeros, feedback);
     }
-    END_ALLOW_USE_DEPRECATED()
     switch (type.GetType()) {
       case CTypeInfo::Type::kVoid:
       case CTypeInfo::Type::kUint8:
@@ -2255,13 +2251,8 @@ class RepresentationSelector {
     // UseInfo::AnyTagged(). All the other argument types must match.
     const CFunctionInfo* c_signature = op_params.c_function().signature;
     const int c_arg_count = c_signature->ArgumentCount();
-    CallDescriptor* call_descriptor = op_params.descriptor();
-    // Arguments for CallApiCallbackOptimizedXXX builtin (including context)
-    // plus JS arguments (including receiver).
-    int slow_arg_count = static_cast<int>(call_descriptor->ParameterCount());
     const int value_input_count = node->op()->ValueInputCount();
-    CHECK_EQ(FastApiCallNode::ArityForArgc(c_arg_count, slow_arg_count),
-             value_input_count);
+    CHECK_EQ(FastApiCallNode::ArityForArgc(c_arg_count), value_input_count);
 
     FastApiCallNode n(node);
 
@@ -2276,16 +2267,9 @@ class RepresentationSelector {
     // Callback data for fast call.
     DCHECK_EQ(n.CallbackDataIndex(), cursor);
     ProcessInput<T>(node, cursor++, UseInfo::AnyTagged());
-
-    // The call code for the slow call.
+    // Context for fast call.
+    DCHECK_EQ(n.ContextIndex(), cursor);
     ProcessInput<T>(node, cursor++, UseInfo::AnyTagged());
-    // For the slow builtin parameters (indexes [1, ..., params]), propagate
-    // representation information from call descriptor.
-    for (int i = 1; i <= slow_arg_count; i++) {
-      ProcessInput<T>(node, cursor++,
-                      TruncatingUseInfoFromRepresentation(
-                          call_descriptor->GetInputType(i).representation()));
-    }
     // Visit frame state input as tagged.
     DCHECK_EQ(n.FrameStateIndex(), cursor);
     ProcessInput<T>(node, cursor++, UseInfo::AnyTagged());

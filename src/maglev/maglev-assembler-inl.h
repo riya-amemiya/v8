@@ -347,6 +347,16 @@ inline void MaglevAssembler::StoreTaggedFieldNoWriteBarrier(
 #endif  // !V8_TARGET_ARCH_X64 && !V8_TARGET_ARCH_ARM64 &&
         // !V8_TARGET_ARCH_LOONG64
 
+#if !V8_TARGET_ARCH_ARM64
+inline void MaglevAssembler::JumpIfInt32IndexOutOfBounds(Register index,
+                                                         Register length,
+                                                         Label* target) {
+  // This also handles negative indices.
+  SignExtend32To64Bits(index, index);
+  CompareIntPtrAndJumpIf(index, length, kUnsignedGreaterThanEqual, target);
+}
+#endif  // !V8_TARGET_ARCH_ARM64
+
 #if !defined(V8_TARGET_ARCH_RISCV64) && !defined(V8_TARGET_ARCH_LOONG64)
 
 inline void MaglevAssembler::CompareInstanceTypeAndJumpIf(
@@ -486,6 +496,28 @@ inline void MaglevAssembler::CompareIntPtrAndBranch(Register r1, int32_t value,
   CompareIntPtrAndBranch(r1, value, cond, if_true->label(), Label::kFar,
                          if_true == next_block, if_false->label(), Label::kFar,
                          if_false == next_block);
+}
+
+inline void MaglevAssembler::CompareTaggedAndBranch(
+    Register r1, Tagged<Smi> value, Condition cond, BasicBlock* if_true,
+    BasicBlock* if_false, BasicBlock* next_block) {
+  // Branch's fallthrough resolution, around CompareTaggedAndJumpIf.
+  if (if_false == next_block) {
+    if (if_true == next_block) {
+      // If both paths are a fallthrough, do nothing.
+      DCHECK_EQ(if_true, if_false);
+      return;
+    }
+    // Jump over the false block if true, otherwise fall through into it.
+    CompareTaggedAndJumpIf(r1, value, cond, if_true->label());
+  } else {
+    // Jump to the false block if true.
+    CompareTaggedAndJumpIf(r1, value, NegateCondition(cond), if_false->label());
+    // Jump to the true block if it's not the next block.
+    if (if_true != next_block) {
+      Jump(if_true->label());
+    }
+  }
 }
 
 inline void MaglevAssembler::Branch(Condition condition, BasicBlock* if_true,

@@ -628,9 +628,6 @@ void ConstantOp::PrintOptions(std::ostream& os) const {
       os << "relocatable wasm indirect call target: "
          << static_cast<uint32_t>(storage.integral);
       break;
-    case Kind::kRelocatableWasmCodePointer:
-      os << "relocatable self wasm code pointer";
-      break;
   }
   os << ']';
 }
@@ -683,6 +680,9 @@ void LoadOp::PrintOptions(std::ostream& os) const {
   if (offset != 0) os << ", offset: " << offset;
   if (!kind.load_eliminable) os << ", not load eliminable";
   if (kind.shared_base) os << ", shared_base";
+  if (gc_reordering == GCReordering::kDisallowed) {
+    os << ", disallow_gc_reordering";
+  }
   os << ']';
 }
 

@@ -100,6 +100,8 @@ constexpr bool IsAdditiveOperation(Opcode opcode) {
     case Opcode::kInt32Subtract:
     case Opcode::kInt32AddWithOverflow:
     case Opcode::kInt32SubtractWithOverflow:
+    case Opcode::kInt32IncrementWithOverflow:
+    case Opcode::kInt32DecrementWithOverflow:
       return true;
     default:
       return false;
@@ -138,7 +140,10 @@ class PropagateTruncationProcessor {
       UnsetCanTruncateToInt32ForDeoptInfo(node->lazy_deopt_info());
     }
 
-    if (IsInt32BitwiseBinaryOperationNode(node->opcode())) {
+    // These operations only observe the low 32 bits of their Int32 inputs.
+    if constexpr (IsInt32BitwiseBinaryOperationNode(Node::opcode_of<NodeT>) ||
+                  Node::opcode_of<NodeT> == Opcode::kInt32BitwiseNot ||
+                  Node::opcode_of<NodeT> == Opcode::kInt32CountLeadingZeros) {
       return ProcessResult::kContinue;
     }
 
@@ -187,6 +192,10 @@ class PropagateTruncationProcessor {
     }
     if constexpr (NodeT::kProperties.can_lazy_deopt()) {
       UnsetCanTruncateToInt32ForDeoptInfo(node->lazy_deopt_info());
+    }
+    // Fused from Int32BitwiseAnd(x, mask); only tests the low 32 bits.
+    if constexpr (std::is_same_v<NodeT, BranchIfInt32BitwiseAndNonZero>) {
+      return ProcessResult::kContinue;
     }
     UnsetCanTruncateToInt32Inputs(node);
     return ProcessResult::kContinue;
@@ -327,8 +336,13 @@ class PropagateTruncationProcessor {
         }
       }
       if (has_pending_input) continue;
-      // Every operand is bounded now, so this node's bound is their sum.
-      int64_t max_abs_value = 0;
+      // Every operand is bounded now, so this node's bound is their sum (plus
+      // 1 for the implicit constant operand of increment/decrement).
+      int64_t max_abs_value =
+          (node->opcode() == Opcode::kInt32IncrementWithOverflow ||
+           node->opcode() == Opcode::kInt32DecrementWithOverflow)
+              ? 1
+              : 0;
       for (int i = 0; i < node->input_count(); i++) {
         ValueNode* input = UnwrapForTruncation(node->input_node(i));
         max_abs_value = add_saturated(max_abs_value,
@@ -467,6 +481,8 @@ class TruncationProcessor {
   }
   PROCESS_INT32_ARITHMETIC_OPERATION_WITH_OVERFLOW(Int32AddWithOverflow)
   PROCESS_INT32_ARITHMETIC_OPERATION_WITH_OVERFLOW(Int32SubtractWithOverflow)
+  PROCESS_INT32_ARITHMETIC_OPERATION_WITH_OVERFLOW(Int32IncrementWithOverflow)
+  PROCESS_INT32_ARITHMETIC_OPERATION_WITH_OVERFLOW(Int32DecrementWithOverflow)
 #undef PROCESS_INT32_ARITHMETIC_OPERATION_WITH_OVERFLOW
 
   ProcessResult Process(Int32MultiplyWithOverflow* node,
@@ -619,20 +635,29 @@ class TruncationProcessor {
   }
 
   template <typename NodeT>
-
   void ProcessInt32ArithmeticOperationWithOverflow(NodeT* node) {
     if (!node->can_truncate_to_int32()) return;
 
-    if (node->opcode() == Opcode::kInt32AddWithOverflow) {
-      TRACE_TRUNCATION("truncating " << PrintNodeBrief{node} << " to Int32Add");
-      node->OverwriteWith(Opcode::kInt32Add);
-
-    } else {
-      DCHECK_EQ(node->opcode(), Opcode::kInt32SubtractWithOverflow);
-      TRACE_TRUNCATION("truncating " << PrintNodeBrief{node}
-                                     << " to Int32Subtract");
-      node->OverwriteWith(Opcode::kInt32Subtract);
+    Opcode target;
+    switch (Node::opcode_of<NodeT>) {
+      case Opcode::kInt32AddWithOverflow:
+        target = Opcode::kInt32Add;
+        break;
+      case Opcode::kInt32SubtractWithOverflow:
+        target = Opcode::kInt32Subtract;
+        break;
+      case Opcode::kInt32IncrementWithOverflow:
+        target = Opcode::kInt32Increment;
+        break;
+      case Opcode::kInt32DecrementWithOverflow:
+        target = Opcode::kInt32Decrement;
+        break;
+      default:
+        UNREACHABLE();
     }
+    TRACE_TRUNCATION("truncating " << PrintNodeBrief{node} << " to "
+                                   << OpcodeToString(target));
+    node->OverwriteWith(target);
     // TODO(marja): To support Int32DivideWithOverflow, we need to be able to
     // reason about ranges.
   }

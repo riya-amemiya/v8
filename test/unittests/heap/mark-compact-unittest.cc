@@ -16,7 +16,6 @@
 #include "src/heap/heap-visitor-inl.h"
 #include "src/heap/incremental-marking.h"
 #include "src/heap/large-page-inl.h"
-#include "src/heap/live-object-range-inl.h"
 #include "src/heap/memory-chunk-inl.h"
 #include "src/heap/memory-chunk-layout.h"
 #include "src/heap/mutable-page-inl.h"
@@ -222,39 +221,6 @@ TEST_F(MarkCompactTest, DoNotEvacuatePinnedPages) {
   // candidate, so with the pin flag cleared compaction should now move it.
   for (DirectHandle<FixedArray> object : handles) {
     EXPECT_NE(chunk, MemoryChunk::FromHeapObject(*object));
-  }
-}
-
-TEST_F(MarkCompactTest, Regress5829) {
-  if (!v8_flags.incremental_marking) return;
-  ManualGCScope manual_gc_scope(i_isolate());
-  v8::HandleScope sc(v8_isolate());
-  Isolate* isolate = i_isolate();
-  Heap* heap = isolate->heap();
-  SealCurrentObjects();
-  IncrementalMarking* marking = heap->incremental_marking();
-  if (heap->sweeping_in_progress()) {
-    heap->EnsureSweepingCompleted(Heap::SweepingForcedFinalizationMode::kV8Only,
-                                  CompleteSweepingReason::kTesting);
-  }
-  EXPECT_TRUE(marking->IsMarking() || marking->IsStopped());
-  if (marking->IsStopped()) {
-    heap->StartIncrementalMarking(GCFlag::kNoFlags,
-                                  GarbageCollectionReason::kTesting);
-  }
-  ASSERT_TRUE(marking->IsMarking());
-  EXPECT_TRUE(marking->black_allocation());
-  DirectHandle<FixedArray> array =
-      isolate->factory()->NewFixedArray(10, AllocationType::kOld);
-  Address old_end = array->address() + array->Size();
-  // Right trim the array without clearing the mark bits.
-  array->set_length(9);
-  heap->CreateFillerObjectAt(old_end - kTaggedSize, kTaggedSize);
-  heap->FreeMainThreadLinearAllocationAreas();
-  NormalPage* page = NormalPage::FromAddress(array->address());
-  for (auto object_and_size :
-       LiveObjectRange<ConcurrencyMode::kSynchronous>(page)) {
-    EXPECT_FALSE(IsFreeSpaceOrFiller(object_and_size.first));
   }
 }
 

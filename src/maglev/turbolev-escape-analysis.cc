@@ -62,6 +62,7 @@ base::SmallVector<compiler::MapRef, 8> EscapeAnalysisData::GetMaps(
     // Phis could be self-referencing / mutually recursive, so we need to avoid
     // infinite loops that could be caused by visiting multiple times the same
     // node.
+    node = node->UnwrapAliases();
     if (seen.contains(node)) return;
     seen.insert(node);
     worklist.push_back(node);
@@ -95,7 +96,7 @@ ValueNode* EscapeAnalysisData::ResolveBase(ValueNode* node,
                                            int predecessor_index) {
   auto resolve_load = [&](ValueNode* load, ValueNode* base, int offset) {
     auto it = loaded_values.find(load);
-    if (it != loaded_values.end()) return it->second;
+    if (it != loaded_values.end()) return it->second->UnwrapAliases();
     return ResolveLoadBase(base, offset, load, predecessor_index);
   };
   switch (node->opcode()) {
@@ -118,6 +119,71 @@ ValueNode* EscapeAnalysisData::ResolveBase(ValueNode* node,
     default:
       return node;
   }
+}
+
+bool EscapeAnalysisData::IsIncompatibleLoad(const ValueNode* node,
+                                            const Allocation* alloc,
+                                            ValueNode* replacement) const {
+  // Field is missing from keys_mappings or uninitialized/merged to nullptr
+  // on this path (e.g. out-of-bounds offset or field only set on another
+  // branch).
+  if (replacement == nullptr) {
+    return true;
+  }
+
+  // Stored value representation does not match what the load expects.
+  if (!ValueRepresentationIs(replacement->value_representation(),
+                             node->value_representation())) {
+    return true;
+  }
+
+  // Tagged load reads a trusted pointer field (uncompressed WordPtr in
+  // Turboshaft).
+  if (replacement->Is<TrustedConstant>()) {
+    return true;
+  }
+
+  if (const LoadTaggedField* load = node->TryCast<LoadTaggedField>()) {
+    // Stored value's static type is disjoint from what the load expects.
+    if (IsEmptyNodeType(
+            IntersectType(replacement->GetStaticType(broker), load->type()))) {
+      return true;
+    }
+
+    if (load->type() == NodeType::kContext) {
+      // LoadTaggedField with kContext is only emitted for
+      // JSFunction::context_ and JSGeneratorObject::context_ (matching
+      // KnownNodeAspects::UpdateMayHaveAliasingContexts); anything else means
+      // we are in unreachable code (and could otherwise propagate a
+      // kUnknown-typed non-Context value to LoadContextSlot).
+      // Note: ProcessFieldStore does not yet block dead-arm writes to
+      // JSFunction::context_, which can still reach a debug-only DCHECK in
+      // UpdateMayHaveAliasingContexts (to be addressed in a follow-up).
+      const VirtualObject* obj = alloc->object();
+      DCHECK(obj->has_static_map());
+      compiler::MapRef map = *obj->map();
+      const int offset = load->offset();
+      const bool is_valid_context_load =
+          (map.IsJSFunctionMap() && offset == offsetof(JSFunction, context_)) ||
+          (map.IsJSGeneratorObjectMap() &&
+           offset == offsetof(JSGeneratorObject, context_));
+      if (!is_valid_context_load) {
+        return true;
+      }
+    }
+  } else if (node->Is<LoadContextSlot>() ||
+             node->Is<LoadContextSlotNoCells>()) {
+    // LoadContextSlot* only reads slots from a Context; reading from any
+    // other allocation means we are in unreachable code (kept in case a
+    // dead-arm store overwrites Context::PREVIOUS_INDEX).
+    const VirtualObject* obj = alloc->object();
+    DCHECK(obj->has_static_map());
+    if (!obj->map()->IsContextMap()) {
+      return true;
+    }
+  }
+
+  return false;
 }
 
 ValueNode* EscapeAnalysisData::ResolveLoadBase(ValueNode* base, int offset,
@@ -156,10 +222,11 @@ ValueNode* EscapeAnalysisData::ResolveLoadBase(ValueNode* base, int offset,
       MarkAsEscaped(alloc);
       return fallback;
     }
-    if (val->Is<TrustedConstant>()) {
-      // Unreachable tagged load of a trusted pointer field. Don't propagate
-      // the TrustedConstant into loaded_values, other fields, or FrameStates;
-      // Elider::ProcessLoad replaces it with DeadValue if {alloc} is elided.
+    if (IsIncompatibleLoad(fallback, alloc, val)) {
+      // Unreachable incompatible load (e.g. type/representation mismatch,
+      // TrustedConstant, or non-context kContext load). Don't propagate {val}
+      // into loaded_values, other fields, or FrameStates; Elider::ProcessLoad
+      // replaces it with DeadValue if {alloc} is elided.
       return fallback;
     }
     return val;
@@ -925,6 +992,20 @@ class FieldValuesTracker : public CandidateAnalyzer {
                          bool is_loop_fixpoint_check = false) {
     TRACE("> CreateSnapshotFor " << BLOCK_ID(block));
     DCHECK(field_values().IsSealed());
+    if (block->is_loop() && block->predecessor_count() == 1) {
+      // A loop header with a single predecessor has no forward entry edge; its
+      // only predecessor is the backedge (a resumable loop reachable only via a
+      // resume edge, or an unreachable loop). Start from an empty snapshot on
+      // every visit instead of adopting the backedge snapshot on a revisit,
+      // which would leak allocations and field values defined in the loop body
+      // into the header without dominating it.
+      DCHECK(block->state()->is_resumable_loop() || block->IsUnreachable());
+      DCHECK_EQ(block->predecessor_at(0), block->backedge_predecessor());
+      DCHECK(!new_phis().contains(block));
+      data_.merged_predecessor_count = 0;
+      field_values().StartNewSnapshot({});
+      return false;
+    }
     base::SmallVector<Snapshot, 4> predecessors_snapshots;
     block->ForEachPredecessor([&](BasicBlock* pred) {
       MaybeSnapshot pred_snapshot = block_snapshots_[pred];
@@ -948,13 +1029,24 @@ class FieldValuesTracker : public CandidateAnalyzer {
     }
 
     bool need_revisit = false;
+    base::SmallVector<ValueNode*, 4> predecessors;
     auto merge_field_values =
         [&](Key key,
-            base::Vector<ValueNode* const> predecessors) -> ValueNode* {
+            base::Vector<ValueNode* const> raw_predecessors) -> ValueNode* {
       DCHECK_NOT_NULL(key.data().base);
       if (data_.HasEscaped(key.data().base)) {
         // No need to bother introducing phis since this allocation has escaped.
         return nullptr;
+      }
+
+      // StartNewSnapshot passes raw entries from predecessor snapshots without
+      // going through GetFieldValue(); unwrap aliases up front so dropped loop
+      // phis (Identity, which has ValueRepresentation::kNone) don't leak in.
+      predecessors.resize(raw_predecessors.size());
+      for (size_t i = 0; i < raw_predecessors.size(); i++) {
+        predecessors[i] = raw_predecessors[i]
+                              ? raw_predecessors[i]->UnwrapAliases()
+                              : nullptr;
       }
 
       bool all_predecessors_equal = true;
@@ -991,9 +1083,9 @@ class FieldValuesTracker : public CandidateAnalyzer {
             // is no need to trigger a loop revisit in such a case, since loop
             // phis are anyways treated as opaque (which means that replacing a
             // Phi with a non-phi doesn't invalidate any previous decisions).
-            // Also note that {phi} will not be added to the graph, but that's
-            // fine: the MaglevGraphOptimizer that runs after this phase will
-            // take care of rewiring the users to bypass this Identity.
+            // Also note that {phi} will not be added to the graph, so
+            // Elider::PostProcessBasicBlock unwraps phi inputs before inserting
+            // them, and GetFieldValue / CreateSnapshotFor unwrap snapshots.
             phi->OverwriteWithIdentityTo(predecessors[0]);
             break;
           }
@@ -1002,7 +1094,7 @@ class FieldValuesTracker : public CandidateAnalyzer {
       }
 
       for (ValueNode* pred : predecessors) {
-        if (pred->UnwrapAliases()->Is<TrustedConstant>()) {
+        if (pred->Is<TrustedConstant>()) {
           // A TrustedConstant is Tagged in Maglev but an uncompressed WordPtr
           // in Turboshaft, so it must not flow into a Phi. A dead branch can
           // store a tagged value at the offset of a trusted pointer field.
@@ -1015,13 +1107,19 @@ class FieldValuesTracker : public CandidateAnalyzer {
         }
       }
 
-      // Check representation mismatch
+      // Check representation mismatch.
+      // TODO(496266449): Narrow merged tagged Phi representations once Phi
+      // narrowing lands instead of normalizing all tagged reprs to kAnyTagged.
       DCHECK_GT(predecessors.size(), 0);
+      auto normalize_repr = [](ValueRepresentation repr) {
+        return IsTagged(repr) ? ValueRepresentation::kAnyTagged : repr;
+      };
       ValueRepresentation first_pred_repr =
-          predecessors[0]->value_representation();
+          normalize_repr(predecessors[0]->value_representation());
       bool representation_mismatch = false;
       for (int i = 1; i < predecessor_count; i++) {
-        if (first_pred_repr != predecessors[i]->value_representation()) {
+        if (first_pred_repr !=
+            normalize_repr(predecessors[i]->value_representation())) {
           representation_mismatch = true;
           break;
         }
@@ -1061,9 +1159,10 @@ class FieldValuesTracker : public CandidateAnalyzer {
         bool any_input_changed = false;
         for (int i = 0; i < phi->input_count(); i++) {
           if (phi->input_node(i) != predecessors[i]) {
-            DCHECK(!is_loop_fixpoint_check);
+            // Unwrapping a collapsed Identity isn't a semantic input change.
+            any_input_changed |=
+                phi->input_node(i)->UnwrapAliases() != predecessors[i];
             phi->change_input(i, predecessors[i]);
-            any_input_changed = true;
           }
         }
         DCHECK_IMPLIES(is_loop_fixpoint_check, !any_input_changed);
@@ -1105,7 +1204,7 @@ class FieldValuesTracker : public CandidateAnalyzer {
       for (int i = 0; i < predecessor_count; i++) {
         phi->set_input(i, predecessors[i]);
       }
-      phi->change_representation(predecessors[0]->value_representation());
+      phi->change_representation(first_pred_repr);
       TRACE(">> Created new phi: " << PRINT_NODE(phi));
       need_revisit = true;
       RegisterNewPhi(phi, block, key);
@@ -1595,6 +1694,12 @@ class Elider {
       TRACE("> Inserting new phis");
       DCHECK(block->has_state());
       for (auto& [phi, key] : *data_.new_phis.at(block)) {
+        // A referenced loop phi may have been overwritten with an off-graph
+        // Identity in FieldValuesTracker::CreateSnapshotFor without revisiting
+        // the loop. Unwrap aliases so the graph never references it.
+        for (int i = 0; i < phi->input_count(); i++) {
+          phi->change_input(i, phi->input_node(i)->UnwrapAliases());
+        }
         block->AddPhi(phi);
       }
     }
@@ -1729,60 +1834,17 @@ class Elider {
     if (Allocation* alloc = data_.TryGetCandidateInlinedAllocation(base)) {
       TRACE("> will remove because base is candidate: " << PRINT_NODE(alloc));
       ObjectField addr = ObjectField{alloc, offset};
-      if (!keys_mappings().contains(addr)) {
-        // All fields should be initialized. If this field isn't initialized, it
-        // means that this node is unreachable.
-        // TODO(dmercadier): emit an Abort and terminate the current block. For
-        // now I just replace this unreachable node with an identity to a
-        // Constant for simplicity.
-        ValueNode* dummy_cst;
-        switch (node->value_representation()) {
-          case ValueRepresentation::kAnyTagged:
-          case ValueRepresentation::kTaggedSigned:
-            dummy_cst = data_.graph->GetSmiConstant(0);
-            break;
-          case ValueRepresentation::kTaggedPointer:
-            dummy_cst =
-                data_.graph->GetRootConstant(RootIndex::kUndefinedValue);
-            break;
-          case ValueRepresentation::kInt32:
-            dummy_cst = data_.graph->GetInt32Constant(0);
-            break;
-          case ValueRepresentation::kUint32:
-            dummy_cst = data_.graph->GetUint32Constant(0);
-            break;
-          case ValueRepresentation::kFloat64:
-            dummy_cst = data_.graph->GetFloat64Constant(0);
-            break;
-          case ValueRepresentation::kHoleyFloat64:
-            dummy_cst = data_.graph->GetFloat64Constant(0);
-            break;
-          case ValueRepresentation::kIntPtr:
-            dummy_cst = data_.graph->GetIntPtrConstant(0);
-            break;
-          case ValueRepresentation::kRawPtr:
-          case ValueRepresentation::kNone:
-            UNREACHABLE();
-        }
-        node->OverwriteWithIdentityTo(dummy_cst);
-        return ProcessResult::kRevisit;
-      }
-      DCHECK(keys_mappings().contains(addr));
-      Key key = keys_mappings().at(addr);
-      ValueNode* replacement = data_.GetFieldValue(key);
+      Key key = data_.TryGetKeyFor(addr);
+      ValueNode* replacement = key.valid() ? data_.GetFieldValue(key) : nullptr;
 
-      if (replacement == nullptr ||
-          replacement->value_representation() != node->value_representation() ||
-          replacement->Is<TrustedConstant>()) {
-        // We have to be in unreachable code: the representations mismatch, or
-        // a tagged load reads a trusted pointer field. Replacing by a DeadValue
-        // node instead to avoid mismatches in the graph.
-        // Note that this may sound a  bit risky: the mismatch could be because
+      if (data_.IsIncompatibleLoad(node, alloc, replacement)) {
+        // We have to be in unreachable code (see IsIncompatibleLoad). Replacing
+        // by a DeadValue node instead to avoid mismatches in the graph.
+        // Note that this may sound a bit risky: the mismatch could be because
         // of a bug in the escape analysis. However, even if this is the case,
         // inserting a DeadValue will lead to a reliable crash during compiling
-        // (it it reaches the Turbolev graph builder) or at runtime (if it
-        // reaches the MaglevGraphOptimizer, which will replace it by an
-        // Unreachable).
+        // (if it reaches the Turbolev graph builder) or at runtime (if it
+        // reaches the MaglevGraphOptimizer, which calls AbortAndTruncate()).
         node->OverwriteWith(
             Opcode::kDeadValue,
             OpProperties::ForValueRepresentation(node->value_representation()));

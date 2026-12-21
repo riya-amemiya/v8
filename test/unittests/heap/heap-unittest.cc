@@ -889,43 +889,6 @@ Handle<JSFunction> GetFunctionByName(Isolate* isolate, const char* name) {
 }
 }  // namespace
 
-TEST_F(HeapTest, Regress978156) {
-  if (!v8_flags.incremental_marking) return;
-  if (v8_flags.single_generation) return;
-  ManualGCScope manual_gc_scope(isolate());
-
-  HandleScope handle_scope(isolate());
-  Heap* heap = isolate()->heap();
-
-  // 1. Ensure that the new space is empty.
-  EmptyNewSpaceUsingGC();
-  // 2. Fill the new space with FixedArrays.
-  std::vector<Handle<FixedArray>> arrays;
-  SimulateFullSpace(heap->new_space(), &arrays);
-  // 3. Trim the last array by one word thus creating a one-word filler.
-  DirectHandle<FixedArray> last = arrays.back();
-  const uint32_t last_len = last->length().value();
-  ASSERT_GT(last_len, 0u);
-  heap->RightTrimArray(*last, last_len - 1, last_len);
-  // 4. Get the last filler on the page.
-  Tagged<HeapObject> filler = HeapObject::FromAddress(
-      MutablePage::FromHeapObject(isolate(), *last)->area_end() - kTaggedSize);
-  HeapObject::FromAddress(last->address() + last->Size());
-  EXPECT_TRUE(IsFiller(filler));
-  // 5. Start incremental marking.
-  IncrementalMarking* marking = heap->incremental_marking();
-  if (marking->IsStopped()) {
-    SafepointScope scope(isolate(), kGlobalSafepointForSharedSpaceIsolate);
-    heap->tracer()->StartCycle(
-        GarbageCollector::MARK_COMPACTOR, GarbageCollectionReason::kTesting,
-        "collector unittest", GCTracer::MarkingType::kIncremental);
-    marking->Start(GarbageCollectionReason::kTesting, "testing");
-  }
-  // 6. Mark the filler black to access its two markbits. This triggers
-  // an out-of-bounds access of the marking bitmap in a bad case.
-  heap->marking_state()->TryMarkAndAccountLiveBytes(filler);
-}
-
 TEST_F(HeapTest, NewSpaceGrowsDuringFullGCIncrementalMarking) {
   if (!v8_flags.incremental_marking) return;
   if (v8_flags.single_generation) return;
@@ -1016,7 +979,6 @@ struct CompactionDisabler {
 }  // namespace
 
 TEST_F(HeapTest, BlackAllocatedPages) {
-  if (!v8_flags.black_allocated_pages) return;
   if (!v8_flags.incremental_marking) return;
 
   // Disable compaction to test that the FreeListCategories of black allocated
@@ -3490,7 +3452,7 @@ TEST_F(HeapTest, TransitionArrayShrinksDuringAllocToOnePropertyFound) {
     }
   }
   RunJS("var root = new F;");
-  DirectHandle<JSObject> root = RunJS<JSObject>("root");
+  Handle<JSObject> root = RunJS<JSObject>("root");
 
   // Count number of live transitions before marking.
   int transitions_before =
@@ -3504,7 +3466,12 @@ TEST_F(HeapTest, TransitionArrayShrinksDuringAllocToOnePropertyFound) {
   v8_flags.gc_global.Set(true);
   heap()->set_allocation_timeout(0);
   Object::SetProperty(i_isolate(), root, prop_name, twenty_three).Check();
-  InvokeMajorGC();
+  {
+    // We need to invoke GC without stack, otherwise some objects may not be
+    // reclaimed because of conservative stack scanning.
+    DisableConservativeStackScanningScopeForTesting no_stack_scanning(heap());
+    InvokeMajorGC();
+  }
 
   // Count number of live transitions after marking. Note that one transition
   // is left, because 'o' still holds an instance of one transition target.
@@ -5639,6 +5606,127 @@ TEST_F(HeapTest, RetainedMapsCleanup) {
             native_context->retained_maps());
 }
 
+TEST_F(HeapTest, GeneratorMapRetaining) {
+  if (!v8_flags.incremental_marking) return;
+  ManualGCScope manual_gc_scope(i_isolate());
+  FlagScope<int> retain_maps(&v8_flags.retain_maps_for_n_gc, 4);
+  v8::HandleScope scope(v8_isolate());
+
+  v8::Local<v8::Context> ctx = v8::Context::New(v8_isolate());
+  IndirectHandle<Context> context = v8::Utils::OpenIndirectHandle(*ctx);
+  EXPECT_TRUE(IsNativeContext(*context));
+  IndirectHandle<NativeContext> native_context = Cast<NativeContext>(context);
+  v8::Global<v8::Context> global_ctxt(v8_isolate(), ctx);
+  ctx->Enter();
+
+  auto register_dead_generator_maps = [&](const char* source,
+                                          InstanceType expected_type) {
+    HandleScope inner_scope(i_isolate());
+    v8::Local<v8::Context> v8_ctx = global_ctxt.Get(v8_isolate());
+    v8::Local<v8::Value> result =
+        v8::Script::Compile(
+            v8_ctx,
+            v8::String::NewFromUtf8(v8_isolate(), source).ToLocalChecked())
+            .ToLocalChecked()
+            ->Run(v8_ctx)
+            .ToLocalChecked();
+    DirectHandle<JSObject> obj =
+        Cast<JSObject>(v8::Utils::OpenDirectHandle(*result.As<v8::Object>()));
+    IndirectHandle<Map> transitioned_map(obj->map(), i_isolate());
+    IndirectHandle<Map> root_map(transitioned_map->FindRootMap(), i_isolate());
+    DirectHandle<HeapObject> proto(Cast<HeapObject>(root_map->prototype()),
+                                   i_isolate());
+    EXPECT_NE(*transitioned_map, *root_map);
+    EXPECT_EQ(root_map->instance_type(), expected_type);
+
+    IndirectHandle<Map> maps[] = {root_map, transitioned_map};
+    i_isolate()->heap()->AddRetainedMaps(native_context, base::VectorOf(maps));
+
+    Handle<WeakFixedArray> weak = i_isolate()->factory()->NewWeakFixedArray(3);
+    weak->set(0, MakeWeak(*root_map));
+    weak->set(1, MakeWeak(*transitioned_map));
+    weak->set(2, MakeWeak(*proto));
+    return inner_scope.CloseAndEscape(weak);
+  };
+
+  IndirectHandle<WeakFixedArray> dead_sync = register_dead_generator_maps(
+      "(function() { function* g() {} const o = g(); o.extra = 1; return o; "
+      "})()",
+      JS_GENERATOR_OBJECT_TYPE);
+  IndirectHandle<WeakFixedArray> dead_async = register_dead_generator_maps(
+      "(function() { async function* g() {} const o = g(); o.extra = 1; "
+      "return o; })()",
+      JS_ASYNC_GENERATOR_OBJECT_TYPE);
+
+  // Dead generator root maps, transitioned maps, and prototypes must be
+  // reclaimed on the first major GC instead of being retained via the
+  // placeholder empty_function constructor.
+  SimulateIncrementalMarking();
+  {
+    DisableConservativeStackScanningScopeForTesting no_stack_scanning(heap());
+    InvokeMajorGC();
+  }
+  for (int i = 0; i < 3; i++) {
+    EXPECT_TRUE(dead_sync->get(i).IsCleared());
+    EXPECT_TRUE(dead_async->get(i).IsCleared());
+  }
+
+  // While the generator closure remains alive, its unmarked transitioned map
+  // is still retained for retain_maps_for_n_gc major GCs.
+  {
+    v8::HandleScope v8_inner_scope(v8_isolate());
+    v8::Local<v8::Context> v8_ctx = global_ctxt.Get(v8_isolate());
+    v8::Script::Compile(
+        v8_ctx,
+        v8::String::NewFromUtf8Literal(
+            v8_isolate(),
+            "var live_gen; (function() { function* g() {} live_gen = g; })();"))
+        .ToLocalChecked()
+        ->Run(v8_ctx)
+        .ToLocalChecked();
+  }
+
+  IndirectHandle<WeakFixedArray> live_weak = [&]() {
+    HandleScope inner_scope(i_isolate());
+    v8::Local<v8::Context> v8_ctx = global_ctxt.Get(v8_isolate());
+    v8::Local<v8::Value> result =
+        v8::Script::Compile(
+            v8_ctx,
+            v8::String::NewFromUtf8Literal(
+                v8_isolate(),
+                "(function() { const o = live_gen(); o.extra = 1; return o; "
+                "})()"))
+            .ToLocalChecked()
+            ->Run(v8_ctx)
+            .ToLocalChecked();
+    DirectHandle<JSObject> obj =
+        Cast<JSObject>(v8::Utils::OpenDirectHandle(*result.As<v8::Object>()));
+    IndirectHandle<Map> transitioned_map(obj->map(), i_isolate());
+    EXPECT_NE(transitioned_map->FindRootMap(), *transitioned_map);
+
+    i_isolate()->heap()->AddRetainedMaps(native_context,
+                                         base::VectorOf(&transitioned_map, 1));
+    Handle<WeakFixedArray> weak = i_isolate()->factory()->NewWeakFixedArray(1);
+    weak->set(0, MakeWeak(*transitioned_map));
+    return inner_scope.CloseAndEscape(weak);
+  }();
+
+  for (int i = 0; i < v8_flags.retain_maps_for_n_gc; i++) {
+    SimulateIncrementalMarking();
+    DisableConservativeStackScanningScopeForTesting no_stack_scanning(heap());
+    InvokeMajorGC();
+  }
+  EXPECT_TRUE(live_weak->get(0).IsWeak());
+  {
+    SimulateIncrementalMarking();
+    DisableConservativeStackScanningScopeForTesting no_stack_scanning(heap());
+    InvokeMajorGC();
+  }
+  EXPECT_TRUE(live_weak->get(0).IsCleared());
+
+  global_ctxt.Get(v8_isolate())->Exit();
+}
+
 TEST_F(HeapTest, TrimDescriptorArrayClearsSlackDescriptors) {
   FlagScope<bool> no_stress_trimming(&v8_flags.stress_descriptor_array_trimming,
                                      false);
@@ -6307,72 +6395,7 @@ TEST_F(HeapTest, Regress631969) {
   InvokeMajorGC();
 }
 
-TEST_F(HeapTest, ContinuousRightTrimFixedArrayInBlackArea) {
-  if (v8_flags.black_allocated_pages) return;
-  if (!v8_flags.incremental_marking) return;
-  ManualGCScope manual_gc_scope(i_isolate());
-  v8::HandleScope scope(v8_isolate());
-  Heap* heap = this->heap();
-  Isolate* isolate = i_isolate();
-  InvokeMajorGC();
-
-  IncrementalMarking* marking = heap->incremental_marking();
-  if (heap->sweeping_in_progress()) {
-    heap->EnsureSweepingCompleted(Heap::SweepingForcedFinalizationMode::kV8Only,
-                                  CompleteSweepingReason::kTesting);
-  }
-  EXPECT_TRUE(marking->IsMarking() || marking->IsStopped());
-  if (marking->IsStopped()) {
-    heap->StartIncrementalMarking(GCFlag::kNoFlags,
-                                  GarbageCollectionReason::kTesting);
-  }
-  EXPECT_TRUE(marking->IsMarking());
-  EXPECT_TRUE(marking->black_allocation());
-
-  // Ensure that we allocate a new page, set up a bump pointer area, and
-  // perform the allocation in a black area.
-  SimulateFullSpace(heap->old_space());
-  isolate->factory()->NewFixedArray(10, AllocationType::kOld);
-
-  // Allocate the fixed array that will be trimmed later.
-  DirectHandle<FixedArray> array =
-      isolate->factory()->NewFixedArray(100, AllocationType::kOld);
-  Address start_address = array->address();
-  Address end_address = start_address + array->Size();
-  NormalPage* page = NormalPage::FromAddress(start_address);
-  NonAtomicMarkingState* marking_state = heap->non_atomic_marking_state();
-  EXPECT_TRUE(marking_state->IsMarked(*array));
-  EXPECT_TRUE(page->marking_bitmap()->AllBitsSetInRange(
-      MarkingBitmap::AddressToIndex(start_address),
-      MarkingBitmap::LimitAddressToIndex(end_address)));
-  EXPECT_TRUE(heap->old_space()->Contains(*array));
-
-  // Trim it once by one word to check that the trimmed area gets unmarked.
-  Address previous = end_address - kTaggedSize;
-  isolate->heap()->RightTrimArray(*array, 99, 100);
-
-  Tagged<HeapObject> filler = HeapObject::FromAddress(previous);
-  EXPECT_TRUE(IsFreeSpaceOrFiller(filler));
-
-  // Trim 10 times by one, two, and three word.
-  for (uint32_t i = 1; i <= 3; i++) {
-    for (int j = 0; j < 10; j++) {
-      previous -= kTaggedSize * i;
-      const uint32_t old_capacity = array->capacity().value();
-      EXPECT_GE(old_capacity, i);
-      const uint32_t new_capacity = old_capacity - i;
-      isolate->heap()->RightTrimArray(*array, new_capacity, old_capacity);
-      filler = HeapObject::FromAddress(previous);
-      EXPECT_TRUE(IsFreeSpaceOrFiller(filler));
-      EXPECT_TRUE(marking_state->IsUnmarked(filler));
-    }
-  }
-
-  InvokeAtomicMajorGC();
-}
-
 TEST_F(HeapTest, RightTrimFixedArrayWithBlackAllocatedPages) {
-  if (!v8_flags.black_allocated_pages) return;
   if (!v8_flags.incremental_marking) return;
   ManualGCScope manual_gc_scope(i_isolate());
   v8::HandleScope scope(v8_isolate());
@@ -6394,7 +6417,7 @@ TEST_F(HeapTest, RightTrimFixedArrayWithBlackAllocatedPages) {
   EXPECT_TRUE(marking->black_allocation());
 
   // Ensure that we allocate a new page, set up a bump pointer area, and
-  // perform the allocation in a black area.
+  // perform the allocation on a black allocated page.
   SimulateFullSpace(heap->old_space());
   isolate->factory()->NewFixedArray(10, AllocationType::kOld);
 

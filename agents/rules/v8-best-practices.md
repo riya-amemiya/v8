@@ -153,3 +153,53 @@ When proposing a fix, ensure the code adheres to V8 standards:
   pointing to freed memory. Use
   `StringView(reinterpret_cast<const uint8_t*>(lit), sizeof(lit) - 1)` or bind a
   local `String16` variable that outlives the `StringView` consumer.
+- **Keep `ValueMirror` / `RemoteObject` independent of property slots:** For the
+  same `WrapOptions`, `RemoteObject` (`type`, `subtype`, `className`,
+  `description`, preview) depends only on the value, not how it was reached
+  (e.g. `[[Prototype]]`). Do not add modes, flags, or `create*` variants keyed
+  on property name or parent, or patch `setDescription()`/`setClassName()` in
+  `InjectedScript`; property-specific labels belong in the frontend.
+- **Pin inspector objects across re-entrant calls:** Anything that can run JS,
+  pause, or call the embedder can destroy the session, its agents, contexts, or
+  injected scripts. Hold `KeepSessionAliveScope` and `shared_ptr`s or look them
+  up again by ID, iterate over snapshots of IDs, and re-`initialize()` an
+  `InjectedScript::Scope` after JS ran.
+- **Respect inspector trust boundaries:** Gate isolate-wide CDP features on
+  `V8Inspector::kFullyTrusted`, resolve contexts, objects, scripts, and call
+  frames within the session's `contextGroupId`, and never store raw C++ pointers
+  in in-sandbox objects.
+- **No page JS in interrupts or passive inspection:** Never open
+  `AllowJavascriptExecutionScope` on paths reachable from an API interrupt,
+  decide whether a getter is safe to call with
+  `v8::debug::IsBuiltinOrApiFunction()` (not `kNoScriptId`), and build internal
+  objects with `createDataProperty()`.
+- **No microtasks or thenables under `throwOnSideEffect`:** Evaluate with
+  `v8::MicrotasksScope::kDoNotRunMicrotasks`, do not use `v8::Promise::Resolver`
+  or attach `ProtocolPromiseHandler` callbacks, and with `awaitPromise` or
+  `replMode` only unwrap an already fulfilled `v8::Promise`.
+- **Oilpan discipline in `src/inspector/`:** Hold Oilpan objects from off-heap
+  code with `cppgc::Persistent`/`WeakPersistent` (raw pointers only in
+  `CPPGC_STACK_ALLOCATED()` helpers), do not dereference other Oilpan objects in
+  destructors, null-check `m_inspector` in `V8Console`/`TaskInfo` callbacks, and
+  post a task instead of running JS or sending CDP messages in weak callbacks.
+- **Budget page-controlled serialization:** Charge `ProtocolValueBudget` or
+  `CustomPreviewBudget` before reserving or iterating, open a `HandleScope` per
+  loop iteration, bound depth with `kMaxProtocolDepth`, and return protocol
+  errors (not `DCHECK`/`CHECK` failures) for oversized values or bad CDP input.
+- **Treat scope metadata as untrusted in `src/debug/`:** Bound frame and context
+  slot indices with release checks, read context slots only after `HasContext()`
+  and a matching `ContextSlotIndex()`, refuse debugger writes to synthetic
+  variables and TDZ holes, and restart only plain JS frames.
+- **Keep debugger state consistent:** Do not switch a `DebugInfo` out of
+  `kSideEffects` during side-effect checks, check
+  `has_scheduled_restart_frame()` inside a `DebugScope`, and keep debugger
+  activation out of startup snapshot creation.
+- **Evolve the inspector API and protocol compatibly:** In
+  `include/v8-inspector.h`, give new virtuals of embedder-implemented interfaces
+  a default implementation and change signatures through a forwarding overload;
+  expose debugging features through `include/js_protocol.pdl` and mark new
+  protocol items `experimental`.
+- **Avoid inspector test traps:** Check that `-expected.txt` shows the behavior
+  under test (e.g. non-empty `setBreakpointByUrl` locations), reference nested
+  functions that get breakpoints, and add `--no-stress-incremental-marking` to
+  tests that take heap snapshots while not paused.

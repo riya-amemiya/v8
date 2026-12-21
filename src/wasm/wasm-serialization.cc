@@ -162,15 +162,18 @@ void WriteHeader(Writer* writer, WasmEnabledFeatures enabled_features,
   DCHECK_EQ(MeasureHeader(compile_imports), writer->bytes_written());
 }
 
-// On Intel, call sites are encoded as a displacement. For linking and for
-// serialization/deserialization, we want to store/retrieve a tag (the function
-// index). On Intel, that means accessing the raw displacement.
+// On Intel, call sites are encoded as a displacement. For serialization, we
+// store a callee tag (function index for WASM_CALL or builtin ID for
+// WASM_STUB_CALL) matching what RelocInfo::wasm_call_tag() reads back during
+// deserialization. On Intel, that means writing the raw displacement.
 // On ARM64, call sites are encoded as either a literal load or a direct branch.
-// Other platforms simply require accessing the target address.
+// Other platforms simply require writing the target address.
 void SetWasmCalleeTag(WritableRelocInfo* rinfo, uint32_t tag) {
+  DCHECK(RelocInfo::IsWasmCall(rinfo->rmode()) ||
+         RelocInfo::IsWasmStubCall(rinfo->rmode()));
 #if V8_TARGET_ARCH_X64 || V8_TARGET_ARCH_IA32
   DCHECK(rinfo->HasTargetAddressAddress());
-  DCHECK(!RelocInfo::IsCompressedEmbeddedObject(rinfo->rmode()));
+  DCHECK_EQ(rinfo->target_address_size(), kUInt32Size);
   WriteUnalignedValue(rinfo->target_address_address(), tag);
 #elif V8_TARGET_ARCH_ARM64
   Instruction* instr = reinterpret_cast<Instruction*>(rinfo->pc());
@@ -198,48 +201,11 @@ void SetWasmCalleeTag(WritableRelocInfo* rinfo, uint32_t tag) {
   }
 #else
   Address addr = static_cast<Address>(tag);
-  if (rinfo->rmode() == RelocInfo::EXTERNAL_REFERENCE) {
-    rinfo->set_target_external_reference(addr, SKIP_ICACHE_FLUSH);
-  } else if (rinfo->rmode() == RelocInfo::WASM_STUB_CALL) {
+  if (rinfo->rmode() == RelocInfo::WASM_STUB_CALL) {
     rinfo->set_wasm_stub_call_address(addr);
   } else {
-    rinfo->set_target_address(addr, SKIP_ICACHE_FLUSH);
+    rinfo->set_wasm_call_address(addr);
   }
-#endif
-}
-
-uint32_t GetWasmCalleeTag(RelocInfo* rinfo) {
-#if V8_TARGET_ARCH_X64 || V8_TARGET_ARCH_IA32
-  DCHECK(!RelocInfo::IsCompressedEmbeddedObject(rinfo->rmode()));
-  return ReadUnalignedValue<uint32_t>(rinfo->target_address_address());
-#elif V8_TARGET_ARCH_ARM64
-  Instruction* instr = reinterpret_cast<Instruction*>(rinfo->pc());
-  if (instr->IsLdrLiteralX()) {
-    return ReadUnalignedValue<uint32_t>(rinfo->constant_pool_entry_address());
-  } else {
-    DCHECK(instr->IsBranchAndLink() || instr->IsUnconditionalBranch());
-    return static_cast<uint32_t>(instr->ImmPCOffset() / kInstrSize);
-  }
-#elif V8_TARGET_ARCH_RISCV64 || V8_TARGET_ARCH_RISCV32
-  Instruction* instr = reinterpret_cast<Instruction*>(rinfo->pc());
-  if (instr->IsAUIPC()) {
-    Instr auipc = instr->InstructionBits();
-    Instr jalr = reinterpret_cast<Instruction*>(rinfo->pc() + 1 * kInstrSize)
-                     ->InstructionBits();
-    return Assembler::BranchLongOffset(auipc, jalr);
-  } else {
-    return static_cast<uint32_t>(rinfo->target_address());
-  }
-#else
-  Address addr;
-  if (rinfo->rmode() == RelocInfo::EXTERNAL_REFERENCE) {
-    addr = rinfo->target_external_reference();
-  } else if (rinfo->rmode() == RelocInfo::WASM_STUB_CALL) {
-    addr = rinfo->wasm_stub_call_address();
-  } else {
-    addr = rinfo->target_address();
-  }
-  return static_cast<uint32_t>(addr);
 #endif
 }
 
@@ -515,7 +481,8 @@ void NativeModuleSerializer::WriteCode(
     for (size_t i = 0; i < effect_handlers.size(); ++i) {
       EffectHandlerEntry entry = effect_handlers[i];
       if (!entry.tag_and_kind.is_switch()) {
-        entry.sig.index = CanonicalSigIdToModuleLocalTypeId(entry.sig.index);
+        entry.cont_sig.index =
+            CanonicalSigIdToModuleLocalTypeId(entry.cont_sig.index);
       }
       translated[i] = entry;
     }
@@ -541,7 +508,7 @@ void NativeModuleSerializer::WriteCode(
       RelocInfo::ModeMask(RelocInfo::WASM_STUB_CALL) |
       RelocInfo::ModeMask(RelocInfo::WASM_CANONICAL_SIG_ID) |
       RelocInfo::ModeMask(RelocInfo::WASM_CODE_POINTER_TABLE_ENTRY) |
-      RelocInfo::ModeMask(RelocInfo::WASM_CODE_POINTER) |
+      RelocInfo::ModeMask(RelocInfo::WASM_EFFECT_HANDLER_SLICE) |
       RelocInfo::ModeMask(RelocInfo::EXTERNAL_REFERENCE) |
       RelocInfo::ModeMask(RelocInfo::INTERNAL_REFERENCE) |
       RelocInfo::ModeMask(RelocInfo::INTERNAL_REFERENCE_ENCODED);
@@ -585,15 +552,27 @@ void NativeModuleSerializer::WriteCode(
         iter.rinfo()->set_wasm_code_pointer_table_entry(
             WasmCodePointer{function_index}, SKIP_ICACHE_FLUSH);
       } break;
-      case RelocInfo::WASM_CODE_POINTER: {
-        iter.rinfo()->set_wasm_code_pointer(0);
+      case RelocInfo::WASM_EFFECT_HANDLER_SLICE: {
+        DCHECK(!effect_handlers.empty());
+        Address slice_ptr = orig_iter.rinfo()->wasm_effect_handler_slice();
+        Address table_start =
+            reinterpret_cast<Address>(effect_handlers.begin());
+        DCHECK_GE(slice_ptr, table_start);
+        DCHECK_EQ((slice_ptr - table_start) % sizeof(EffectHandlerEntry), 0);
+        size_t entry_index =
+            (slice_ptr - table_start) / sizeof(EffectHandlerEntry);
+        DCHECK_LT(entry_index, effect_handlers.size());
+        iter.rinfo()->set_wasm_effect_handler_slice(entry_index);
         break;
       }
       case RelocInfo::EXTERNAL_REFERENCE: {
         Address orig_target = orig_iter.rinfo()->target_external_reference();
         uint32_t ext_ref_tag =
             ExternalReferenceList::Get().tag_from_address(orig_target);
-        SetWasmCalleeTag(iter.rinfo(), ext_ref_tag);
+        // Write the full pointer width rather than using SetWasmCalleeTag so
+        // upper host address bytes are cleared on 64-bit platforms.
+        iter.rinfo()->set_target_external_reference(
+            static_cast<Address>(ext_ref_tag), SKIP_ICACHE_FLUSH);
       } break;
       case RelocInfo::INTERNAL_REFERENCE:
       case RelocInfo::INTERNAL_REFERENCE_ENCODED: {
@@ -1037,7 +1016,8 @@ NativeModuleDeserializer::TranslateEffectHandlersToCanonical(
   const WasmModule* module = native_module_->module();
   for (EffectHandlerEntry& entry : result) {
     if (!entry.tag_and_kind.is_switch()) {
-      entry.sig = module->canonical_sig_id(ModuleTypeIndex{entry.sig.index});
+      entry.cont_sig =
+          module->canonical_sig_id(ModuleTypeIndex{entry.cont_sig.index});
     }
   }
   return result;
@@ -1058,7 +1038,7 @@ void NativeModuleDeserializer::CopyAndRelocate(
               RelocInfo::ModeMask(RelocInfo::WASM_STUB_CALL) |
               RelocInfo::ModeMask(RelocInfo::WASM_CANONICAL_SIG_ID) |
               RelocInfo::ModeMask(RelocInfo::WASM_CODE_POINTER_TABLE_ENTRY) |
-              RelocInfo::ModeMask(RelocInfo::WASM_CODE_POINTER) |
+              RelocInfo::ModeMask(RelocInfo::WASM_EFFECT_HANDLER_SLICE) |
               RelocInfo::ModeMask(RelocInfo::EXTERNAL_REFERENCE) |
               RelocInfo::ModeMask(RelocInfo::INTERNAL_REFERENCE) |
               RelocInfo::ModeMask(RelocInfo::INTERNAL_REFERENCE_ENCODED);
@@ -1069,14 +1049,14 @@ void NativeModuleDeserializer::CopyAndRelocate(
     RelocInfo::Mode mode = iter.rinfo()->rmode();
     switch (mode) {
       case RelocInfo::WASM_CALL: {
-        uint32_t tag = GetWasmCalleeTag(iter.rinfo());
+        uint32_t tag = iter.rinfo()->wasm_call_tag();
         Address target =
             native_module_->GetNearCallTargetForFunction(tag, unit.jump_tables);
         iter.rinfo()->set_wasm_call_address(target);
         break;
       }
       case RelocInfo::WASM_STUB_CALL: {
-        uint32_t tag = GetWasmCalleeTag(iter.rinfo());
+        uint32_t tag = iter.rinfo()->wasm_call_tag();
         Address target = native_module_->GetJumpTableEntryForBuiltin(
             static_cast<Builtin>(tag), unit.jump_tables);
         iter.rinfo()->set_wasm_stub_call_address(target);
@@ -1102,13 +1082,18 @@ void NativeModuleDeserializer::CopyAndRelocate(
         iter.rinfo()->set_wasm_code_pointer_table_entry(target,
                                                         SKIP_ICACHE_FLUSH);
       } break;
-      case RelocInfo::WASM_CODE_POINTER: {
-        iter.rinfo()->set_wasm_code_pointer(
-            reinterpret_cast<Address>(unit.code.get()));
+      case RelocInfo::WASM_EFFECT_HANDLER_SLICE: {
+        base::Vector<const EffectHandlerEntry> effect_handlers =
+            unit.code->effect_handlers();
+        size_t entry_index = iter.rinfo()->wasm_effect_handler_slice();
+        CHECK_LT(entry_index, effect_handlers.size());
+        iter.rinfo()->set_wasm_effect_handler_slice(
+            reinterpret_cast<Address>(effect_handlers.begin() + entry_index));
         break;
       }
       case RelocInfo::EXTERNAL_REFERENCE: {
-        uint32_t tag = GetWasmCalleeTag(iter.rinfo());
+        uint32_t tag = base::checked_cast<uint32_t>(
+            iter.rinfo()->target_external_reference());
         Address address = ExternalReferenceList::Get().address_from_tag(tag);
         iter.rinfo()->set_target_external_reference(address, SKIP_ICACHE_FLUSH);
         break;

@@ -5,6 +5,8 @@
 #ifndef V8_WASM_BASELINE_PPC_LIFTOFF_ASSEMBLER_PPC_INL_H_
 #define V8_WASM_BASELINE_PPC_LIFTOFF_ASSEMBLER_PPC_INL_H_
 
+#include <iterator>
+
 #include "src/base/logging.h"
 #include "src/codegen/assembler.h"
 #include "src/codegen/atomic-memory-order.h"
@@ -347,8 +349,7 @@ void LiftoffAssembler::CheckTierUp(int defined_func_index, int budget_used,
   push(budget);
   MemOperand budget_addr(budget_array, budget_arr_offset);
   LoadS32(budget, budget_addr);
-  mov(r0, Operand(budget_used));
-  sub(budget, budget, r0, LeaveOE, SetRC);
+  SubS32(budget, budget, Operand(budget_used), SetRC);
   StoreU32(budget, budget_addr);
   pop(budget);
   blt(ool_label, cr0);
@@ -2968,8 +2969,9 @@ void LiftoffAssembler::emit_i8x16_shuffle(LiftoffRegister dst,
 #endif
   UseScratchRegisterScope temps(this);
   Register scratch = temps.Acquire();
+  Register scratch2 = temps.Acquire();
   I8x16Shuffle(dst.simd128(), lhs.simd128(), rhs.simd128(), vals[1], vals[0],
-               r0, scratch, kScratchSimd128Reg);
+               scratch, scratch2, kScratchSimd128Reg);
 }
 
 void LiftoffAssembler::emit_v128_anytrue(LiftoffRegister dst,
@@ -3169,7 +3171,7 @@ void LiftoffAssembler::CallC(const std::initializer_list<VarState> args,
   int stack_args = 0;
   ParallelMove parallel_move{this};
   for (const VarState& arg : args) {
-    if (reg_args < int{arraysize(kCArgRegs)}) {
+    if (reg_args < int{std::size(kCArgRegs)}) {
       parallel_move.LoadIntoRegister(LiftoffRegister{kCArgRegs[reg_args]}, arg);
       ++reg_args;
     } else {

@@ -238,6 +238,7 @@
   'StreamingCompilationTest.*': [SKIP],
   'WasmBreakpointsTest.*': [SKIP],
   'WasmCodegenTest.*': [SKIP],
+  'WasmCodeLookupCacheTest.*': [SKIP],
   'WasmImportWrapperCacheTest.*': [SKIP],
   'WasmMetricsTest.*': [SKIP],
   'WasmSerialization*': [SKIP],
@@ -1142,6 +1143,7 @@
   'MergeDeserializedCodeTest.ConcurrentLazyCompileAfterRecordScopeInfos': [SKIP],
   'MergeDeserializedCodeTest.ConcurrentScopeInfoMutationDuringCodeCacheSerialization': [SKIP],
   'MergeDeserializedCodeTest.RecordScopeInfosDoesNotRaceStartPosition': [SKIP],
+  'MergeDeserializedCodeTest.UnpinnedUnpairedOldSfiCollectedAtBgInspectSlot': [SKIP],
 }],  # not test_only_sync_points
 
 ##############################################################################

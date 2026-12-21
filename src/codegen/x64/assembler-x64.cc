@@ -5,6 +5,7 @@
 #include "src/codegen/x64/assembler-x64.h"
 
 #include <cstring>
+#include <iterator>
 
 #include "src/utils/utils.h"
 
@@ -78,7 +79,7 @@ bool OSHasAVXSupport() {
   // Mac OS X up to 10.9 has a bug where AVX transitions were indeed being
   // caused by ISRs, so we detect that here and disable AVX in that case.
   char buffer[128];
-  size_t buffer_size = arraysize(buffer);
+  size_t buffer_size = std::size(buffer);
   int ctl_name[] = {CTL_KERN, KERN_OSRELEASE};
   if (sysctl(ctl_name, 2, buffer, &buffer_size, nullptr, 0) != 0) {
     FATAL("V8 failed to get kernel version");
@@ -402,17 +403,17 @@ void Assembler::PatchInHeapNumberRequest(Address pc,
 }
 
 // Partial Constant Pool.
-bool ConstPool::AddSharedEntry(uint64_t data, int offset) {
-  auto existing = entries_.find(data);
+bool ConstPool::AddSharedEntry(EntryKey key, int offset) {
+  auto existing = entries_.find(key);
   if (existing == entries_.end()) {
-    entries_.insert(std::make_pair(data, offset + kMoveImm64Offset));
+    entries_.emplace(key, offset + kMoveImm64Offset);
     return false;
   }
 
   // Make sure this is called with strictly ascending offsets.
   DCHECK_GT(offset + kMoveImm64Offset, existing->second);
 
-  entries_.insert(std::make_pair(data, offset + kMoveRipRelativeDispOffset));
+  entries_.emplace(key, offset + kMoveRipRelativeDispOffset);
   return true;
 }
 
@@ -432,7 +433,7 @@ bool ConstPool::TryRecordEntry(intptr_t data, RelocInfo::Mode mode) {
 
   uint64_t raw_data = static_cast<uint64_t>(data);
   int offset = assm_->pc_offset();
-  return AddSharedEntry(raw_data, offset);
+  return AddSharedEntry({raw_data, mode}, offset);
 }
 
 bool ConstPool::IsMoveRipRelative(Address instr) {
@@ -446,13 +447,13 @@ void ConstPool::PatchEntries() {
   auto iter = entries_.begin();
   if (iter == entries_.end()) return;
 
-  // Read off the first value/offset pair before starting the loop proper.
-  std::pair<uint64_t, int> first_entry_of_range = *iter;
+  // Read off the first key/offset pair before starting the loop proper.
+  std::pair<EntryKey, int> first_entry_of_range = *iter;
   while (++iter != entries_.end()) {
-    // Check if we've entered a new set of values.
+    // Check if we've entered a new set of keys.
     if (first_entry_of_range.first != iter->first) {
       // Make sure that this iterator is both the (exclusive) end of the
-      // previous value's equal range, and the start of this value's equal
+      // previous key's equal range, and the start of this key's equal
       // range.
       DCHECK_EQ(entries_.equal_range(first_entry_of_range.first).second, iter);
       DCHECK_EQ(entries_.equal_range(iter->first).first, iter);
@@ -817,49 +818,6 @@ void Assembler::GrowBuffer() {
   }
 
   DCHECK(!buffer_overflow());
-}
-
-void Assembler::emit_operand(int code, Operand adr) {
-  // Redirect to {emit_label_operand} if {adr} contains a label.
-  if (adr.is_label_operand()) {
-    emit_label_operand(code, adr.label().label, adr.label().addend);
-    return;
-  }
-
-  const size_t length = adr.memory().len;
-  V8_ASSUME(1 <= length && length <= 6);
-
-  // Compute the opcode extension to be encoded in the ModR/M byte.
-  V8_ASSUME(0 <= code && code <= 7);
-  DCHECK_EQ((adr.memory().buf[0] & 0x38), 0);
-  uint8_t opcode_extension = code << 3;
-
-  // Use an optimized routine for copying the 1-6 bytes into the assembler
-  // buffer. We execute up to two read and write instructions, while also
-  // minimizing the number of branches.
-  Address src = reinterpret_cast<Address>(adr.memory().buf);
-  Address dst = reinterpret_cast<Address>(pc_);
-  if (length > 4) {
-    // Length is 5 or 6.
-    // Copy range [0, 3] and [len-2, len-1] (might overlap).
-    uint32_t lower_four_bytes = ReadUnalignedValue<uint32_t>(src);
-    lower_four_bytes |= opcode_extension;
-    uint16_t upper_two_bytes = ReadUnalignedValue<uint16_t>(src + length - 2);
-    WriteUnalignedValue<uint16_t>(dst + length - 2, upper_two_bytes);
-    WriteUnalignedValue<uint32_t>(dst, lower_four_bytes);
-  } else {
-    // Length is in [1, 3].
-    uint8_t first_byte = ReadUnalignedValue<uint8_t>(src);
-    first_byte |= opcode_extension;
-    if (length != 1) {
-      // Copy bytes [len-2, len-1].
-      uint16_t upper_two_bytes = ReadUnalignedValue<uint16_t>(src + length - 2);
-      WriteUnalignedValue<uint16_t>(dst + length - 2, upper_two_bytes);
-    }
-    WriteUnalignedValue<uint8_t>(dst, first_byte);
-  }
-
-  pc_ += length;
 }
 
 void Assembler::emit_label_operand(int code, Label* label, int addend) {
@@ -1851,13 +1809,6 @@ void Assembler::movw(Operand dst, Immediate imm) {
   emit(static_cast<uint8_t>(imm.value_ >> 8));
 }
 
-void Assembler::emit_mov(Register dst, Operand src, int size) {
-  EnsureSpace ensure_space(this);
-  emit_rex2_or_rex(dst, src, size);
-  emit(0x8B);
-  emit_operand(dst, src);
-}
-
 void Assembler::emit_mov(Register dst, Register src, int size) {
   EnsureSpace ensure_space(this);
   emit_rex2_or_rex(dst, src, size);
@@ -1869,13 +1820,6 @@ void Assembler::emit_mov(Register dst, Register src, int size) {
     xdata_encoder_->onMovRbpRsp();
   }
 #endif
-}
-
-void Assembler::emit_mov(Operand dst, Register src, int size) {
-  EnsureSpace ensure_space(this);
-  emit_rex2_or_rex(src, dst, size);
-  emit(0x89);
-  emit_operand(src, dst);
 }
 
 void Assembler::emit_mov(Register dst, Immediate value, int size) {
@@ -2227,42 +2171,6 @@ void Assembler::Nop(int n) {
     pc_ += nop_bytes;
     n -= nop_bytes;
   } while (n);
-}
-
-void Assembler::emit_trace_instruction(Immediate markid) {
-  EnsureSpace ensure_space(this);
-  if (v8_flags.wasm_trace_native != nullptr &&
-      !strcmp(v8_flags.wasm_trace_native, "cpuid")) {
-    // This is the optionally selected cpuid sequence which computes a magic
-    // number based upon the markid. The low 16 bits of the magic number are
-    // 0x4711 and the high 16 bits are the low 16 bits of the markid. This
-    // magic number gets moved into the eax register.
-    uint32_t magic_num = 0x4711 | (static_cast<uint32_t>(markid.value_) << 16);
-
-    pushq(rax);
-    pushq(rbx);
-    pushq(rcx);
-    pushq(rdx);
-    movl(rax, Immediate(magic_num));
-    cpuid();
-    popq(rdx);
-    popq(rcx);
-    popq(rbx);
-    popq(rax);
-  } else {
-    // This is the default triple-nop sequence, an sscmark. The markid is moved
-    // into the ebx register and then the triple-nop sequence is executed. The
-    // three nops are prefixed by prefix.64 and prefix.67. The entire sequence
-    // becomes "prefix.64 prefix.67 nop nop nop".
-    pushq(rbx);
-    movl(rbx, markid);
-    emit(0x64);
-    emit(0x67);
-    nop();
-    nop();
-    nop();
-    popq(rbx);
-  }
 }
 
 void Assembler::popq(Register dst) {
@@ -5028,8 +4936,8 @@ void Assembler::emit_cmov(Condition cc, Register ndd, Register reg, Register rm,
   EnsureSpace ensure_space(this);
   VexW w = (size == kInt64Size) ? kW1 : kW0;
   SIMDPrefix pp = (size == kInt16Size) ? k66 : kNoPrefix;
-  emit_legacy_extended_evex_prefix(ndd, reg, rm, pp, w, kNoFlagUpdate,
-                                   kOldDataDest);
+  emit_legacy_extended_evex_prefix(ndd, reg, rm, pp, w, kFlagUpdate,
+                                   kNewDataDest);
   emit(0x40 + cc);
   emit_modrm(reg, rm);
 }
@@ -5039,8 +4947,8 @@ void Assembler::emit_cmov(Condition cc, Register ndd, Register reg, Operand rm,
   EnsureSpace ensure_space(this);
   VexW w = (size == kInt64Size) ? kW1 : kW0;
   SIMDPrefix pp = (size == kInt16Size) ? k66 : kNoPrefix;
-  emit_legacy_extended_evex_prefix(ndd, reg, rm, pp, w, kNoFlagUpdate,
-                                   kOldDataDest);
+  emit_legacy_extended_evex_prefix(ndd, reg, rm, pp, w, kFlagUpdate,
+                                   kNewDataDest);
   emit(0x40 + cc);
   emit_operand(reg, rm);
 }
@@ -5070,7 +4978,7 @@ void Assembler::emit_cfcmov(Condition cc, Operand rm, Register reg, int size) {
   VexW w = (size == kInt64Size) ? kW1 : kW0;
   SIMDPrefix pp = (size == kInt16Size) ? k66 : kNoPrefix;
   emit_legacy_extended_evex_prefix(rax /*place holder*/, reg, rm, pp, w,
-                                   kFlagUpdate, kNewDataDest);
+                                   kNoFlagUpdate, kOldDataDest);
   emit(0x40 + cc);
   emit_operand(reg, rm);
 }

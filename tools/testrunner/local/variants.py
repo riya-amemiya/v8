@@ -45,7 +45,6 @@ ALL_VARIANT_FLAGS = {
         "--no-fail",
     ],
     "sparkplug": ["--sparkplug"],
-    "maglev": ["--maglev"],
     "maglev_future": ["--maglev", "--maglev-future"],
     "maglev_no_turbofan": [
         "--maglev", "--no-turbofan",
@@ -99,7 +98,6 @@ ALL_VARIANT_FLAGS = {
         "--precise-object-pinning", "--scavenger-precise-object-pinning"
     ],
     # Turboshaft with Maglev as a frontend
-    "turbolev": ["--turbolev"],
     "turbolev_future": ["--turbolev-future"],
     "stress_turbolev_future": [
         "--turbolev-future",
@@ -261,7 +259,6 @@ INCOMPATIBLE_FLAGS_PER_VARIANT = {
         kIncompatibleFlagsForNoLiftoff,
     "sparkplug": ["--jitless"],
     "concurrent_sparkplug": ["--jitless"],
-    "maglev": ["--jitless"],
     "maglev_future": ["--jitless"],
     "maglev_no_turbofan": [
         "--jitless",
@@ -282,7 +279,6 @@ INCOMPATIBLE_FLAGS_PER_VARIANT = {
         "--stress-concurrent-inlining",
     ],
     "stress_maglev_tests_with_turbofan": ["--jitless"],
-    "turbolev": ["--jitless"],
     "turbolev_future": ["--jitless", "--no-turbolev"],
     "stress_turbolev_future": ["--jitless", "--no-turbolev"],
     "always_sparkplug": ["--jitless"],

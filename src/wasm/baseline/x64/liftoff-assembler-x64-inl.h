@@ -5,6 +5,7 @@
 #ifndef V8_WASM_BASELINE_X64_LIFTOFF_ASSEMBLER_X64_INL_H_
 #define V8_WASM_BASELINE_X64_LIFTOFF_ASSEMBLER_X64_INL_H_
 
+#include <iterator>
 #include <optional>
 
 #include "src/base/overflowing-math.h"
@@ -88,8 +89,10 @@ inline Operand GetMemOp(LiftoffAssembler* assm, Register addr,
   return GetMemOp_Slow(assm, addr, offset_reg, offset_imm, scale_factor);
 }
 
-inline void LoadFromStack(LiftoffAssembler* assm, LiftoffRegister dst,
-                          Operand src, ValueKind kind) {
+// Force-inline so callers with known base registers (e.g. Fill using rbp) can
+// fold Operand construction into the inlined movl/movq emitters.
+V8_INLINE void LoadFromStack(LiftoffAssembler* assm, LiftoffRegister dst,
+                             Operand src, ValueKind kind) {
   switch (kind) {
     case kI16:
       assm->movw(dst.gp(), src);
@@ -1382,10 +1385,6 @@ void LiftoffAssembler::FillStackSlotsWithZero(int start, int size) {
 void LiftoffAssembler::LoadSpillAddress(Register dst, int offset,
                                         ValueKind /* kind */) {
   leaq(dst, liftoff::GetStackSlot(offset));
-}
-
-void LiftoffAssembler::emit_trace_instruction(uint32_t markid) {
-  Assembler::emit_trace_instruction(Immediate(markid));
 }
 
 void LiftoffAssembler::emit_i32_add(Register dst, Register lhs, Register rhs) {
@@ -5341,7 +5340,7 @@ void LiftoffAssembler::CallC(const std::initializer_list<VarState> args,
 #endif
   ParallelMove parallel_move{this};
   for (const VarState& arg : args) {
-    if (reg_args < int{arraysize(kCArgRegs)}) {
+    if (reg_args < int{std::size(kCArgRegs)}) {
       parallel_move.LoadIntoRegister(LiftoffRegister{kCArgRegs[reg_args]}, arg);
       ++reg_args;
     } else {

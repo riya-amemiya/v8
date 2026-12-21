@@ -1012,7 +1012,7 @@ class YoungGenerationConservativeStackVisitor
                          return page->marking_bitmap()->IsClean();
                        }));
     for (NormalPage* page : isolate_->heap()->new_space()->from_space()) {
-      page->marking_bitmap()->Clear<AccessMode::NON_ATOMIC>();
+      page->marking_bitmap()->Clear();
     }
   }
 
@@ -1042,13 +1042,15 @@ class YoungGenerationConservativeStackVisitor
     return true;
   }
 
-  static void HandleObjectFound(Tagged<HeapObject> object, size_t object_size,
-                                MarkingBitmap* bitmap) {
-    DCHECK_EQ(object_size, object->Size());
-    Address object_address = object->address();
-    if (object_address + object_size <
-        NormalPage::FromHeapObject(object)->area_end()) {
-      MarkingBitmap::MarkBitFromAddress(bitmap, object_address + object_size)
+  static void HandleObjectFound(Tagged<HeapObject> object,
+                                Address next_object_address,
+                                const NormalPage* page, MarkingBitmap* bitmap) {
+    DCHECK_EQ(
+        next_object_address,
+        object->address() + ALIGN_TO_ALLOCATION_ALIGNMENT(object->Size()));
+    DCHECK_EQ(page, NormalPage::FromHeapObject(object));
+    if (next_object_address < page->area_end()) {
+      MarkingBitmap::MarkBitFromAddress(bitmap, next_object_address)
           .Set<AccessMode::NON_ATOMIC>();
     }
   }
@@ -1775,9 +1777,9 @@ void ScavengerCollector::CollectGarbage() {
       // That is why we don't set skip_weak = true here and instead visit
       // global handles separately.
       base::EnumSet<SkipRoot> options(
-          {SkipRoot::kExternalStringTable, SkipRoot::kGlobalHandles,
-           SkipRoot::kTracedHandles, SkipRoot::kOldGeneration,
-           SkipRoot::kConservativeStack, SkipRoot::kReadOnlyBuiltins});
+          {SkipRoot::kGlobalHandles, SkipRoot::kTracedHandles,
+           SkipRoot::kOldGeneration, SkipRoot::kConservativeStack,
+           SkipRoot::kReadOnlyBuiltins});
       if (is_using_precise_pinning) {
         options.Add({SkipRoot::kMainThreadHandles, SkipRoot::kStack});
       }
@@ -1832,11 +1834,23 @@ void ScavengerCollector::CollectGarbage() {
     scavengers.clear();
 
 #ifdef V8_COMPRESS_POINTERS
-    // Sweep the external pointer table.
+    // Sweep the external pointer table. Retain empty segments up to a fraction
+    // of semi-space capacity when not under memory pressure so allocation-heavy
+    // mutators avoid repeatedly unmapping and re-faulting 64 KB segments across
+    // Scavenges.
     DCHECK(heap_->concurrent_marking()->IsStopped());
     DCHECK(!heap_->incremental_marking()->IsMarking());
+    size_t max_retained_bytes = 0;
+    if (!heap_->ShouldReduceMemory() &&
+        !heap_->ShouldOptimizeForMemoryUsage()) {
+      static constexpr size_t kMaxRetainedBytes = 2 * MB;
+      size_t semi_space_target_capacity = new_space->TotalCapacity();
+      max_retained_bytes =
+          std::min(kMaxRetainedBytes, semi_space_target_capacity / 4);
+    }
     isolate->external_pointer_table().Sweep(
-        heap_->young_external_pointer_space(), isolate->counters());
+        heap_->young_external_pointer_space(), isolate->counters(),
+        max_retained_bytes);
 #endif  // V8_COMPRESS_POINTERS
 
     surviving_new_large_objects_size =

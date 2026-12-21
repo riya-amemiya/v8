@@ -1078,11 +1078,6 @@ void VisitMinOrMax(InstructionSelector* selector, OpIndex node,
 #endif  // V8_ENABLE_SIMD128
 }  // namespace
 
-void InstructionSelector::VisitTraceInstruction(OpIndex node) {
-  // Currently not used by Turboshaft.
-  UNIMPLEMENTED();
-}
-
 void InstructionSelector::VisitStackSlot(OpIndex node) {
   const StackSlotOp& stack_slot = Cast<StackSlotOp>(node);
   int slot = frame_->AllocateSpillSlot(stack_slot.size, stack_slot.alignment,
@@ -6375,8 +6370,11 @@ void InstructionSelector::VisitI64x2Abs(OpIndex node) {
 bool InstructionSelector::CanOptimizeF64x2PromoteLowF32x4(OpIndex node) {
   const Simd128UnaryOp& op = Cast<Opmask::kSimd128F64x2PromoteLowF32x4>(node);
   V<Simd128> input = op.input();
-  return Is<Opmask::kSimd128LoadTransform64Zero>(input) &&
-         CanCover(node, input);
+  const Simd128LoadTransformOp* load_transform =
+      TryCast<Opmask::kSimd128LoadTransform64Zero>(input);
+  return load_transform != nullptr && CanCover(node, input) &&
+         (!load_transform->load_kind.with_trap_handler ||
+          CanCoverTrappingLoad(node, input));
 }
 
 void InstructionSelector::VisitF64x2PromoteLowF32x4(OpIndex node) {

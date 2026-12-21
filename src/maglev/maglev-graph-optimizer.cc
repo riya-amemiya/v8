@@ -573,9 +573,9 @@ void MaglevGraphOptimizer::RecordBoundsCheckRefinement(
   block_range_refinements_.insert_or_assign(index, refined);
 }
 
-bool MaglevGraphOptimizer::IsRangeLessEqual(ValueNode* lhs, ValueNode* rhs) {
+bool MaglevGraphOptimizer::IsRangeLessThan(ValueNode* lhs, ValueNode* rhs) {
   if (!ranges_) return false;
-  return ranges_->IsLessEqualConstraint(reducer_.current_block(), lhs, rhs);
+  return ranges_->IsLessThanConstraint(reducer_.current_block(), lhs, rhs);
 }
 
 ProcessResult MaglevGraphOptimizer::OverwriteWith(Opcode opcode) {
@@ -969,6 +969,16 @@ ProcessResult MaglevGraphOptimizer::VisitAssertInt32(
   return ProcessResult::kContinue;
 }
 
+ProcessResult MaglevGraphOptimizer::VisitAssertTaggedSigned(
+    AssertTaggedSigned* node, const ProcessingState& state) {
+  return ProcessResult::kContinue;
+}
+
+ProcessResult MaglevGraphOptimizer::VisitAssertTaggedPointer(
+    AssertTaggedPointer* node, const ProcessingState& state) {
+  return ProcessResult::kContinue;
+}
+
 ProcessResult MaglevGraphOptimizer::VisitCheckDynamicValue(
     CheckDynamicValue* node, const ProcessingState& state) {
   // TODO(b/424157317): Optimize.
@@ -1067,7 +1077,7 @@ ProcessResult MaglevGraphOptimizer::VisitCheckInt32Condition(
       return RemoveCheckOrDeopt(result.value(), node->deoptimize_reason());
     }
     if (node->condition() == AssertCondition::kUnsignedLessThan &&
-        r1->IsUint32() && r2->IsUint32() && IsRangeLessEqual(lhs, rhs)) {
+        r1->IsUint32() && r2->IsUint32() && IsRangeLessThan(lhs, rhs)) {
       return RemoveCurrentNode();
     }
   }
@@ -1135,6 +1145,11 @@ ProcessResult MaglevGraphOptimizer::VisitCheckMaps(
 
 ProcessResult MaglevGraphOptimizer::VisitCheckHomomorphicMap(
     CheckHomomorphicMap* node, const ProcessingState& state) {
+  ValueNode* object = node->ObjectInput().node();
+  REMOVE_AND_RETURN_IF_DONE(reducer_.TryFoldCheckHomomorphicMap(
+      object, node->name(), node->handler_value()));
+  node->set_check_type(MaglevReducer<MaglevGraphOptimizer>::GetCheckType(
+      reducer_.GetType(object)));
   return ProcessResult::kContinue;
 }
 
@@ -1670,7 +1685,7 @@ ProcessResult MaglevGraphOptimizer::VisitCall(Call* node,
   ValueNode* new_target = reducer_.GetRootConstant(RootIndex::kUndefinedValue);
   if (shared.HasBuiltinId()) {
     Builtin builtin_id = shared.builtin_id();
-    if (MaglevGraphBuilder::IsReducibleBuiltin(builtin_id)) {
+    if (IsReducibleBuiltin(builtin_id)) {
       CallArguments args(node);
       MaybeReduceResult reduction =
           reducer_.TryReduceBuiltin(builtin_id, node->ContextInput().node(),
@@ -1871,6 +1886,7 @@ ProcessResult MaglevGraphOptimizer::VisitCallKnownJSFunction(
 
 ProcessResult MaglevGraphOptimizer::VisitCallKnownBuiltin(
     CallKnownBuiltin* node, const ProcessingState& state) {
+  DCHECK(IsReducibleBuiltin(node->builtin_id()));
   ValueNode* target = node->TargetInput().node();
   auto target_function = reducer_.TryGetConstant<JSFunction>(target);
   if (!target_function.has_value()) return ProcessResult::kContinue;
@@ -2155,9 +2171,9 @@ ProcessResult MaglevGraphOptimizer::VisitLoadTaggedField(
       if (!NodeTypeCanBe(node->type(), NodeType::kSmi) &&
           NodeTypeCanBe(node->type(), NodeType::kHeapNumber) &&
           NodeTypeCanBe(cached->GetStaticType(broker()), NodeType::kSmi)) {
-        // Tagging or retagging an untagged Smi-admitting value uses
-        // kCanonicalizeSmi, which can turn a Smi-ranged HeapNumber into a Smi
-        // after downstream uses omitted Smi checks.
+        // Tagging or retagging an untagged Smi-admitting value can canonicalize
+        // a Smi-ranged HeapNumber into a Smi after downstream uses omitted Smi
+        // checks.
         // TODO(496266449): Remove once `kTagged` is split into `kTaggedSigned`
         // and `kTaggedPointer` and Smi vs. HeapNumber is moved out of NodeType.
         return ProcessResult::kContinue;
@@ -2728,9 +2744,13 @@ ProcessResult MaglevGraphOptimizer::VisitCheckedNumberOrOddballToUint8Clamped(
 
 ProcessResult MaglevGraphOptimizer::VisitInt32ToNumber(
     Int32ToNumber* node, const ProcessingState& state) {
-  if (node->conversion_mode() != NumberConversionMode::kForceHeapNumber) {
-    RETURN_IF_SUCCESS(TrySmiTag<UnsafeSmiTagInt32>(node->input_node(0)));
-  }
+  RETURN_IF_SUCCESS(TrySmiTag<UnsafeSmiTagInt32>(node->input_node(0)));
+  return ProcessResult::kContinue;
+}
+
+ProcessResult MaglevGraphOptimizer::VisitInt32ToHeapNumber(
+    Int32ToHeapNumber* node, const ProcessingState& state) {
+  // Never fold to UnsafeSmiTagInt32: callers expect a HeapNumber.
   return ProcessResult::kContinue;
 }
 
@@ -2778,9 +2798,19 @@ ProcessResult MaglevGraphOptimizer::VisitFloat64ToTagged(
   return ProcessResult::kContinue;
 }
 
+ProcessResult MaglevGraphOptimizer::VisitFloat64ToHeapNumber(
+    Float64ToHeapNumber* node, const ProcessingState& state) {
+  return ProcessResult::kContinue;
+}
+
 ProcessResult MaglevGraphOptimizer::VisitHoleyFloat64ToTagged(
     HoleyFloat64ToTagged* node, const ProcessingState& state) {
   // TODO(b/424157317): Optimize.
+  return ProcessResult::kContinue;
+}
+
+ProcessResult MaglevGraphOptimizer::VisitHoleyFloat64ToHeapNumberOrUndefined(
+    HoleyFloat64ToHeapNumberOrUndefined* node, const ProcessingState& state) {
   return ProcessResult::kContinue;
 }
 
@@ -3170,7 +3200,7 @@ ProcessResult MaglevGraphOptimizer::VisitUpdateJSArrayLength(
       }
     }
     if (r_index->IsUint32() && r_length->IsUint32() &&
-        IsRangeLessEqual(index, length)) {
+        IsRangeLessThan(index, length)) {
       return ReplaceWith(length);
     }
   }
@@ -3252,8 +3282,8 @@ ProcessResult MaglevGraphOptimizer::VisitInt32Min(
   ValueNode* lhs = node->LeftInput().node();
   ValueNode* rhs = node->RightInput().node();
   REPLACE_AND_RETURN_IF_DONE(reducer_.TryFoldInt32Min(lhs, rhs));
-  if (IsRangeLessEqual(lhs, rhs)) return ReplaceWith(lhs);
-  if (IsRangeLessEqual(rhs, lhs)) return ReplaceWith(rhs);
+  if (IsRangeLessThan(lhs, rhs)) return ReplaceWith(lhs);
+  if (IsRangeLessThan(rhs, lhs)) return ReplaceWith(rhs);
   if (auto lhs_range = GetRange(lhs)) {
     if (auto rhs_range = GetRange(rhs)) {
       if (*lhs_range <= *rhs_range) return ReplaceWith(lhs);
@@ -3268,8 +3298,8 @@ ProcessResult MaglevGraphOptimizer::VisitInt32Max(
   ValueNode* lhs = node->LeftInput().node();
   ValueNode* rhs = node->RightInput().node();
   REPLACE_AND_RETURN_IF_DONE(reducer_.TryFoldInt32Max(lhs, rhs));
-  if (IsRangeLessEqual(lhs, rhs)) return ReplaceWith(rhs);
-  if (IsRangeLessEqual(rhs, lhs)) return ReplaceWith(lhs);
+  if (IsRangeLessThan(lhs, rhs)) return ReplaceWith(rhs);
+  if (IsRangeLessThan(rhs, lhs)) return ReplaceWith(lhs);
   if (auto lhs_range = GetRange(lhs)) {
     if (auto rhs_range = GetRange(rhs)) {
       if (*lhs_range <= *rhs_range) return ReplaceWith(rhs);
@@ -3901,7 +3931,8 @@ ProcessResult MaglevGraphOptimizer::VisitStringSubstring(
 
 ProcessResult MaglevGraphOptimizer::VisitObjectIsArray(
     ObjectIsArray* node, const ProcessingState& state) {
-  // TODO(b/424157317): Optimize.
+  REPLACE_AND_RETURN_IF_DONE(
+      reducer_.TryFoldObjectIsArray(node->ValueInput().node()));
   return ProcessResult::kContinue;
 }
 
@@ -3967,9 +3998,9 @@ ProcessResult MaglevGraphOptimizer::VisitBranchIfSmi(
 ProcessResult MaglevGraphOptimizer::VisitBranchIfRootConstant(
     BranchIfRootConstant* node, const ProcessingState& state) {
   ValueNode* input = node->input_node(0);
-  if (input->Is<RootConstant>()) {
-    bool match = input->Cast<RootConstant>()->index() == node->root_index();
-    FoldBranch(state.block(), node, match);
+  if (std::optional<bool> result =
+          reducer_.TryFoldReferenceEqual(input, node->root_index())) {
+    FoldBranch(state.block(), node, *result);
     return ProcessResult::kRevisit;
   }
   if (node->root_index() == RootIndex::kTrueValue ||
@@ -4211,10 +4242,9 @@ ProcessResult MaglevGraphOptimizer::VisitBranchIfFloat64IsNan(
 
 ProcessResult MaglevGraphOptimizer::VisitBranchIfReferenceEqual(
     BranchIfReferenceEqual* node, const ProcessingState& state) {
-  ValueNode* left = node->input_node(0);
-  ValueNode* right = node->input_node(1);
-  if (left == right) {
-    FoldBranch(state.block(), node, true);
+  if (std::optional<bool> result = reducer_.TryFoldReferenceEqual(
+          node->input_node(0), node->input_node(1))) {
+    FoldBranch(state.block(), node, *result);
     return ProcessResult::kRevisit;
   }
   return ProcessResult::kContinue;
@@ -4387,7 +4417,8 @@ ProcessResult MaglevGraphOptimizer::VisitTruncateHoleyFloat64AsSafeIntToInt32(
 ProcessResult MaglevGraphOptimizer::VisitTruncateCheckedNumberAsSafeIntToInt32(
     TruncateCheckedNumberAsSafeIntToInt32* node, const ProcessingState& state) {
   // TODO(b/424157317): Optimize.
-  if (node->input_node(0)->Is<Int32ToNumber>()) {
+  if (node->input_node(0)->Is<Int32ToNumber>() ||
+      node->input_node(0)->Is<Int32ToHeapNumber>()) {
     return ReplaceWith(node->input_node(0)->input_node(0));
   }
   return OverwriteWithIfType(node->input_node(0), NodeType::kNumber,
@@ -4399,7 +4430,8 @@ ProcessResult MaglevGraphOptimizer::VisitTruncateCheckedNumberAsSafeIntToInt32(
 ProcessResult MaglevGraphOptimizer::VisitTruncateUnsafeNumberAsSafeIntToInt32(
     TruncateUnsafeNumberAsSafeIntToInt32* node, const ProcessingState& state) {
   // TODO(b/424157317): Optimize.
-  if (node->input_node(0)->Is<Int32ToNumber>()) {
+  if (node->input_node(0)->Is<Int32ToNumber>() ||
+      node->input_node(0)->Is<Int32ToHeapNumber>()) {
     return ReplaceWith(node->input_node(0)->input_node(0));
   }
   return ProcessResult::kContinue;

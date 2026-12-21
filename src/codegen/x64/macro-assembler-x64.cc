@@ -3895,7 +3895,8 @@ void MacroAssembler::JumpJSFunction(Register function_object,
 
 void MacroAssembler::CallWasmCodePointer(Register target,
                                          uint64_t signature_hash,
-                                         CallJumpMode call_jump_mode) {
+                                         CallJumpMode call_jump_mode,
+                                         Label* signature_mismatch) {
   ASM_CODE_COMMENT(this);
   Move(kScratchRegister, ExternalReference::wasm_code_pointer_table());
 
@@ -3919,7 +3920,6 @@ void MacroAssembler::CallWasmCodePointer(Register target,
         wasm::WasmCodePointerTable::kOffsetOfSignatureHash};
     // cmpq sign-extends the 32-bit immediate.
     cmpq(signature_hash_op, Immediate(static_cast<int32_t>(signature_hash)));
-    SbxCheck(equal, AbortReason::kWasmSignatureMismatch);
   } else {
     // Add `target` and `kScratchRegister` early to free `kScratchRegister`
     // again.
@@ -3928,8 +3928,12 @@ void MacroAssembler::CallWasmCodePointer(Register target,
         target, wasm::WasmCodePointerTable::kOffsetOfSignatureHash};
     Move(kScratchRegister, signature_hash);
     cmpq(kScratchRegister, signature_hash_op);
-    SbxCheck(equal, AbortReason::kWasmSignatureMismatch);
     target_op = Operand{target, 0};
+  }
+  if (signature_mismatch != nullptr) {
+    j(not_equal, signature_mismatch);
+  } else {
+    SbxCheck(equal, AbortReason::kWasmSignatureMismatch);
   }
 #else
   static_assert(sizeof(wasm::WasmCodePointerTableEntry) == 8);
@@ -5286,20 +5290,22 @@ void MacroAssembler::PreCheckSkippedWriteBarrier(Register object,
   DCHECK(!AreAliased(object, scratch));
   DCHECK(!AreAliased(value, scratch));
 
+#if CONTIGUOUS_COMPRESSED_READ_ONLY_SPACE_BOOL
+  JumpIfUnsignedLessThan(value, kContiguousReadOnlyReservationSize, ok);
+#else   // !CONTIGUOUS_COMPRESSED_READ_ONLY_SPACE_BOOL
+  // Write barrier can also be removed if value is in read-only space.
+  CheckPageFlag(value, scratch, MemoryChunk::kIsInReadOnlyHeapMask, not_zero,
+                ok);
+#endif  // !CONTIGUOUS_COMPRESSED_READ_ONLY_SPACE_BOOL
+
+  Label check_in_young;
+
   // The most common case: Static write barrier elimination is allowed on the
   // last young allocation.
   leaq(scratch, Operand(object, -kHeapObjectTag));
   cmpq(scratch,
        Operand(kRootRegister, IsolateData::last_young_allocation_offset()));
-  j(Condition::equal, ok);
-
-#if CONTIGUOUS_COMPRESSED_READ_ONLY_SPACE_BOOL
-  JumpIfUnsignedLessThan(value, kContiguousReadOnlyReservationSize, ok);
-#else   // !CONTIGUOUS_COMPRESSED_READ_ONLY_SPACE_BOOL
-  // Write barier can also be removed if value is in read-only space.
-  CheckPageFlag(value, scratch, MemoryChunk::kIsInReadOnlyHeapMask, not_zero,
-                ok);
-#endif  // !CONTIGUOUS_COMPRESSED_READ_ONLY_SPACE_BOOL
+  j(Condition::equal, &check_in_young);
 
   Label not_ok;
 
@@ -5321,7 +5327,15 @@ void MacroAssembler::PreCheckSkippedWriteBarrier(Register object,
   // Check (object address+1) < LAB top.
   cmpq(object,
        Operand(kRootRegister, IsolateData::new_allocation_info_top_offset()));
-  j(Condition::kUnsignedLessThan, ok);
+  j(Condition::kUnsignedGreaterThanEqual, &not_ok);
+
+  // Only skip the C++ check if the host is actually on a young-generation page
+  // (when young allocations are routed to old space, last_young_allocation_ or
+  // the new-space LAB may refer to a non-young page and must be checked in
+  // C++).
+  bind(&check_in_young);
+  CheckPageFlag(object, scratch, MemoryChunk::kIsInYoungGenerationMask,
+                not_zero, ok);
 
   // Slow path: Potentially check more cases in C++.
   bind(&not_ok);

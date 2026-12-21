@@ -320,11 +320,11 @@ class SimInstruction : public InstructionGetters<SimInstructionBase> {
 
   explicit SimInstruction(Instruction* instr) { *this = instr; }
 
-  SimInstruction& operator=(Instruction* instr) {
+  V8_INLINE SimInstruction& operator=(Instruction* instr) {
     operand_ = instr->InstructionBits();
     instr_ = instr;
     type_ = IsShortInstruction()
-                ? InstructionBase::InstructionType()
+                ? RvcOpcodeType(operand_)
                 : kBaseOpcodeTypes[(operand_ & kBaseOpcodeMask) >> 2];
     DCHECK(reinterpret_cast<void*>(&operand_) == this);
     return *this;
@@ -691,7 +691,9 @@ class Simulator : public SimulatorBase {
   uintptr_t SwapShadowStack(uintptr_t value, int nest);
 
   // Manage instruction tracing.
-  bool InstructionTracingEnabled() const { return instruction_tracing_; }
+  bool InstructionTracingEnabled() const {
+    return V8_UNLIKELY(instruction_tracing_);
+  }
   void SetInstructionTracing(bool enabled) {
     instruction_tracing_ = enabled;
     UpdateInstructionChecks();
@@ -755,6 +757,8 @@ class Simulator : public SimulatorBase {
                           FormatResult format_result = {});
 
   void CheckMemoryAccess(uintptr_t address, uintptr_t stack);
+  [[noreturn]] V8_NOINLINE void ReportAccessBelowStackPointer(uintptr_t address,
+                                                              uintptr_t stack);
   // "Probe" if an address range can be read. This is currently implemented
   // by doing a 1-byte read of the last accessed byte, since the assumption is
   // that if the last byte is accessible, also all lower bytes are accessible
@@ -773,8 +777,10 @@ class Simulator : public SimulatorBase {
   template <typename T>
   void WriteMem(sreg_t addr, T value, Instruction* instr);
 
-  // Helper for debugging memory access.
-  inline void DieOrDebug();
+  // Helpers for debugging memory access.
+  V8_NOINLINE void DieOrDebug();
+  V8_NOINLINE void ReportBadMemoryAccess(bool is_write, sreg_t addr,
+                                         Instruction* instr);
 
 #if V8_TARGET_ARCH_RISCV32
   template <typename T>
@@ -870,7 +876,7 @@ class Simulator : public SimulatorBase {
   inline int16_t rvc_imm5_d() const { return instr_.RvcImm5DValue(); }
   inline int16_t rvc_imm8_b() const { return instr_.RvcImm8BValue(); }
 
-  inline void set_rd(sreg_t value, bool trace = true) {
+  V8_INLINE void set_rd(sreg_t value, bool trace = true) {
     set_register(rd_reg(), value);
 #if V8_TARGET_ARCH_RISCV64
     if (trace) TraceRegWr(get_register(rd_reg()), DWORD);
@@ -902,7 +908,7 @@ class Simulator : public SimulatorBase {
     set_fpu_register(rd_reg(), value);
     if (trace) TraceRegWr(get_fpu_register(rd_reg()), DOUBLE);
   }
-  inline void set_rvc_rd(sreg_t value, bool trace = true) {
+  V8_INLINE void set_rvc_rd(sreg_t value, bool trace = true) {
     set_register(rvc_rd_reg(), value);
 #if V8_TARGET_ARCH_RISCV64
     if (trace) TraceRegWr(get_register(rvc_rd_reg()), DWORD);

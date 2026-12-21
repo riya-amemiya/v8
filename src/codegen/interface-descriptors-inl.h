@@ -879,20 +879,61 @@ constexpr auto WasmToJSWrapperDescriptor::return_double_registers() {
 
 #if V8_ENABLE_WEBASSEMBLY
 constexpr auto WasmFXResumeDescriptor::registers() {
-  return RegisterArray(wasm::kGpParamRegisters[0], wasm::kGpParamRegisters[1]);
+  return RegisterArray(wasm::kGpParamRegisters[0], wasm::kGpParamRegisters[1],
+                       wasm::kGpParamRegisters[2]);
 }
 constexpr auto WasmFXResumeThrowDescriptor::registers() {
+#if defined(V8_TARGET_ARCH_IA32)
   return RegisterArray(wasm::kGpParamRegisters[0], wasm::kGpParamRegisters[1],
-                       wasm::kGpParamRegisters[2], wasm::kGpParamRegisters[3]);
+                       wasm::kGpParamRegisters[2], wasm::kGpParamRegisters[3],
+                       edi);
+#elif defined(V8_TARGET_ARCH_ARM)
+  // Use r5 instead of r4 because Generate_WasmFXResumeThrow uses r4 as scratch
+  // before passing effect_handlers to SwitchStacks.
+  return RegisterArray(wasm::kGpParamRegisters[0], wasm::kGpParamRegisters[1],
+                       wasm::kGpParamRegisters[2], wasm::kGpParamRegisters[3],
+                       r5);
+#elif defined(V8_TARGET_ARCH_PPC64)
+  // Use r8 instead of kGpParamRegisters[4](r7) because
+  // Generate_WasmFXResumeThrow uses it as scratch before passing
+  // effect_handlers to SwitchStacks.
+  return RegisterArray(wasm::kGpParamRegisters[0], wasm::kGpParamRegisters[1],
+                       wasm::kGpParamRegisters[2], wasm::kGpParamRegisters[3],
+                       r8);
+#elif defined(V8_TARGET_ARCH_S390X)
+  return RegisterArray(wasm::kGpParamRegisters[0], wasm::kGpParamRegisters[1],
+                       wasm::kGpParamRegisters[2], wasm::kGpParamRegisters[3],
+                       r7);
+#else
+  return RegisterArray(wasm::kGpParamRegisters[0], wasm::kGpParamRegisters[1],
+                       wasm::kGpParamRegisters[2], wasm::kGpParamRegisters[3],
+                       wasm::kGpParamRegisters[4]);
+#endif
 }
 constexpr auto WasmFXResumeThrowRefDescriptor::registers() {
-  return RegisterArray(wasm::kGpParamRegisters[0], wasm::kGpParamRegisters[1]);
+  return RegisterArray(wasm::kGpParamRegisters[0], wasm::kGpParamRegisters[1],
+                       wasm::kGpParamRegisters[2]);
 }
 constexpr auto WasmFXSuspendDescriptor::registers() {
-  // Reg 0 is the context register.
+#if V8_TARGET_ARCH_X64
+  // On x64, WasmFXSuspend is a frameless stub jumped to directly from the Wasm
+  // frame (with resume_label in ResumePCRegister() == r12):
+  // - tag_index: r8 (SysV kCArgRegs[4], no move needed) or r11 (Win64).
+  // - continuation: rbx (C-callee-saved on both SysV and Win64).
+  // - arg_buffer: r15 (disjoint from rbx and kCArgRegs, avoids r12 SIB byte).
+#ifdef V8_TARGET_OS_WIN
+  return RegisterArray(r11, rbx, r15);
+#else
+  return RegisterArray(r8, rbx, r15);
+#endif
+#else
   return RegisterArray(wasm::kGpParamRegisters[1], wasm::kGpParamRegisters[2],
                        wasm::kGpParamRegisters[3]);
+#endif
 }
+#if V8_TARGET_ARCH_X64
+constexpr Register WasmFXSuspendDescriptor::ResumePCRegister() { return r12; }
+#endif  // V8_TARGET_ARCH_X64
 constexpr auto WasmFXSwitchDescriptor::registers() {
 #if defined(V8_TARGET_ARCH_IA32)
   return RegisterArray(wasm::kGpParamRegisters[1], wasm::kGpParamRegisters[2],

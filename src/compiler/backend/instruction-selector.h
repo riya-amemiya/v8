@@ -1328,7 +1328,6 @@ class V8_EXPORT_PRIVATE InstructionSelector final
   DECLARE_GENERATOR_T(Int64AbsWithOverflow)
   DECLARE_GENERATOR_T(TruncateFloat64ToUint32)
   DECLARE_GENERATOR_T(SignExtendWord32ToInt64)
-  DECLARE_GENERATOR_T(TraceInstruction)
   DECLARE_GENERATOR_T(MemoryBarrier)
   DECLARE_GENERATOR_T(Pause)
   DECLARE_GENERATOR_T(LoadStackCheckOffset)
@@ -1363,6 +1362,8 @@ class V8_EXPORT_PRIVATE InstructionSelector final
   DECLARE_GENERATOR_T(TaggedAtomicExchange)
   DECLARE_GENERATOR_T(TaggedAtomicCompareExchange)
   DECLARE_GENERATOR_T(Simd128ReverseBytes)
+  IF_SIMD128(DECLARE_GENERATOR_T, I8x16TruncateI16x8)
+  IF_SIMD128(DECLARE_GENERATOR_T, I16x8TruncateI32x4)
   MACHINE_SIMD128_OP_LIST(DECLARE_GENERATOR_T)
   MACHINE_SIMD256_OP_LIST(DECLARE_GENERATOR_T)
   IF_WASM(DECLARE_GENERATOR_T, LoadStackPointer)
@@ -1691,6 +1692,12 @@ class V8_EXPORT_PRIVATE InstructionSelector final
   ZoneVector<std::pair<turboshaft::OpIndex, int>> params_to_decompress_;
   int param_instructions_start_ = -1;
 #endif  // V8_ENABLE_WEBASSEMBLY && V8_ENABLE_SANDBOX
+
+#if V8_ENABLE_WEBASSEMBLY
+  // Next starting entry index in WasmCode::effect_handlers() to reserve when
+  // VisitCall lowers a handled WasmFXResume* call.
+  uint32_t next_effect_handler_entry_index_ = 0;
+#endif  // V8_ENABLE_WEBASSEMBLY
 
 // CCMP branch-cascade fusion is compiled only where a ccmp emission path
 // exists: ARM64 (native) and x64 with APX (runtime-gated on APX availability).

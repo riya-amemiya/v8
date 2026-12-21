@@ -2558,7 +2558,8 @@ void MacroAssembler::JumpJSFunction(Register function_object,
 #ifdef V8_ENABLE_WEBASSEMBLY
 
 void MacroAssembler::ResolveWasmCodePointer(Register target,
-                                            uint64_t signature_hash) {
+                                            uint64_t signature_hash,
+                                            Label* signature_mismatch) {
   ASM_CODE_COMMENT(this);
   UseScratchRegisterScope temps(this);
   Register scratch = temps.AcquireX();
@@ -2574,8 +2575,13 @@ void MacroAssembler::ResolveWasmCodePointer(Register target,
 
   Add(target, scratch, target);
 
-  Ldr(scratch,
-      MemOperand(target, wasm::WasmCodePointerTable::kOffsetOfSignatureHash));
+  static_assert(sizeof(wasm::WasmCodePointerTableEntry) ==
+                2 * kSystemPointerSize);
+  static_assert(wasm::WasmCodePointerTable::kOffsetOfSignatureHash ==
+                kSystemPointerSize);
+  // Load entrypoint (`target`) and signature hash (`scratch`) in one paired
+  // load. Push/Pop below preserves `target` if it is reused for the hash.
+  Ldp(target, scratch, MemOperand(target));
   bool has_second_tmp = temps.CanAcquire();
   Register signature_hash_register = has_second_tmp ? temps.AcquireX() : target;
   if (!has_second_tmp) {
@@ -2583,22 +2589,26 @@ void MacroAssembler::ResolveWasmCodePointer(Register target,
   }
   Mov(signature_hash_register, signature_hash);
   Cmp(scratch, signature_hash_register);
-  SbxCheck(Condition::kEqual, AbortReason::kWasmSignatureMismatch);
+  if (signature_mismatch != nullptr) {
+    B(Condition::kNotEqual, signature_mismatch);
+  } else {
+    SbxCheck(Condition::kEqual, AbortReason::kWasmSignatureMismatch);
+  }
   if (!has_second_tmp) {
     Pop(padreg, signature_hash_register);
   }
 #else
   static_assert(sizeof(wasm::WasmCodePointerTableEntry) == 8);
   Add(target, scratch, Operand(target, LSL, 3));
-#endif
-
   Ldr(target, MemOperand(target));
+#endif
 }
 
 void MacroAssembler::CallWasmCodePointer(Register target,
                                          uint64_t signature_hash,
-                                         CallJumpMode call_jump_mode) {
-  ResolveWasmCodePointer(target, signature_hash);
+                                         CallJumpMode call_jump_mode,
+                                         Label* signature_mismatch) {
+  ResolveWasmCodePointer(target, signature_hash, signature_mismatch);
   if (call_jump_mode == CallJumpMode::kTailCall) {
     Jump(target);
   } else {
@@ -3851,6 +3861,15 @@ void MacroAssembler::PreCheckSkippedWriteBarrier(Register object,
   DCHECK(!AreAliased(object, scratch));
   DCHECK(!AreAliased(value, scratch));
 
+#if CONTIGUOUS_COMPRESSED_READ_ONLY_SPACE_BOOL
+  TestAndBranchIfAllClear(value.W(), kReadOnlyReservationMask, ok);
+#else   // !CONTIGUOUS_COMPRESSED_READ_ONLY_SPACE_BOOL
+  // Write barrier can also be removed if value is in read-only space.
+  CheckPageFlag(value, scratch, MemoryChunk::kIsInReadOnlyHeapMask, ne, ok);
+#endif  // !CONTIGUOUS_COMPRESSED_READ_ONLY_SPACE_BOOL
+
+  Label check_in_young;
+
   // The most common case: Static write barrier elimination is allowed on the
   // last young allocation.
   {
@@ -3860,15 +3879,8 @@ void MacroAssembler::PreCheckSkippedWriteBarrier(Register object,
     Ldr(scratch1,
         MemOperand(kRootRegister, IsolateData::last_young_allocation_offset()));
     cmp(scratch, scratch1);
-    B(Condition::kEqual, ok);
+    B(Condition::kEqual, &check_in_young);
   }
-
-#if CONTIGUOUS_COMPRESSED_READ_ONLY_SPACE_BOOL
-  TestAndBranchIfAllClear(value.W(), kReadOnlyReservationMask, ok);
-#else   // !CONTIGUOUS_COMPRESSED_READ_ONLY_SPACE_BOOL
-  // Write barier can also be removed if value is in read-only space.
-  CheckPageFlag(value, scratch, MemoryChunk::kIsInReadOnlyHeapMask, ne, ok);
-#endif  // !CONTIGUOUS_COMPRESSED_READ_ONLY_SPACE_BOOL
 
   Label not_ok;
 
@@ -3896,8 +3908,15 @@ void MacroAssembler::PreCheckSkippedWriteBarrier(Register object,
     ldr(scratch, MemOperand(kRootRegister,
                             IsolateData::new_allocation_info_top_offset()));
     cmp(object, scratch);
-    B(Condition::kUnsignedLessThan, ok);
+    B(Condition::kUnsignedGreaterThanEqual, &not_ok);
   }
+
+  // Only skip the C++ check if the host is actually on a young-generation page
+  // (when young allocations are routed to old space, last_young_allocation_ or
+  // the new-space LAB may refer to a non-young page and must be checked in
+  // C++).
+  bind(&check_in_young);
+  CheckPageFlag(object, scratch, MemoryChunk::kIsInYoungGenerationMask, ne, ok);
 
   // Slow path: Potentially check more cases in C++.
   bind(&not_ok);

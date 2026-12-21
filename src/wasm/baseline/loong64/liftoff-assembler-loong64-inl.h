@@ -5,6 +5,8 @@
 #ifndef V8_WASM_BASELINE_LOONG64_LIFTOFF_ASSEMBLER_LOONG64_INL_H_
 #define V8_WASM_BASELINE_LOONG64_LIFTOFF_ASSEMBLER_LOONG64_INL_H_
 
+#include <iterator>
+
 #include "src/codegen/atomic-memory-order.h"
 #include "src/codegen/interface-descriptors-inl.h"
 #include "src/codegen/loong64/assembler-loong64-inl.h"
@@ -2944,12 +2946,9 @@ void LiftoffAssembler::emit_f64x2_le(LiftoffRegister dst, LiftoffRegister lhs,
 void LiftoffAssembler::emit_s128_const(LiftoffRegister dst,
                                        const uint8_t imms[16]) {
   VRegister dstReg = dst.fp().toV();
-  uint64_t vals[2];
+  int64_t vals[2];
   memcpy(vals, imms, sizeof(vals));
-  li(kScratchReg, vals[0]);
-  vinsgr2vr_d(dstReg, kScratchReg, 0);
-  li(kScratchReg, vals[1]);
-  vinsgr2vr_d(dstReg, kScratchReg, 1);
+  Vmove(dstReg, vals);
 }
 
 void LiftoffAssembler::emit_s128_not(LiftoffRegister dst, LiftoffRegister src) {
@@ -4457,7 +4456,7 @@ void LiftoffAssembler::CallC(const std::initializer_list<VarState> args_list,
   // stack.
 
   // Execute the parallel register move for register parameters.
-  DCHECK_GE(arraysize(kCArgRegs), num_args);
+  DCHECK_GE(std::size(kCArgRegs), num_args);
   const VarState* const args = args_list.begin();
   ParallelMove parallel_move{this};
   for (int reg_arg = 0; reg_arg < num_args; ++reg_arg) {

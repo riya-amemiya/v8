@@ -67,6 +67,7 @@ using compiler::turboshaft::Float32;
 using compiler::turboshaft::Float64;
 using EagerFrameState = compiler::turboshaft::EagerFrameState;
 using compiler::turboshaft::ArraySetOp;
+using compiler::turboshaft::GCReordering;
 using compiler::turboshaft::Graph;
 using compiler::turboshaft::Label;
 using compiler::turboshaft::LoadOp;
@@ -995,10 +996,6 @@ class TurboshaftGraphBuildingInterface
       result_low->op = __ template Projection<0>(op);
       result_high->op = __ template Projection<1>(op);
     }
-  }
-
-  void TraceInstruction(FullDecoder* decoder, uint32_t markid) {
-    // TODO(14108): Implement.
   }
 
   void I32Const(FullDecoder* decoder, Value* result, int32_t value) {
@@ -3946,15 +3943,8 @@ class TurboshaftGraphBuildingInterface
       Label<> no_catch_merge(&asm_);
 
       IF (UNLIKELY(caught_tag_undefined)) {
-        V<Object> tag_object = __ Load(
-            instance_cache_.native_context(), LoadOp::Kind::TaggedBase(),
-            MemoryRepresentation::TaggedPointer(),
-            NativeContext::OffsetOfElementAt(Context::WASM_JS_TAG_INDEX));
-        V<Object> js_tag = __ Load(tag_object, LoadOp::Kind::TaggedBase(),
-                                   MemoryRepresentation::TaggedPointer(),
-                                   offsetof(WasmTagObject, tag_));
-        GOTO_IF(__ TaggedEqual(expected_tag, js_tag), if_catch,
-                block->exception);
+        GOTO_IF(__ IsRootConstant(expected_tag, RootIndex::kWasmJSExceptionTag),
+                if_catch, block->exception);
         GOTO(no_catch_merge);
       } ELSE {
         IF (__ TaggedEqual(caught_tag, expected_tag)) {
@@ -4089,15 +4079,8 @@ class TurboshaftGraphBuildingInterface
       Label<> no_catch_merge(&asm_);
 
       IF (UNLIKELY(caught_tag_undefined)) {
-        V<Object> tag_object = __ Load(
-            instance_cache_.native_context(), LoadOp::Kind::TaggedBase(),
-            MemoryRepresentation::TaggedPointer(),
-            NativeContext::OffsetOfElementAt(Context::WASM_JS_TAG_INDEX));
-        V<Object> js_tag = __ Load(tag_object, LoadOp::Kind::TaggedBase(),
-                                   MemoryRepresentation::TaggedPointer(),
-                                   offsetof(WasmTagObject, tag_));
-        GOTO_IF(__ TaggedEqual(expected_tag, js_tag), if_catch,
-                block->exception);
+        GOTO_IF(__ IsRootConstant(expected_tag, RootIndex::kWasmJSExceptionTag),
+                if_catch, block->exception);
         GOTO(no_catch_merge);
       } ELSE {
         IF (__ TaggedEqual(caught_tag, expected_tag)) {
@@ -4211,6 +4194,22 @@ class TurboshaftGraphBuildingInterface
                          : MemoryRepresentationFor(type);
   }
 
+  // WasmFX argument/return buffers are off-heap (StackSlots, unbound
+  // StackMemory::arg_buffer_ slots, or retired stack frames) and are neither
+  // visited by GC nor guaranteed to stay mapped across a memory-reducing major
+  // GC. Mark accesses with GCReordering::kDisallowed so they cannot be
+  // reordered across allocations or GC safepoints.
+  OpIndex LoadFromWasmFXBuffer(OpIndex buffer, int32_t offset, ValueType type) {
+    return __ LoadOffHeap(buffer, offset, MemoryRepresentationOffHeap(type),
+                          GCReordering::kDisallowed);
+  }
+
+  void StoreToWasmFXBuffer(OpIndex buffer, OpIndex value, ValueType type,
+                           int32_t offset) {
+    __ StoreOffHeap(buffer, value, MemoryRepresentationOffHeap(type), offset,
+                    GCReordering::kDisallowed);
+  }
+
   void ContBind(FullDecoder* decoder, const ContIndexImmediate& orig_imm,
                 Value input_cont, const Value args[],
                 const ContIndexImmediate& new_imm, Value* result) {
@@ -4229,7 +4228,18 @@ class TurboshaftGraphBuildingInterface
     // out-of-sandbox StackMemory* (avoiding an in-sandbox double-fetch).
     V<WasmContinuationObject> cont = AllocateContinuationObject(stack);
 
-    // Update the StackMemory state and store the bound arguments.
+    // Store the bound arguments before publishing them via `wasm_cont_bind`.
+    // Both the buffer stores and the C call disallow GC reordering so no
+    // allocation/GC or trap can be scheduled between them.
+    IterateWasmFXArgBuffer(
+        input_sig->parameters(), [&](size_t index, int offset) {
+          if (index < delta) {
+            DCHECK(IsSubtypeOf(args[index].type, input_sig->GetParam(index),
+                               decoder->module_));
+            StoreToWasmFXBuffer(arg_buffer, args[index].op, args[index].type,
+                                offset);
+          }
+        });
     auto sig = FixedSizeSignature<MachineType>::Params(
         MachineType::TaggedPointer(), MachineType::UintPtr(),
         MachineType::Int32(), MachineType::Uint32());
@@ -4237,17 +4247,8 @@ class TurboshaftGraphBuildingInterface
         new_imm.cont_type->contfun_typeindex());
     __ CallC(&sig, ExternalReference::wasm_cont_bind(),
              {cont, stack, __ Word32Constant(delta),
-              __ RelocatableWasmCanonicalSignatureId(new_csig_index.index)});
-    IterateWasmFXArgBuffer(
-        input_sig->parameters(), [&](size_t index, int offset) {
-          if (index < delta) {
-            DCHECK(IsSubtypeOf(args[index].type, input_sig->GetParam(index),
-                               decoder->module_));
-            __ StoreOffHeap(arg_buffer, args[index].op,
-                            MemoryRepresentationOffHeap(args[index].type),
-                            offset);
-          }
-        });
+              __ RelocatableWasmCanonicalSignatureId(new_csig_index.index)},
+             OpEffects().CanCallAnything().CanDoRawHeapAccess());
     result->op = cont;
   }
 
@@ -4255,21 +4256,6 @@ class TurboshaftGraphBuildingInterface
   PrepareResume(FullDecoder* decoder, base::Vector<HandlerCase> handlers,
                 const Value& cont_ref, const ContIndexImmediate& imm) {
     V<WordPtr> stack = CheckContAndGetStack(cont_ref, imm);
-
-    V<WordPtr> active_stack =
-        __ LoadIsolateField<IsolateFieldId::kActiveStack>();
-    V<WordPtr> wasm_code = __ RelocatableWasmCodePointer();
-#if V8_ENABLE_SANDBOX_HARDWARE_SUPPORT
-    // We don't have write access to the stack metadata from generated code, so
-    // perform the write from an external C call.
-    auto csig = FixedSizeSignature<MachineType>::Params(MachineType::Pointer(),
-                                                        MachineType::Pointer());
-    __ CallC(&csig, ExternalReference::wasmfx_set_wasm_code(),
-             {active_stack, wasm_code});
-#else
-    __ StoreOffHeap(active_stack, wasm_code, MemoryRepresentation::UintPtr(),
-                    wasm::StackMemory::wasm_code_offset());
-#endif
 
     base::Vector<compiler::turboshaft::EffectHandler> asm_handlers =
         __ output_graph()
@@ -4279,7 +4265,10 @@ class TurboshaftGraphBuildingInterface
     for (size_t i = 0; i < handlers.size(); ++i) {
       DCHECK_LT(handlers[i].tag.index, decoder->module_->tags.size());
       asm_handlers[i].tag_and_kind.encode(
-          handlers[i].kind == wasm::SwitchKind::kSwitch, handlers[i].tag.index);
+          handlers[i].kind, handlers[i].tag.index,
+          handlers[i].tag.index < decoder->module_->num_imported_tags
+              ? wasm::EffectHandlerTagIndex::TagOrigin::kImported
+              : wasm::EffectHandlerTagIndex::TagOrigin::kDefined);
       asm_handlers[i].block = __ NewBlock();
       if (handlers[i].kind == kOnSuspend) {
         // For each handler, save the signature index of the suspended
@@ -4297,9 +4286,9 @@ class TurboshaftGraphBuildingInterface
         const ContType* cont_type = decoder->module_->cont_type(ht.ref_index());
         CanonicalTypeIndex sig_index =
             decoder->module_->canonical_type_id(cont_type->contfun_typeindex());
-        asm_handlers[i].sig = sig_index;
+        asm_handlers[i].cont_sig = sig_index;
       } else {
-        asm_handlers[i].sig = CanonicalTypeIndex::Invalid();
+        asm_handlers[i].cont_sig = CanonicalTypeIndex::Invalid();
       }
     }
     return {stack, asm_handlers};
@@ -4310,8 +4299,7 @@ class TurboshaftGraphBuildingInterface
     IterateWasmFXArgBuffer(return_types, [&](size_t index, int offset) {
       DCHECK_EQ(return_types[index], returns[index].type);
       V<Any> ith_return =
-          __ LoadOffHeap(result_buffer, offset,
-                         MemoryRepresentationOffHeap(return_types[index]));
+          LoadFromWasmFXBuffer(result_buffer, offset, return_types[index]);
       returns[index].op =
           AnnotateResultIfReference(ith_return, return_types[index]);
     });
@@ -4332,11 +4320,13 @@ class TurboshaftGraphBuildingInterface
     IterateWasmFXArgBuffer(sig->parameters(), [&](size_t index, int offset) {
       DCHECK(IsSubtypeOf(args[index].type, sig->GetParam(index),
                          decoder->module_));
-      __ StoreOffHeap(arg_buffer, args[index].op,
-                      MemoryRepresentationOffHeap(args[index].type), offset);
+      StoreToWasmFXBuffer(arg_buffer, args[index].op, args[index].type, offset);
     });
     current_resume_handlers_ = asm_handlers;
     asm_.set_effect_handlers_for_next_call(asm_handlers);
+    // InstructionSelector::VisitCall replaces the placeholder 0 with a
+    // relocatable WASM_EFFECT_HANDLER_SLICE constant when {asm_handlers} is
+    // non-empty.
 #if V8_TARGET_ARCH_X64
     // Keep resume as a regular CallOp targeting Builtin::kWasmFXResume so all
     // Turboshaft passes and InstructionSelector::VisitCall treat it uniformly;
@@ -4349,7 +4339,7 @@ class TurboshaftGraphBuildingInterface
             __ output_graph().graph_zone()),
         compiler::CanThrow{true}, compiler::LazyDeoptOnThrow{false},
         __ output_graph().graph_zone());
-    OpIndex call_args[] = {stack, arg_buffer};
+    OpIndex call_args[] = {stack, arg_buffer, __ IntPtrConstant(0)};
     V<WordPtr> result_buffer =
         V<WordPtr>::Cast(CallAndMaybeCatchException<HandleEffects::kYes>(
             decoder, callee, base::VectorOf(call_args), ts_descriptor,
@@ -4359,7 +4349,8 @@ class TurboshaftGraphBuildingInterface
     V<WordPtr> result_buffer =
         CallBuiltinThroughJumptable<BuiltinCallDescriptor::WasmFXResume,
                                     HandleEffects::kYes>(
-            decoder, {stack, arg_buffer}, CheckForException::kCatchInThisFrame);
+            decoder, {stack, arg_buffer, __ IntPtrConstant(0)},
+            CheckForException::kCatchInThisFrame);
 #endif
     asm_.clear_effect_handlers();
     // Keep the continuation object alive to ensure that the external stack
@@ -4385,8 +4376,7 @@ class TurboshaftGraphBuildingInterface
         DCHECK(IsSubtypeOf(sig->GetParam(index), tag_params[index].type,
                            decoder->module_));
         OpIndex loaded =
-            __ LoadOffHeap(arg_buffer, offset,
-                           MemoryRepresentationOffHeap(sig->GetParam(index)));
+            LoadFromWasmFXBuffer(arg_buffer, offset, sig->GetParam(index));
         tag_params[index].op =
             AnnotateResultIfReference(loaded, tag_params[index].type);
       });
@@ -4416,7 +4406,8 @@ class TurboshaftGraphBuildingInterface
         CallBuiltinThroughJumptable<BuiltinCallDescriptor::WasmFXResumeThrow,
                                     HandleEffects::kYes>(
             decoder,
-            {stack, tag, array, instance_cache_.trusted_instance_data()},
+            {stack, tag, array, instance_cache_.trusted_instance_data(),
+             __ IntPtrConstant(0)},
             CheckForException::kCatchInThisFrame);
     asm_.clear_effect_handlers();
     // Keep the continuation object alive to ensure that the external stack
@@ -4439,7 +4430,8 @@ class TurboshaftGraphBuildingInterface
     V<WordPtr> result_buffer =
         CallBuiltinThroughJumptable<BuiltinCallDescriptor::WasmFXResumeThrowRef,
                                     HandleEffects::kYes>(
-            decoder, {stack, exn.op}, CheckForException::kCatchInThisFrame);
+            decoder, {stack, exn.op, __ IntPtrConstant(0)},
+            CheckForException::kCatchInThisFrame);
     asm_.clear_effect_handlers();
     // Keep the continuation object alive to ensure that the external stack
     // pointer is not freed prematurely.
@@ -4474,12 +4466,10 @@ class TurboshaftGraphBuildingInterface
       if (index < sig->parameters().size() - 1) {
         DCHECK(IsSubtypeOf(args[index].type, sig->GetParam(index),
                            decoder->module_));
-        __ StoreOffHeap(arg_buffer, args[index].op,
-                        MemoryRepresentationOffHeap(args[index].type), offset);
+        StoreToWasmFXBuffer(arg_buffer, args[index].op, args[index].type,
+                            offset);
       } else {
-        __ StoreOffHeap(arg_buffer, cont,
-                        MemoryRepresentationOffHeap(sig->GetParam(index)),
-                        offset);
+        StoreToWasmFXBuffer(arg_buffer, cont, sig->GetParam(index), offset);
       }
     });
 
@@ -4569,7 +4559,6 @@ class TurboshaftGraphBuildingInterface
                const Value args[], Value returns[]) {
     V<Word32> is_on_central_stack =
         __ LoadIsolateField<IsolateFieldId::kIsOnCentralStackFlag>();
-    V<Context> native_context = instance_cache_.native_context();
 
     __ TrapIf(is_on_central_stack, TrapId::kTrapSuspend);
 
@@ -4589,21 +4578,20 @@ class TurboshaftGraphBuildingInterface
     IterateWasmFXArgBuffer(sig->parameters(), [&](size_t index, int offset) {
       DCHECK(IsSubtypeOf(args[index].type, sig->GetParam(index),
                          decoder->module_));
-      __ StoreOffHeap(arg_buffer, args[index].op,
-                      MemoryRepresentationOffHeap(args[index].type), offset);
+      StoreToWasmFXBuffer(arg_buffer, args[index].op, args[index].type, offset);
     });
-    CallBuiltinThroughJumptable<BuiltinCallDescriptor::WasmFXSuspend>(
-        decoder, native_context,
-        {__ WordPtrConstant(imm.index), cont, arg_buffer},
-        CheckForException::kCatchInThisFrame);
+    V<WordPtr> result_buffer =
+        CallBuiltinThroughJumptable<BuiltinCallDescriptor::WasmFXSuspend>(
+            decoder, {__ WordPtrConstant(imm.index), cont, arg_buffer},
+            CheckForException::kCatchInThisFrame);
 
-    // Unpack tag returns.
+    // Unpack tag returns from the returned arg_buffer so {arg_buffer} does not
+    // need to be spilled across the suspend call.
     IterateWasmFXArgBuffer(sig->returns(), [&](size_t index, int offset) {
       DCHECK(IsSubtypeOf(sig->GetReturn(index), returns[index].type,
                          decoder->module_));
       OpIndex loaded =
-          __ LoadOffHeap(arg_buffer, offset,
-                         MemoryRepresentationOffHeap(sig->GetReturn(index)));
+          LoadFromWasmFXBuffer(result_buffer, offset, sig->GetReturn(index));
       returns[index].op =
           AnnotateResultIfReference(loaded, returns[index].type);
     });

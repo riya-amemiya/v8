@@ -5,6 +5,7 @@
 #include "src/execution/frames.h"
 
 #include <cstdint>
+#include <iterator>
 #include <memory>
 #include <optional>
 #include <sstream>
@@ -112,13 +113,14 @@ class StackHandlerIterator {
  public:
   StackHandlerIterator(const StackFrame* frame, StackHandler* handler)
       : limit_(frame->fp()), handler_(handler) {
+    DCHECK(!frame->InFastCCall());
 #if V8_ENABLE_WEBASSEMBLY
 #if !V8_ENABLE_DRUMBRAKE && !USE_SIMULATOR
     // Make sure the handler has already been unwound to this frame. With stack
     // switching this is not equivalent to the inequality below, because the
     // frame and the handler could be in different stacks.
     DCHECK_IMPLIES(frame->isolate()->wasm_stacks().empty(),
-                   frame->InFastCCall() || frame->sp() <= AddressOf(handler));
+                   frame->sp() <= AddressOf(handler));
 #endif  // !V8_ENABLE_DRUMBRAKE || !USE_SIMULATOR
 
     // For CWasmEntry frames, the handler was registered by the last C++
@@ -574,15 +576,17 @@ StackFrameIteratorForProfiler::StackFrameIteratorForProfiler(
     // JS to C without an exit frame in between. The CEntryStub is responsible
     // for setting Isolate::c_entry_fp, meaning that it won't be set for fast C
     // calls. To keep the stack iterable, we store the FP and PC of the caller
-    // of the fast C call on the isolate. This is guaranteed to be the topmost
-    // JS frame, because fast C calls cannot call back into JS. We start
-    // iterating the stack from this topmost JS frame.
+    // of the fast C call on the isolate. If a fast C call re-enters JS,
+    // JSEntry spills and clears these fields on the EntryFrame, so when
+    // fast_c_call_caller_fp is non-null here we start iterating the stack from
+    // this topmost fast C call caller frame.
     if (top->fast_c_call_caller_pc_ == kNullAddress) {
       DCHECK(done());
       return;
     }
+    // Fast C calls only save FP and PC, not SP.
     state.fp = fast_c_fp;
-    state.sp = sp;
+    state.sp = kNullAddress;
     state.pc_address = &top->fast_c_call_caller_pc_;
 
     // ComputeStackFrameType will read both kContextOffset and
@@ -699,7 +703,9 @@ bool StackFrameIteratorForProfiler::IsValidTop(ThreadLocalTop* top) const {
 void StackFrameIteratorForProfiler::AdvanceOneFrame() {
   DCHECK(!done());
   StackFrame* last_frame = frame_;
-  Address last_sp = last_frame->sp(), last_fp = last_frame->fp();
+  // Fast C calls do not have a stack pointer (InFastCCall() is true).
+  Address last_sp = last_frame->InFastCCall() ? kNullAddress : last_frame->sp();
+  Address last_fp = last_frame->fp();
 
   // Before advancing to the next stack frame, perform pointer validity tests.
   if (!IsValidState(last_frame->state_) ||
@@ -734,7 +740,20 @@ void StackFrameIteratorForProfiler::AdvanceOneFrame() {
   StackFrame::State state;
   state.is_profiler_entry_frame = true;
   last_frame->ComputeCallerState(&state);
-  if (!IsValidState(state) || state.sp <= last_sp || state.fp <= last_fp) {
+  if (!IsValidState(state) || state.fp <= last_fp) {
+    frame_ = nullptr;
+    return;
+  }
+  const bool in_fast_c_call = state.sp == kNullAddress;
+  if (in_fast_c_call) {
+    // Fast C call frames do not have a valid SP (InFastCCall() is true, i.e.,
+    // state.sp == kNullAddress), and can only be reached by unwinding past an
+    // EntryFrame/ConstructEntryFrame. Only check FP progress for them.
+    if (!last_frame->is_entry() && !last_frame->is_construct_entry()) {
+      frame_ = nullptr;
+      return;
+    }
+  } else if (state.sp <= last_sp) {
     frame_ = nullptr;
     return;
   }
@@ -749,7 +768,8 @@ bool StackFrameIteratorForProfiler::IsValidFramePointer(Address fp) const {
 
 bool StackFrameIteratorForProfiler::IsValidState(
     const StackFrame::State& state) const {
-  return IsValidStackAddress(state.sp) && IsValidFramePointer(state.fp);
+  return (state.sp == kNullAddress || IsValidStackAddress(state.sp)) &&
+         IsValidFramePointer(state.fp);
 }
 
 bool StackFrameIteratorForProfiler::HasValidExitIfEntryFrame(
@@ -757,9 +777,9 @@ bool StackFrameIteratorForProfiler::HasValidExitIfEntryFrame(
   if (!frame->is_entry() && !frame->is_construct_entry()) return true;
 
   // See EntryFrame::GetCallerState. It checks the fast C call caller FP
-  // and if it's not null, it uses it. We need to be sure that caller FP
-  // and PC addresses are valid to avoid an unaligned/out-of-bounds read
-  // or null PC in GetStateForFastCCallCallerFP.
+  // and if it's not null, it uses it. We need to be sure that caller FP and PC
+  // addresses are valid before GetStateForFastCCallCallerFP reads them and
+  // computes the frame type.
   Address next_fast_c_call_fp_address =
       frame->fp() + EntryFrameConstants::kNextFastCallFrameFPOffset;
   if (!IsValidStackAddress(next_fast_c_call_fp_address)) {
@@ -772,7 +792,8 @@ bool StackFrameIteratorForProfiler::HasValidExitIfEntryFrame(
                   StandardFrameConstants::kContextOffset);
     Address next_fast_c_call_pc_address =
         frame->fp() + EntryFrameConstants::kNextFastCallFramePCOffset;
-    if (!IsValidFramePointer(next_fast_c_call_fp) ||
+    if (next_fast_c_call_fp <= frame->fp() ||
+        !IsValidFramePointer(next_fast_c_call_fp) ||
         !IsValidStackAddress(next_fast_c_call_fp +
                              StandardFrameConstants::kFunctionOffset) ||
         !IsValidStackAddress(next_fast_c_call_pc_address)) {
@@ -2192,7 +2213,7 @@ void TypedFrame::IterateParamsOfGenericWasmToJSWrapper(RootVisitor* v) const {
       int slot_offset = 0;
       // We have to do a reverse lookup in the kGPParamRegisters array. This
       // can be optimized if necessary.
-      for (size_t i = 1; i < arraysize(wasm::kGpParamRegisters); ++i) {
+      for (size_t i = 1; i < std::size(wasm::kGpParamRegisters); ++i) {
         if (wasm::kGpParamRegisters[i].code() == l.AsRegister()) {
           // The first register (the instance) does not get spilled.
           slot_offset = static_cast<int>(i) - 1;
@@ -2214,8 +2235,8 @@ void TypedFrame::IterateParamsOfGenericWasmToJSWrapper(RootVisitor* v) const {
       // instance register).
       size_t slots_per_float64 = kDoubleSize / kSystemPointerSize;
       size_t param_start_offset =
-          arraysize(wasm::kGpParamRegisters) - 1 +
-          (arraysize(wasm::kFpParamRegisters) * slots_per_float64) + 2 +
+          std::size(wasm::kGpParamRegisters) - 1 +
+          (std::size(wasm::kFpParamRegisters) * slots_per_float64) + 2 +
           size_of_sig;
 
       // The wasm-to-js wrapper pushes all but the first gp parameter register
@@ -2224,7 +2245,7 @@ void TypedFrame::IterateParamsOfGenericWasmToJSWrapper(RootVisitor* v) const {
       // size of a double on the stack is two words, then there is an alignment
       // word between the pushed gp registers and the pushed fp registers, so
       // that the whole spill area is double-size aligned.
-      if (arraysize(wasm::kGpParamRegisters) % 2 == (0) &&
+      if (std::size(wasm::kGpParamRegisters) % 2 == (0) &&
           kSystemPointerSize != kDoubleSize) {
         param_start_offset++;
       }

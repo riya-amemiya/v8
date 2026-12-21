@@ -11,6 +11,7 @@
 #include <dirent.h>
 #include <fcntl.h>
 #include <sys/mman.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -36,6 +37,7 @@
 #include "experimental/redline/base/flags.h"
 #include "experimental/redline/base/json_parser.h"
 #include "experimental/redline/base/log.h"
+#include "experimental/redline/base/subprocess.h"
 #include "experimental/redline/base/time_util.h"
 #include "experimental/redline/base/v8_runtime.h"
 #include "experimental/redline/commands/command.h"
@@ -105,6 +107,14 @@ bool RunOrFail(Checker* checker, ScriptRunner* runner, const char* name,
     return false;
   }
   return true;
+}
+
+// True if DisableCoreDumps (base/subprocess.h) can set the limit of a child:
+// the hard limit of this process is not below that limit.
+bool CanSetCoreDumpLimit() {
+  struct rlimit self = {0, 0};
+  return getrlimit(RLIMIT_CORE, &self) == 0 &&
+         self.rlim_max >= kNoCoreDumpLimit;
 }
 
 // experimental/redline/testdata, found from the location of the binary, or
@@ -5233,6 +5243,33 @@ void RunSalvageChecks(Checker* checker) {
   }
 }
 
+// Online: the REPRL child has the soft core dump limit of DisableCoreDumps
+// (base/subprocess.h), and it keeps the hard limit of Redline. With this soft
+// limit, a crash does not wait for a core dump handler of the system.
+void RunCoreDumpLimitTargetCheck(Checker* checker, ScriptRunner* runner) {
+  if (!CanSetCoreDumpLimit()) {
+    return;
+  }
+  ScriptRunner::Result result;
+  if (!RunOrFail(checker, runner, "core dump limit", "1;", &result)) {
+    return;
+  }
+  struct rlimit self = {0, 0};
+  struct rlimit limit = {0, 0};
+  const bool read =
+      getrlimit(RLIMIT_CORE, &self) == 0 && runner->child().is_running() &&
+      prlimit(runner->child().pid(), RLIMIT_CORE, nullptr, &limit) == 0;
+  checker->Check(
+      "target has the soft core dump limit 1 and keeps the hard limit",
+      read && limit.rlim_cur == kNoCoreDumpLimit &&
+          limit.rlim_max == self.rlim_max,
+      read ? StringPrintf("soft %llu, hard %llu, hard of Redline %llu",
+                          static_cast<unsigned long long>(limit.rlim_cur),
+                          static_cast<unsigned long long>(limit.rlim_max),
+                          static_cast<unsigned long long>(self.rlim_max))
+           : std::string("no limit read"));
+}
+
 // Online: end-to-end exception salvage against d8 behind DefaultPrelude.
 void RunSalvageTargetCheck(Checker* checker, ScriptRunner* runner) {
   const std::string prelude(DefaultPrelude());
@@ -6765,6 +6802,26 @@ void RunTestFlagChecks(Checker* checker) {
     checker->Check("reprl: oversized script fails without spawning a child",
                    rejected, oversized_err);
   }
+
+  // A child of RunSubprocess has the soft core dump limit of
+  // DisableCoreDumps. The parent sets the limit after the start of the child.
+  // Thus the child reads its limit again until it has the value, for 5
+  // seconds at most.
+  if (CanSetCoreDumpLimit()) {
+    const SubprocessResult limits =
+        RunSubprocess({"/bin/sh", "-c",
+                       "i=0; while [ $i -lt 100 ]; do "
+                       "l=$(grep 'Max core file size' /proc/self/limits); "
+                       "set -- $l; [ \"$5\" = 1 ] && break; "
+                       "i=$((i + 1)); sleep 0.05; done; echo \"$l\""},
+                      10'000);
+    unsigned long long soft = 0;
+    const bool parsed = sscanf(limits.stdout_data.c_str(),
+                               "Max core file size %llu", &soft) == 1;
+    checker->Check("subprocess: a child has the soft core dump limit 1",
+                   limits.Succeeded() && parsed && soft == kNoCoreDumpLimit,
+                   limits.stdout_data);
+  }
 }
 
 // Tests the compact donor window, the limits of Fuse and Combine and the
@@ -7596,6 +7653,55 @@ void RunMaterialChecks(Checker* checker) {
   RemoveTree(dir);
 }
 
+// Offline: `Expression` does not replace an identifier with the same variable.
+// The check counts only variable replacements. Another branch of `Expression`
+// can also give the same program text, for example a literal for a literal.
+void RunExpressionMutatorChecks(Checker* checker) {
+  // An earlier check can leave a changed tunable.
+  TunableRegistry::Instance().Reset();
+  std::unique_ptr<MutatorSet> mutators = MutatorSet::CreateDefault();
+  std::unique_ptr<GeneratorSet> generators = GeneratorSet::CreateDefault();
+  Mutator* expr = mutators->Find("Expression");
+  std::string err;
+  ProgramPtr single = Program::Parse("let x = 1;\nx;\n", Lineage{}, &err);
+  ProgramPtr pair =
+      Program::Parse("let x = 1;\nlet y = 2;\nx;\n", Lineage{}, &err);
+  int single_same_name = 0;
+  int pair_same_name = 0;
+  int pair_var_changed = 0;
+  if (expr != nullptr && single != nullptr && pair != nullptr) {
+    for (uint64_t seed = 1; seed <= 200; seed++) {
+      Random r1(seed);
+      std::string detail1;
+      std::unique_ptr<fast::Tree> m1 =
+          ApplyMutation(*expr, *single, nullptr, r1, Environment::Default(),
+                        *generators, 1, &detail1);
+      if (m1 != nullptr && detail1.find("-> variable") != std::string::npos &&
+          fast::Print(m1->root()) == single->source()) {
+        single_same_name++;
+      }
+      Random r2(seed);
+      std::string detail2;
+      std::unique_ptr<fast::Tree> m2 =
+          ApplyMutation(*expr, *pair, nullptr, r2, Environment::Default(),
+                        *generators, 1, &detail2);
+      if (m2 != nullptr && detail2.find("-> variable") != std::string::npos) {
+        if (fast::Print(m2->root()) == pair->source()) {
+          pair_same_name++;
+        } else if (detail2 == "expression `x` -> variable") {
+          pair_var_changed++;
+        }
+      }
+    }
+  }
+  checker->Check(
+      "expression: variable replacement skips the same identifier name",
+      expr != nullptr && single != nullptr && pair != nullptr &&
+          single_same_name == 0 && pair_same_name == 0 && pair_var_changed > 0,
+      StringPrintf("single_noop=%d pair_noop=%d pair_changed=%d",
+                   single_same_name, pair_same_name, pair_var_changed));
+}
+
 int RunSelftest(const Flags& flags) {
   Checker checker;
   std::string error;
@@ -7625,6 +7731,7 @@ int RunSelftest(const Flags& flags) {
   RunImportAllFuzzPhaseCheck(&checker);
   RunImportTimeoutFinalizeCheck(&checker);
   RunMaterialChecks(&checker);
+  RunExpressionMutatorChecks(&checker);
   RunAmplifiedTestChecks(&checker);
   RunBundleStepChecks(&checker);
   RunNodeKindChecks(&checker);
@@ -7745,6 +7852,7 @@ int RunSelftest(const Flags& flags) {
                   result.execution.outcome == Outcome::kFailed,
                   Describe(result.execution));
   }
+  RunCoreDumpLimitTargetCheck(&checker, runner.get());
   RunSalvageTargetCheck(&checker, runner.get());
   RunOnDemandPreludeTargetCheck(&checker, runner.get());
 

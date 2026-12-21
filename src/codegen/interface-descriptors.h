@@ -5,6 +5,7 @@
 #ifndef V8_CODEGEN_INTERFACE_DESCRIPTORS_H_
 #define V8_CODEGEN_INTERFACE_DESCRIPTORS_H_
 
+#include <iterator>
 #include <memory>
 
 #include "src/base/logging.h"
@@ -747,9 +748,9 @@ constexpr EmptyDoubleRegisterArray DoubleRegisterArray() { return {}; }
   static constexpr MachineType kMachineTypes[] = {__VA_ARGS__};               \
   static void InitializeTypes(CallInterfaceDescriptorData* data) {            \
     static_assert(                                                            \
-        kReturnCount + kParameterCount == arraysize(kMachineTypes),           \
+        kReturnCount + kParameterCount == std::size(kMachineTypes),           \
         "Parameter names definition is not consistent with parameter types"); \
-    data->InitializeTypes(kMachineTypes, arraysize(kMachineTypes));           \
+    data->InitializeTypes(kMachineTypes, std::size(kMachineTypes));           \
   }
 
 #define DEFINE_PARAMETER_TYPES(...)                                       \
@@ -929,14 +930,16 @@ class WasmFXResumeDescriptor final
  public:
   INTERNAL_DESCRIPTOR()
   SANDBOXING_MODE(kSandboxed)
-  DEFINE_RESULT_AND_PARAMETERS_NO_CONTEXT(1, kTargetStack, kArgBuffer)
+  DEFINE_RESULT_AND_PARAMETERS_NO_CONTEXT(1, kTargetStack, kArgBuffer,
+                                          kEffectHandlers)
   DEFINE_RESULT_AND_PARAMETER_TYPES(
       MachineType::IntPtr(),  // Return: result buffer.
       MachineType::IntPtr(),  // Param 0: target stack.
-      MachineType::IntPtr())  // Param 1: arg buffer.
+      MachineType::IntPtr(),  // Param 1: arg buffer.
+      MachineType::IntPtr())  // Param 2: effect handler slice (or nullptr).
   DECLARE_DESCRIPTOR(WasmFXResumeDescriptor)
 
-  static constexpr int kMaxRegisterParams = 2;
+  static constexpr int kMaxRegisterParams = 3;
   static constexpr inline auto registers();
 };
 
@@ -946,16 +949,17 @@ class WasmFXResumeThrowDescriptor final
   INTERNAL_DESCRIPTOR()
   SANDBOXING_MODE(kSandboxed)
   DEFINE_RESULT_AND_PARAMETERS_NO_CONTEXT(1, kTargetStack, kTag, kException,
-                                          kInstance)
+                                          kInstance, kEffectHandlers)
   DEFINE_RESULT_AND_PARAMETER_TYPES(
       MachineType::IntPtr(),         // Return: result buffer.
       MachineType::IntPtr(),         // Param 0: target stack.
       MachineType::TaggedPointer(),  // Param 1: tag.
       MachineType::TaggedPointer(),  // Param 2: array.
-      MachineType::TaggedPointer())  // Param 3: instance.
+      MachineType::TaggedPointer(),  // Param 3: instance.
+      MachineType::IntPtr())         // Param 4: effect handler slice (or null).
   DECLARE_DESCRIPTOR(WasmFXResumeThrowDescriptor)
 
-  static constexpr int kMaxRegisterParams = 4;
+  static constexpr int kMaxRegisterParams = 5;
   static constexpr inline auto registers();
 };
 
@@ -964,22 +968,26 @@ class WasmFXResumeThrowRefDescriptor final
  public:
   INTERNAL_DESCRIPTOR()
   SANDBOXING_MODE(kSandboxed)
-  DEFINE_RESULT_AND_PARAMETERS_NO_CONTEXT(1, kTargetStack, kExnRef)
+  DEFINE_RESULT_AND_PARAMETERS_NO_CONTEXT(1, kTargetStack, kExnRef,
+                                          kEffectHandlers)
   DEFINE_RESULT_AND_PARAMETER_TYPES(
       MachineType::IntPtr(),         // Return: result buffer.
       MachineType::IntPtr(),         // Param 0: target stack.
-      MachineType::TaggedPointer())  // Param 1: exnref.
+      MachineType::TaggedPointer(),  // Param 1: exnref.
+      MachineType::IntPtr())         // Param 2: effect handler slice (or null).
   DECLARE_DESCRIPTOR(WasmFXResumeThrowRefDescriptor)
 
-  static constexpr int kMaxRegisterParams = 2;
+  static constexpr int kMaxRegisterParams = 3;
   static constexpr inline auto registers();
 };
 
 class WasmFXSuspendDescriptor final
     : public StaticCallInterfaceDescriptor<WasmFXSuspendDescriptor> {
+ public:
   INTERNAL_DESCRIPTOR()
   SANDBOXING_MODE(kSandboxed)
-  DEFINE_RESULT_AND_PARAMETERS(1, kTagIndex, kContinuation, kArgBuffer)
+  DEFINE_RESULT_AND_PARAMETERS_NO_CONTEXT(1, kTagIndex, kContinuation,
+                                          kArgBuffer)
   DEFINE_RESULT_AND_PARAMETER_TYPES(
       MachineType::IntPtr(),         // Result: arg buffer
       MachineType::IntPtr(),         // Param 0: tag index.
@@ -990,6 +998,11 @@ class WasmFXSuspendDescriptor final
   static constexpr bool kNoStackScan = true;
   static constexpr int kMaxRegisterParams = 3;
   static constexpr inline auto registers();
+#if V8_TARGET_ARCH_X64
+  // Frameless x64 WasmFXSuspend receives the caller's resume label in a
+  // C-callee-saved register disjoint from all parameter and C-arg registers.
+  static constexpr inline Register ResumePCRegister();
+#endif  // V8_TARGET_ARCH_X64
 };
 
 class WasmFXSwitchDescriptor final

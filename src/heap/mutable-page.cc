@@ -99,8 +99,7 @@ MemoryChunk::MainThreadFlags MutablePage::ComputeInitialFlags(
   } else {
     flags |= OldGenerationPageFlags(is_marking, space);
     if (!IsAnyLargeSpace(space) &&
-        heap()->incremental_marking()->black_allocation() &&
-        v8_flags.black_allocated_pages) {
+        heap()->incremental_marking()->black_allocation()) {
       // Disable the write barrier for objects pointing to this page. We don't
       // need to trigger the barrier for pointers to old black-allocated pages,
       // since those are never considered for evacuation. However, we have to
@@ -248,7 +247,7 @@ int MutablePage::ComputeFreeListsLength() {
 }
 
 void MutablePage::ClearLiveness() {
-  marking_bitmap()->Clear<AccessMode::NON_ATOMIC>();
+  marking_bitmap()->Clear();
   SetLiveBytes(0);
 }
 

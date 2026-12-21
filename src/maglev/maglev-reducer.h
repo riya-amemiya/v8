@@ -500,6 +500,11 @@ class BranchBuilderBase {
   static BranchResult Abort() { return BranchResult::kAbort; }
 
  protected:
+  bool ShouldJump(bool value) const {
+    return jump_type_ ==
+           (value ? BranchType::kBranchIfTrue : BranchType::kBranchIfFalse);
+  }
+
   explicit BranchBuilderBase(BranchType jump_type) : jump_type_(jump_type) {}
   const Derived& derived() const { return *static_cast<const Derived*>(this); }
   BranchType jump_type_;
@@ -997,6 +1002,10 @@ class MaglevReducer {
   MaybeReduceResult TryFoldCheckMaps(ValueNode* object, ValueNode* object_map,
                                      const MapContainer& maps,
                                      KnownMapsMerger<MapContainer>& merger);
+  MaybeReduceResult TryFoldCheckHomomorphicMap(ValueNode* object,
+                                               compiler::NameRef name,
+                                               int handler_value);
+  MaybeReduceResult TryFoldObjectIsArray(ValueNode* node);
   MaybeReduceResult TryFoldTestUndetectable(ValueNode* value);
   template <bool flip>
   MaybeReduceResult TryFoldToBoolean(ValueNode* value);
@@ -1180,7 +1189,8 @@ class MaglevReducer {
                                         ValueNode* done);
   VirtualObject* CreateJSStringIterator(compiler::MapRef map,
                                         ValueNode* string);
-  VirtualObject* CreateJSMapIterator(compiler::MapRef map, ValueNode* table);
+  VirtualObject* CreateJSCollectionIterator(compiler::MapRef map,
+                                            ValueNode* table);
   VirtualObject* CreateJSStringWrapper(ValueNode* value);
   VirtualObject* CreateJSPromiseObject();
   VirtualObject* CreateAsyncResumeTask(ValueNode* generator, ValueNode* value,
@@ -1223,7 +1233,7 @@ class MaglevReducer {
 
   MaybeAssignedFlag GetContextMaybeAssigned(compiler::ScopeInfoRef scope_info,
                                             int index, VariableMode* mode);
-  ValueNode* TryGetParentContext(ValueNode* node);
+  MaybeReduceResult TryGetParentContext(ValueNode* node);
   MaybeReduceResult TryGetConstantContextValue(
       ValueNode* context, int offset, MaybeAssignedFlag assigned,
       VariableMode mode = VariableMode::kVar);
@@ -1397,6 +1407,7 @@ class MaglevReducer {
   V(GlobalIsFinite)                            \
   V(GlobalIsNaN)                               \
   V(MapPrototypeEntries)                       \
+  V(MapPrototypeGetSize)                       \
   V(MapPrototypeHas)                           \
   V(MapPrototypeKeys)                          \
   V(MapPrototypeValues)                        \
@@ -1424,6 +1435,9 @@ class MaglevReducer {
   V(RegExpPrototypeExec)                       \
   V(RegExpPrototypeTest)                       \
   V(ReturnReceiver)                            \
+  V(SetPrototypeEntries)                       \
+  V(SetPrototypeGetSize)                       \
+  V(SetPrototypeValues)                        \
   V(StringFromCharCode)                        \
   V(StringPrototypeCharAt)                     \
   V(StringPrototypeCharCodeAt)                 \
@@ -1494,8 +1508,11 @@ class MaglevReducer {
 
   MaybeReduceResult TryBuildLoadJSCollectionTable(CallArguments& args,
                                                   InstanceType instance_type);
-  MaybeReduceResult TryReduceMapIteratorCreation(CallArguments& args,
-                                                 IterationKind iteration_kind);
+  MaybeReduceResult TryReduceCollectionIteratorCreation(
+      compiler::JSFunctionRef target, CallArguments& args,
+      InstanceType instance_type, compiler::MapRef iterator_map);
+  MaybeReduceResult TryReduceCollectionPrototypeSize(
+      CallArguments& args, InstanceType instance_type);
 
   MaybeReduceResult TryReducePromiseThenImpl(const char* trace_name,
                                              CallArguments& args,
@@ -1619,13 +1636,14 @@ class MaglevReducer {
    public:
     using Label = typename Subgraph<BaseT>::Label;
 
-    BranchBuilder(Subgraph<BaseT>* sub, BranchType jump_type, Label* label)
-        : BranchBuilderBase<BranchBuilder>(jump_type),
+    BranchBuilder(Subgraph<BaseT>* sub, Label* else_label)
+        : BranchBuilderBase<BranchBuilder>(BranchType::kBranchIfFalse),
           sub_(sub),
-          label_(label) {}
+          else_label_(else_label) {}
 
     BranchResult FromBool(bool value) const {
-      return value ? BranchResult::kAlwaysTrue : BranchResult::kAlwaysFalse;
+      return this->ShouldJump(value) ? BranchResult::kAlwaysFalse
+                                     : BranchResult::kAlwaysTrue;
     }
 
     BranchResult BuildAbort(AbortReason reason) const {
@@ -1645,7 +1663,7 @@ class MaglevReducer {
 
    private:
     Subgraph<BaseT>* sub_;
-    Label* label_;
+    Label* else_label_;
   };
 
   BranchResult BuildBranchIfInt32Compare(BranchBuilder& b, Operation op,
@@ -1862,6 +1880,10 @@ class MaglevReducer {
                                                      ValueNode* left,
                                                      double cst_right);
   bool TryFoldFloat64CompareOperation(Operation op, double left, double right);
+
+  std::optional<bool> TryFoldReferenceEqual(ValueNode* lhs,
+                                            RootIndex rhs_index);
+  std::optional<bool> TryFoldReferenceEqual(ValueNode* lhs, ValueNode* rhs);
 
   template <Operation kOperation>
   MaybeReduceResult TryFoldFloat64UnaryOperationForToNumber(
@@ -2145,6 +2167,19 @@ class MaglevReducer {
   // of recording a separate top-level pending splice.
   Subgraph<BaseT>* active_subgraph_ = nullptr;
 };
+
+// Returns true iff MaglevReducer::TryReduceBuiltin handles {builtin} (i.e. it
+// can also be reduced post-inlining by MaglevGraphOptimizer).
+constexpr bool IsReducibleBuiltin(Builtin builtin) {
+  switch (builtin) {
+#define CASE(Name, ...) case Builtin::k##Name:
+    MAGLEV_REDUCER_BUILTIN(CASE)
+#undef CASE
+    return true;
+    default:
+      return false;
+  }
+}
 
 template <typename DerivedT, typename BaseT>
 class SubgraphBase {
