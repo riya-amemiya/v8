@@ -5,6 +5,7 @@
 #include "src/objects/value-serializer.h"
 
 #include <algorithm>
+#include <iterator>
 #include <string>
 
 #include "include/v8-context.h"
@@ -2589,11 +2590,8 @@ TEST_F(ValueSerializerTest, RoundTripImmutableArrayBufferShared) {
   v8::HandleScope handle_scope(isolate());
   v8::Context::Scope context_scope(serialization_context());
 
-  Local<ArrayBuffer> input_ab = ArrayBuffer::New(isolate(), 4);
   const uint8_t raw_data[4] = {1, 2, 3, 4};
-  memcpy(input_ab->GetBackingStore()->Data(), raw_data, 4);
-  i::Cast<i::JSArrayBuffer>(v8::Utils::OpenDirectHandle(*input_ab))
-      ->MakeImmutable(reinterpret_cast<i::Isolate*>(isolate()));
+  Local<ArrayBuffer> input_ab = ArrayBuffer::NewImmutable(isolate(), raw_data);
   EXPECT_TRUE(input_ab->IsImmutable());
 
   ValueSerializer serializer(
@@ -2625,9 +2623,7 @@ TEST_F(ValueSerializerTest, RoundTripEmptyImmutableArrayBufferShared) {
   v8::HandleScope handle_scope(isolate());
   v8::Context::Scope context_scope(serialization_context());
 
-  Local<ArrayBuffer> input_ab = ArrayBuffer::New(isolate(), 0);
-  i::Cast<i::JSArrayBuffer>(v8::Utils::OpenDirectHandle(*input_ab))
-      ->MakeImmutable(reinterpret_cast<i::Isolate*>(isolate()));
+  Local<ArrayBuffer> input_ab = ArrayBuffer::NewImmutable(isolate(), {});
   EXPECT_TRUE(input_ab->IsImmutable());
 
   ValueSerializer serializer(
@@ -2658,11 +2654,8 @@ TEST_F(ValueSerializerTest, RoundTripImmutableArrayBufferDefaultCopied) {
   v8::HandleScope handle_scope(isolate());
   v8::Context::Scope context_scope(serialization_context());
 
-  Local<ArrayBuffer> input_ab = ArrayBuffer::New(isolate(), 4);
   const uint8_t raw_data[4] = {1, 2, 3, 4};
-  memcpy(input_ab->GetBackingStore()->Data(), raw_data, 4);
-  i::Cast<i::JSArrayBuffer>(v8::Utils::OpenDirectHandle(*input_ab))
-      ->MakeImmutable(reinterpret_cast<i::Isolate*>(isolate()));
+  Local<ArrayBuffer> input_ab = ArrayBuffer::NewImmutable(isolate(), raw_data);
   EXPECT_TRUE(input_ab->IsImmutable());
 
   ValueSerializer serializer(isolate());
@@ -2694,11 +2687,8 @@ TEST_F(ValueSerializerTest, RoundTripImmutableArrayBufferFlagDisabledCopied) {
   v8::HandleScope handle_scope(isolate());
   v8::Context::Scope context_scope(serialization_context());
 
-  Local<ArrayBuffer> input_ab = ArrayBuffer::New(isolate(), 4);
   const uint8_t raw_data[4] = {1, 2, 3, 4};
-  memcpy(input_ab->GetBackingStore()->Data(), raw_data, 4);
-  i::Cast<i::JSArrayBuffer>(v8::Utils::OpenDirectHandle(*input_ab))
-      ->MakeImmutable(reinterpret_cast<i::Isolate*>(isolate()));
+  Local<ArrayBuffer> input_ab = ArrayBuffer::NewImmutable(isolate(), raw_data);
   EXPECT_TRUE(input_ab->IsImmutable());
 
   ValueSerializer serializer(
@@ -3636,7 +3626,7 @@ TEST_F(ValueSerializerTestWithHostObject, RoundTripUint32) {
         uint32_t value = 0;
         EXPECT_TRUE(deserializer_->ReadUint32(&value));
         Local<Value> argv[] = {Integer::NewFromUnsigned(isolate(), value)};
-        return NewHostObject(deserialization_context(), arraysize(argv), argv);
+        return NewHostObject(deserialization_context(), std::size(argv), argv);
       });
   Local<Value> value = RoundTripTest("new ExampleHostObject(42)");
   ASSERT_TRUE(value->IsObject());
@@ -3678,7 +3668,7 @@ TEST_F(ValueSerializerTestWithHostObject, RoundTripUint64) {
                                      static_cast<uint32_t>(value_packed >> 32)),
             Integer::NewFromUnsigned(isolate(),
                                      static_cast<uint32_t>(value_packed))};
-        return NewHostObject(deserialization_context(), arraysize(argv), argv);
+        return NewHostObject(deserialization_context(), std::size(argv), argv);
       });
   Local<Value> value = RoundTripTest("new ExampleHostObject(42, 0)");
   ASSERT_TRUE(value->IsObject());
@@ -3714,7 +3704,7 @@ TEST_F(ValueSerializerTestWithHostObject, RoundTripDouble) {
         double value = 0;
         EXPECT_TRUE(deserializer_->ReadDouble(&value));
         Local<Value> argv[] = {Number::New(isolate(), value)};
-        return NewHostObject(deserialization_context(), arraysize(argv), argv);
+        return NewHostObject(deserialization_context(), std::size(argv), argv);
       });
   Local<Value> value = RoundTripTest("new ExampleHostObject(-3.5)");
   ASSERT_TRUE(value->IsObject());

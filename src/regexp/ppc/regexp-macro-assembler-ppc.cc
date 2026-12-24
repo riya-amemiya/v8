@@ -118,6 +118,10 @@ RegExpMacroAssemblerPPC::RegExpMacroAssemblerPPC(Isolate* isolate, Zone* zone,
       internal_failure_label_() {
   DCHECK_EQ(0, registers_to_save % 2);
 
+  // Exclude callee-saved registers used by RegExp.
+  // TODO(johnyan): Revisit once PPC temp register cleanup removes callee-saved
+  // registers from DefaultTmpList().
+  masm_->GetScratchRegisterList()->clear(kRegExpCalleeSaved);
 
   __ b(&entry_label_);  // We'll write the entry code later.
   // If the code gets too big or corrupted, an internal exception will be
@@ -153,8 +157,7 @@ void RegExpMacroAssemblerPPC::AdvanceRegister(int reg, int by) {
   DCHECK_GT(num_registers_, reg);
   if (by != 0) {
     __ LoadU64(r3, register_location(reg));
-    __ mov(r0, Operand(by));
-    __ add(r3, r3, r0);
+    __ AddS64(r3, r3, Operand(by));
     __ StoreU64(r3, register_location(reg));
   }
 }
@@ -476,8 +479,7 @@ void RegExpMacroAssemblerPPC::CheckNotCharacterAfterMinusAnd(
     base::uc16 c, base::uc16 minus, base::uc16 mask, Label* on_not_equal) {
   DCHECK_GT(String::kMaxUtf16CodeUnit, minus);
   __ subi(r3, current_character(), Operand(minus));
-  __ mov(r0, Operand(mask));
-  __ and_(r3, r3, r0);
+  __ AndU64(r3, r3, Operand(mask), SetRC);
   __ CmpU64(r3, Operand(c));
   BranchOrBacktrack(ne, on_not_equal);
 }
@@ -485,8 +487,7 @@ void RegExpMacroAssemblerPPC::CheckNotCharacterAfterMinusAnd(
 void RegExpMacroAssemblerPPC::CheckCharacterInRange(base::uc16 from,
                                                     base::uc16 to,
                                                     Label* on_in_range) {
-  __ mov(r0, Operand(from));
-  __ sub(r3, current_character(), r0);
+  __ SubS64(r3, current_character(), Operand(from));
   __ CmpU64(r3, Operand(to - from));
   BranchOrBacktrack(le, on_in_range);  // Unsigned lower-or-same condition.
 }
@@ -494,8 +495,7 @@ void RegExpMacroAssemblerPPC::CheckCharacterInRange(base::uc16 from,
 void RegExpMacroAssemblerPPC::CheckCharacterNotInRange(base::uc16 from,
                                                        base::uc16 to,
                                                        Label* on_not_in_range) {
-  __ mov(r0, Operand(from));
-  __ sub(r3, current_character(), r0);
+  __ SubS64(r3, current_character(), Operand(from));
   __ CmpU64(r3, Operand(to - from));
   BranchOrBacktrack(gt, on_not_in_range);  // Unsigned higher condition.
 }

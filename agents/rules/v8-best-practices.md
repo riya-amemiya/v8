@@ -11,8 +11,9 @@ These are best practices for proposing fixes and general development in V8.
 
 When proposing a fix, ensure the code adheres to V8 standards:
 
-- **Simplicity**: Code should be as simple and direct as possible. Favor
-  straightforward and maintainable constructs.
+- **Simplicity**: Keep code as simple and direct as possible, reusing existing
+  helpers, interfaces, and shared choke points before adding new layers or
+  state.
 - **Readability**: Code must be understandable to future maintainers.
 - **Structural Alignment**: Fits naturally into the existing architecture (e.g.,
   AST Visitor pattern, Bytecode generation flow).
@@ -44,15 +45,27 @@ When proposing a fix, ensure the code adheres to V8 standards:
   owning class rather than duplicating low-level steps across callers.
 - **Mandatory Reproducer Rule**: Unless waived by the user, every bug fix
   (crash, correctness, or security) MUST include a regression test where every
-  test case exercises the modified path and fails without the fix (for Maglev
-  `%OptimizeFunctionOnNextCall` tests, omit
-  `--optimize-on-next-call-optimizes-to-maglev` from `// Flags:` and verify
-  failure under `--variants=stress_maglev`). Also add concise tests (preferring
-  `mjsunit`, including `%` runtime functions) for new features, cleanly testable
-  behavior/optimization effects, or touched/added paths that lack existing
-  coverage and can be tested. Do NOT add new tests (or bloated C++ `unittests` /
-  brittle change-detector checks) for refactorings or optimizations without such
-  testable effects when existing tests already cover the affected paths.
+  test case exercises the modified path and fails without the fix. Also add
+  concise tests (preferring `mjsunit`, including `%` runtime functions when
+  needed) for new features, cleanly testable behavior/optimization effects, or
+  touched/added paths that lack existing coverage and can be tested. Do NOT add
+  new tests (or bloated C++ `unittests` / brittle change-detector checks) for
+  refactorings or optimizations without such testable effects when existing
+  tests already cover the affected paths. Add `*ForTest*` hooks or fields in
+  production code only for deterministic bug reproducers or otherwise untestable
+  functional behavior, not to observe internal optimization heuristics.
+- **Rely on Test Variants Over Forced Compilers**: V8's test runner
+  (`tools/run-tests.py`) automatically runs tests across compiler and tier
+  variants (e.g., `default`, `nooptimization`, `stress` \[Wasm `--no-liftoff`\],
+  `stress_maglev`, `maglev_no_turbofan`, `future`, `always_sparkplug`). Keep
+  `mjsunit` tests free of hardcoded compiler-selection flags (`--no-liftoff`,
+  `--liftoff-only`, `--turbofan`, `--maglev`, `--turboshaft`,
+  `--optimize-on-next-call-optimizes-to-maglev`) and avoid manual multi-tier
+  loops or `%WasmTierUpFunction` calls just to exercise multiple compilers;
+  verify locally with the relevant `--variants=...` instead. Only force a
+  compiler or tier transition when the test specifically targets tier-up, OSR,
+  deoptimization, or JS optimizing-compiler behavior that requires warming
+  feedback (`%PrepareFunctionForOptimization` + `%OptimizeFunctionOnNextCall`).
 - **Documentation and Comments Explain Why**: In code you add or change, add a
   brief rationale comment for local decisions (tuned constants, fast-path vs.
   slow-path splits, non-obvious caps and invariants), linking
@@ -81,11 +94,16 @@ When proposing a fix, ensure the code adheres to V8 standards:
   (`src/base/flags.h`) over raw `bool` function parameters when the meaning is
   not obvious at call sites (avoiding `/*param=*/false` comments); obvious
   single-argument setters like `set_foo(bool)` are fine as `bool`.
-- **Pre-Upload Diff Self-Review**: Inspect `git diff` before uploading to ensure
-  minimal diff noise, tight local variable scopes (declaring variables at first
-  use), clean regression tests, brief "why" comments on local trade-offs, and
-  focused `docs/` updates when a design decision, invariant, or documented claim
-  changed.
+- **Pre-Upload Diff Self-Review**: Inspect the whole change against its upstream
+  base (all local commits plus uncommitted and untracked files) before
+  uploading: audit newly added state, abstractions, parameters, code paths, and
+  compiler hints or specializations for necessity, strip prototype leftovers,
+  and confirm that constructs added for performance measurably improve compiler
+  output or benchmark results over existing helpers or interfaces. Also check
+  for minimal diff noise, tight local variable scopes (declaring variables at
+  first use), clean regression tests, brief "why" comments on local trade-offs,
+  and focused `docs/` updates when a design decision, invariant, or documented
+  claim changed.
 - **Cleanup Constraint**: Keep diffs small by changing only the code and `docs/`
   documentation intended for the task. Propose cleanups to nearby unrelated code
   as a separate patch to keep the current change focused.
@@ -94,7 +112,10 @@ When proposing a fix, ensure the code adheres to V8 standards:
   four: `ia32`, `x64`, `arm`, and `arm64`. Architectures without official Google
   support (e.g., `mips64`, `riscv32`, `riscv64`, `s390x`, `ppc64`, `loong64`)
   are community-maintained and do not need to be updated unless specifically
-  requested or targeted.
+  requested or targeted. When replacing or removing a shared code path, update
+  the four supported architectures and remove the obsolete shared path directly
+  rather than adding `#if` or macro shims solely to keep community ports
+  building.
 
 ## General Best Practices
 

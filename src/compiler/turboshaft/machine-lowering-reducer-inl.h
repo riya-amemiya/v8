@@ -2133,7 +2133,7 @@ class MachineLoweringReducer : public StringMapChecksReducer<Next> {
       IF (__ IntPtrLessThan(index, 0)) {
         // The field is located in the properties backing store of {object}.
         // The {index} is equal to the negated out of property index plus 1.
-        V<Object> properties = __ template LoadField<Object>(
+        V<HeapObject> properties = __ template LoadField<HeapObject>(
             object, AccessBuilder::ForJSObjectPropertiesOrHashKnownPointer());
 
         V<WordPtr> out_of_object_index = __ WordPtrSub(0, index);
@@ -2162,7 +2162,7 @@ class MachineLoweringReducer : public StringMapChecksReducer<Next> {
 
       // Check if field is in-object or out-of-object.
       IF (__ IntPtrLessThan(double_index, 0)) {
-        V<Object> properties = __ template LoadField<Object>(
+        V<HeapObject> properties = __ template LoadField<HeapObject>(
             object, AccessBuilder::ForJSObjectPropertiesOrHashKnownPointer());
 
         V<WordPtr> out_of_object_index = __ WordPtrSub(0, double_index);
@@ -2222,7 +2222,8 @@ class MachineLoweringReducer : public StringMapChecksReducer<Next> {
     IF (LIKELY(__ Uint32LessThan(max_index, length))) {
       int key_offset = NameDictionary::OffsetOfElementAt(
           entry_index + NameDictionary::kEntryKeyIndex);
-      V<Object> key = __ LoadTaggedField(properties, key_offset);
+      V<HeapObject> key =
+          __ template LoadTaggedField<HeapObject>(properties, key_offset);
 
       IF (LIKELY(__ TaggedEqual(key, __ HeapConstant(name.object())))) {
         int details_offset = NameDictionary::OffsetOfElementAt(
@@ -3848,7 +3849,8 @@ class MachineLoweringReducer : public StringMapChecksReducer<Next> {
       // 3. Check key.
       int key_offset = DescriptorArray::OffsetOfDescriptorAt(descriptor_index) +
                        DescriptorArray::kEntryKeyOffset;
-      V<Object> key = __ LoadTaggedField(descriptors, key_offset);
+      V<HeapObject> key =
+          __ template LoadTaggedField<HeapObject>(descriptors, key_offset);
       V<Object> name_node = __ HeapConstant(name.object());
       __ DeoptimizeIfNot(__ TaggedEqual(key, name_node), frame_state,
                          DeoptimizeReason::kWrongMap, feedback);
@@ -3858,8 +3860,7 @@ class MachineLoweringReducer : public StringMapChecksReducer<Next> {
           DescriptorArray::OffsetOfDescriptorAt(descriptor_index) +
           DescriptorArray::kEntryDetailsOffset;
       V<Smi> details_smi =
-          __ Load(descriptors, LoadOp::Kind::TaggedBase(),
-                  MemoryRepresentation::TaggedSigned(), details_offset);
+          __ template LoadTaggedField<Smi>(descriptors, details_offset);
       V<Word32> details = __ UntagSmi(details_smi);
 
       // 4a. Check kind, location, and in-object.

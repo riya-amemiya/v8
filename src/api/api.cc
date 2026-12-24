@@ -938,10 +938,14 @@ void Context::Exit() {
 
 Context::BackupIncumbentScope::BackupIncumbentScope(
     Local<Context> backup_incumbent_context)
-    : backup_incumbent_context_(backup_incumbent_context) {
+    : BackupIncumbentScope(i::Isolate::Current(), backup_incumbent_context) {
   DCHECK(!backup_incumbent_context_.IsEmpty());
+}
 
-  i::Isolate* i_isolate = i::Isolate::Current();
+Context::BackupIncumbentScope::BackupIncumbentScope(
+    i::Isolate* i_isolate, Local<Context> backup_incumbent_context)
+    : backup_incumbent_context_(backup_incumbent_context) {
+  DCHECK_EQ(i_isolate, i::Isolate::Current());
 
   js_stack_comparable_address_ =
       i::SimulatorStack::RegisterJSStackComparableAddress(i_isolate);
@@ -955,6 +959,7 @@ Context::BackupIncumbentScope::BackupIncumbentScope(
 
 Context::BackupIncumbentScope::~BackupIncumbentScope() {
   i::Isolate* i_isolate = i::Isolate::Current();
+  DCHECK_EQ(i_isolate->top_backup_incumbent_scope(), this);
 
   i::SimulatorStack::UnregisterJSStackComparableAddress(i_isolate);
 
@@ -9477,6 +9482,50 @@ Local<ArrayBuffer> v8::ArrayBuffer::New(
   return Utils::ToLocalUnshared(obj);
 }
 
+MaybeLocal<ArrayBuffer> v8::ArrayBuffer::MaybeNewImmutable(
+    Isolate* isolate, std::span<const uint8_t> data) {
+  i::Isolate* i_isolate = reinterpret_cast<i::Isolate*>(isolate);
+  ApiRuntimeCallStatsScope rcs_scope(i_isolate,
+                                     RCCId::kAPI_ArrayBuffer_MaybeNew);
+  size_t max = i_isolate->array_buffer_allocator()->MaxAllocationSize();
+  DCHECK(max <= ArrayBuffer::kMaxByteLength);
+  if (data.size() > max) return {};
+  EnterV8NoScriptNoExceptionScope api_scope(i_isolate);
+  i::MaybeDirectHandle<i::JSArrayBuffer> result =
+      i_isolate->factory()->NewJSArrayBufferAndBackingStore(
+          data.size(), i::InitializedFlag{false});
+
+  i::DirectHandle<i::JSArrayBuffer> array_buffer;
+  if (!result.ToHandle(&array_buffer)) return {};
+
+  if (!data.empty()) {
+    memcpy(array_buffer->backing_store(), data.data(), data.size());
+  }
+  array_buffer->MakeImmutable(i_isolate);
+  return Utils::ToLocalUnshared(array_buffer);
+}
+
+Local<ArrayBuffer> v8::ArrayBuffer::NewImmutable(
+    Isolate* v8_isolate, std::span<const uint8_t> data) {
+  i::Isolate* i_isolate = reinterpret_cast<i::Isolate*>(v8_isolate);
+  ApiRuntimeCallStatsScope rcs_scope(i_isolate, RCCId::kAPI_ArrayBuffer_New);
+  EnterV8NoScriptNoExceptionScope api_scope(i_isolate);
+  i::MaybeDirectHandle<i::JSArrayBuffer> result =
+      i_isolate->factory()->NewJSArrayBufferAndBackingStore(
+          data.size(), i::InitializedFlag{false});
+
+  i::DirectHandle<i::JSArrayBuffer> array_buffer;
+  if (!result.ToHandle(&array_buffer)) {
+    i::V8::FatalProcessOutOfMemory(i_isolate, "v8::ArrayBuffer::NewImmutable");
+  }
+
+  if (!data.empty()) {
+    memcpy(array_buffer->backing_store(), data.data(), data.size());
+  }
+  array_buffer->MakeImmutable(i_isolate);
+  return Utils::ToLocalUnshared(array_buffer);
+}
+
 std::unique_ptr<v8::BackingStore> v8::ArrayBuffer::NewBackingStore(
     Isolate* v8_isolate, size_t byte_length,
     BackingStoreInitializationMode initialization_mode,
@@ -12664,6 +12713,11 @@ void InvokeFinalizationRegistryCleanupFromTask(
   // exception handling and microtask running logic in CallDepthScope.
   if (i_isolate->is_execution_terminating()) return;
   Local<v8::Context> api_context = Utils::ToLocal(native_context);
+  // Push the registry's realm onto the backup incumbent stack so outer
+  // BackupIncumbentScopes on the embedder's task-runner stack cannot bleed in
+  // and scriptless cleanup callbacks observe the registry's realm (matching
+  // HTML's HostEnqueueFinalizationRegistryCleanupJob / PrepareToRunCallback).
+  v8::Context::BackupIncumbentScope backup_incumbent_scope(api_context);
   CallDepthScope<true> call_depth_scope(i_isolate, api_context);
   VMState<OTHER> state(i_isolate);
   JSFinalizationRegistry::Cleanup(i_isolate, finalization_registry);

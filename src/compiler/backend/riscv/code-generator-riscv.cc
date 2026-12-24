@@ -1749,6 +1749,18 @@ CodeGenerator::CodeGenResult CodeGenerator::AssembleArchInstruction(
       __ sh3add(i.OutputRegister(), i.InputRegister(0), i.InputRegister(1));
       break;
 #if V8_TARGET_ARCH_RISCV64
+    case kRiscvAddUw:
+      __ adduw(i.OutputRegister(), i.InputRegister(0), i.InputRegister(1));
+      break;
+    case kRiscvSh1addUw:
+      __ sh1adduw(i.OutputRegister(), i.InputRegister(0), i.InputRegister(1));
+      break;
+    case kRiscvSh2addUw:
+      __ sh2adduw(i.OutputRegister(), i.InputRegister(0), i.InputRegister(1));
+      break;
+    case kRiscvSh3addUw:
+      __ sh3adduw(i.OutputRegister(), i.InputRegister(0), i.InputRegister(1));
+      break;
     case kRiscvClz64:
       __ Clz64(i.OutputRegister(), i.InputOrZeroRegister(0));
       break;
@@ -4892,7 +4904,9 @@ void AssembleBranchToLabels(CodeGenerator* gen, MacroAssembler* masm,
         __ Branch(tlabel, cc, i.OutputRegister(), Operand(kScratchReg));
       } else if (!is_overflow) {
         __ Branch(tlabel);
+        return;
       }
+      if (!fallthru) __ Branch(flabel);  // no fallthru to flabel.
       return;
     }
     DCHECK(instr->InputAt(1)->IsRegister());

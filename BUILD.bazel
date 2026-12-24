@@ -201,6 +201,27 @@ v8_flag(
     default = True,
 )
 
+# Do not bake host compiler ARM64 CPU features into mobile cross-compiled
+# snapshots (e.g. when mksnapshot runs on an Apple Silicon or Neoverse host
+# targeting older Android or iOS devices).
+selects.config_setting_group(
+    name = "v8_target_allows_host_cpu_arm_features",
+    match_any = [
+        "@v8//bazel/config:v8_target_arm",
+        "@v8//bazel/config:v8_target_linux",
+        "@v8//bazel/config:v8_target_macos",
+        "@v8//bazel/config:v8_target_windows",
+    ],
+)
+
+selects.config_setting_group(
+    name = "enable_host_cpu_arm_features",
+    match_all = [
+        ":is_v8_use_host_cpu_arm_features",
+        ":v8_target_allows_host_cpu_arm_features",
+    ],
+)
+
 # Default setting for v8_enable_maglev
 selects.config_setting_group(
     name = "maglev_by_default",
@@ -708,7 +729,6 @@ v8_config(
         "v8_enable_vtunejit": "ENABLE_VTUNE_JIT_INTERFACE",
         "v8_enable_undefined_double": "V8_ENABLE_UNDEFINED_DOUBLE",
         "v8_enable_maglev_kna_btree": "V8_ENABLE_MAGLEV_KNA_BTREE",
-        "v8_use_host_cpu_arm_features": "V8_USE_HOST_CPU_ARM_FEATURES",
         "v8_x64_16byte_stack_alignment": "V8_X64_16BYTE_STACK_ALIGNMENT",
         "v8_support_la57": "V8_SUPPORT_LA57",
         "v8_enable_icu4x_normalizer": "V8_ENABLE_ICU4X_NORMALIZER",
@@ -729,6 +749,9 @@ v8_config(
     ] + select({
         ":is_v8_jitless": [],
         "//conditions:default": ["V8_ENABLE_SPARKPLUG"],
+    }) + select({
+        ":enable_host_cpu_arm_features": ["V8_USE_HOST_CPU_ARM_FEATURES"],
+        "//conditions:default": [],
     }) + select({
         ":enable_sparkplug_plus_x64": ["V8_ENABLE_SPARKPLUG_PLUS"],
         ":enable_sparkplug_plus_arm64": ["V8_ENABLE_SPARKPLUG_PLUS"],
@@ -1335,6 +1358,7 @@ filegroup(
         "src/builtins/array-unshift.tq",
         "src/builtins/array-with.tq",
         "src/builtins/arraybuffer.tq",
+        "src/builtins/async-generator.tq",
         "src/builtins/base.tq",
         "src/builtins/boolean.tq",
         "src/builtins/builtins-bigint.tq",
@@ -3503,6 +3527,7 @@ filegroup(
         "src/maglev/hamt.h",
         "src/maglev/maglev-basic-block.cc",
         "src/maglev/maglev-basic-block.h",
+        "src/maglev/maglev-call-site-info.h",
         "src/maglev/maglev-code-gen-state-inl.h",
         "src/maglev/maglev-code-gen-state.h",
         "src/maglev/maglev-compilation-info.cc",
@@ -3911,6 +3936,7 @@ filegroup(
         "src/compiler/turboshaft/stack-check-lowering-reducer.h",
         "src/compiler/turboshaft/load-elimination-phase.cc",
         "src/compiler/turboshaft/load-elimination-phase.h",
+        "src/compiler/turboshaft/store-pair-reducer.h",
         "src/compiler/turboshaft/store-store-elimination-reducer-inl.h",
         "src/compiler/turboshaft/string-escape-analysis-reducer.cc",
         "src/compiler/turboshaft/string-escape-analysis-reducer.h",
@@ -4969,6 +4995,10 @@ v8_library(
         ":v8_shared_internal_headers",
     ],
     copts = ["-Wno-implicit-fallthrough"],
+    linkopts = select({
+        ":is_android_with_liblog": ["-llog"],
+        "//conditions:default": [],
+    }),
     deps = [
         ":llvm_libc_headers",
         "@abseil-cpp//absl/synchronization",
@@ -5012,9 +5042,18 @@ cc_library(
     srcs = ["third_party/simdutf/simdutf.cpp"],
     hdrs = ["third_party/simdutf/simdutf.h"],
     strip_include_prefix = "third_party/simdutf",
+    # TODO(crbug.com/483020951): Remove -Wno-array-bounds once simdutf is
+    # patched upstream (https://github.com/simdutf/simdutf/issues/938); matches
+    # third_party/simdutf/BUILD.gn.
     copts = select({
-        "@v8//bazel/config:is_clang": ["-std=c++20"],
-        "@v8//bazel/config:is_gcc": ["-std=c++20"],
+        "@v8//bazel/config:is_clang": [
+            "-std=c++20",
+            "-Wno-array-bounds",
+        ],
+        "@v8//bazel/config:is_gcc": [
+            "-std=c++20",
+            "-Wno-array-bounds",
+        ],
         "@v8//bazel/config:is_windows": ["/std:c++20"],
         "//conditions:default": [],
     }),
@@ -5196,10 +5235,6 @@ v8_binary(
     }),
     features = ["-use_header_modules"],
     icu_defines = ["V8_INTL_SUPPORT"],
-    linkopts = select({
-        ":is_android_with_liblog": ["-llog"],
-        "//conditions:default": [],
-    }),
     deps = [
         ":simdutf",
         "v8_libbase",
@@ -5225,10 +5260,6 @@ v8_binary(
         ":icu/generated_torque_initializers",
         ":icu/v8_initializers_files",
     ],
-    linkopts = select({
-        ":is_android_with_liblog": ["-llog"],
-        "//conditions:default": [],
-    }),
     noicu_deps = [":v8_libshared_noicu"],
     noicu_srcs = [
         ":noicu/generated_torque_initializers",

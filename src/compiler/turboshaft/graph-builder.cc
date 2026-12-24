@@ -920,7 +920,7 @@ OpIndex GraphBuilder::Process(
                                             : MemoryRepresentation::Int32()));
           CHECK_EQ(load->result_rep, RegisterRepresentation::WordPtr());
           // In this case we turn the load into a tagged load directly...
-          load->loaded_rep = MemoryRepresentation::UncompressedTaggedPointer();
+          load->loaded_rep = MemoryRepresentation::AnyUncompressedTagged();
           load->result_rep = RegisterRepresentation::Tagged();
           // ... and skip the bitcast.
           return input;
@@ -1474,7 +1474,16 @@ OpIndex GraphBuilder::Process(
         // builtins. We should fix them and remove this.
         if (__ output_graph().Get(base).outputs_rep()[0] ==
             RegisterRepresentation::Tagged()) {
-          base = __ BitcastTaggedToWordPtr(base);
+#ifdef DEBUG
+          // TSA_DCHECK only works on the main thread.
+          if (v8_flags.debug_code) {
+            IF (UNLIKELY(__ IsSmi(base))) {
+              __ DebugBreak();
+              __ Unreachable();
+            }
+          }
+#endif  // DEBUG
+          base = __ BitcastHeapObjectToWordPtr(base);
         }
       }
       bool aligned = opcode != IrOpcode::kUnalignedStore;

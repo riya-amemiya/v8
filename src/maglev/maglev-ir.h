@@ -225,7 +225,9 @@ class ExceptionHandlerInfo;
   V(ObjectIsArray)                  \
   V(RegExpDataQuickCheckRejects)    \
   V(RegExpExecQuickCheckRejects)    \
-  V(ProcessWasmArgument)
+  V(ProcessWasmArgument)            \
+  V(TurboshaftInt32Constant)        \
+  V(TurboshaftFloat64Constant)
 
 #define TURBOLEV_NON_VALUE_NODE_LIST(V) \
   V(TransitionAndStoreArrayElement)     \
@@ -1979,10 +1981,6 @@ class LazyDeoptInfo : public DeoptInfo {
   }
 
   bool IsResultRegister(interpreter::Register reg) const;
-  bool HasResultLocation() const {
-    DCHECK(IsConsideredForResultLocation());
-    return result_location_.is_valid();
-  }
 
   const InterpretedDeoptFrame& GetFrameForExceptionHandler(
       const ExceptionHandlerInfo* handler_info);
@@ -4193,15 +4191,15 @@ class Float64Constant : public FixedInputValueNodeT<0, Float64Constant> {
  public:
   using OutputRegister = DoubleRegister;
 
-  explicit Float64Constant(uint64_t bitfield, Float64 value)
+  explicit Float64Constant(uint64_t bitfield, i::Float64 value)
       : Base(bitfield), value_(value) {}
 
   explicit Float64Constant(uint64_t bitfield, uint64_t bitpattern)
-      : Base(bitfield), value_(Float64::FromBits(bitpattern)) {}
+      : Base(bitfield), value_(i::Float64::FromBits(bitpattern)) {}
 
   static constexpr OpProperties kProperties = OpProperties::Float64();
 
-  Float64 value() const { return value_; }
+  i::Float64 value() const { return value_; }
 
   Range range() const {
     double scalar = value_.get_scalar();
@@ -4221,7 +4219,7 @@ class Float64Constant : public FixedInputValueNodeT<0, Float64Constant> {
   DirectHandle<Object> DoReify(LocalIsolate* isolate) const;
 
  private:
-  const Float64 value_;
+  const i::Float64 value_;
 };
 
 class HoleyFloat64Constant
@@ -4229,15 +4227,15 @@ class HoleyFloat64Constant
  public:
   using OutputRegister = DoubleRegister;
 
-  explicit HoleyFloat64Constant(uint64_t bitfield, Float64 value)
+  explicit HoleyFloat64Constant(uint64_t bitfield, i::Float64 value)
       : Base(bitfield), value_(value) {}
 
   explicit HoleyFloat64Constant(uint64_t bitfield, uint64_t bitpattern)
-      : Base(bitfield), value_(Float64::FromBits(bitpattern)) {}
+      : Base(bitfield), value_(i::Float64::FromBits(bitpattern)) {}
 
   static constexpr OpProperties kProperties = OpProperties::HoleyFloat64();
 
-  Float64 value() const { return value_; }
+  i::Float64 value() const { return value_; }
 
   bool ToBoolean(LocalIsolate* local_isolate) const {
     return value_.get_scalar() != 0.0 && !value_.is_nan();
@@ -4251,7 +4249,7 @@ class HoleyFloat64Constant
   DirectHandle<Object> DoReify(LocalIsolate* isolate) const;
 
  private:
-  const Float64 value_;
+  const i::Float64 value_;
 };
 
 class Int32ToUint8Clamped
@@ -5832,6 +5830,15 @@ class ObjectLayout {
     return header_slot_count + offset_to_header / FieldSizeOf(body_field_type);
   }
 
+  const Field* TryGetHeaderFieldAtOffset(int offset) const {
+    DCHECK_GE(offset, 0);
+    DCHECK_LT(offset, header_size);
+    DCHECK_EQ(offset % kInt32Size, 0);
+    int32_t slot = offset_to_slot_map[offset / kInt32Size];
+    if (slot == Field::kNoSlotIndex) return nullptr;
+    return &header_fields[slot];
+  }
+
  private:
   base::Vector<const int32_t> offset_to_slot_map;
 };
@@ -5866,8 +5873,8 @@ constexpr auto ExtendFieldArray(const std::array<T, N>& arr,
 static constexpr int kOffsetToSlotMapElementSize = kInt32Size;
 template <size_t kHeaderSize, size_t N>
 constexpr auto MakeOffsetToSlotMap(const std::array<Field, N>& fields) {
-  std::array<int32_t, kHeaderSize / kOffsetToSlotMapElementSize> xs{
-      Field::kNoSlotIndex};
+  std::array<int32_t, kHeaderSize / kOffsetToSlotMapElementSize> xs;
+  xs.fill(Field::kNoSlotIndex);
   for (const Field& field : fields) {
     xs[field.offset / kOffsetToSlotMapElementSize] = field.slot_index;
   }
@@ -6017,13 +6024,6 @@ class VirtualObject : public FixedInputValueNodeT<0, VirtualObject> {
 
   void set(uint32_t offset, ValueNode* value) {
     set_by_index(object_layout_->SlotAtOffset(offset), value);
-  }
-
-  void ClearSlotsAfter(uint32_t last_init_offset, ValueNode* clear_value) {
-    int last_init_slot = object_layout_->SlotAtOffset(last_init_offset);
-    for (int i = last_init_slot + 1; i < slot_count(); i++) {
-      set_by_index(i, clear_value);
-    }
   }
 
   Allocation* allocation() const { return allocation_; }
@@ -6440,11 +6440,18 @@ struct ContextShape : VirtualHeapObjectShape {
   static constexpr bool kInstancesHaveStaticSize = false;
   static constexpr vobj::FieldType kBodyFieldType = vobj::FieldType::kTagged;
 
-#define FIELD_LIST(V) \
-  V(length, offsetof(Context, length_), vobj::FieldType::kTagged)
+#define FIELD_LIST(V)                                                \
+  V(length, offsetof(Context, length_), vobj::FieldType::kTagged,    \
+    vobj::FieldConstness::kConstAfterInit)                           \
+  V(scope_info, Context::kScopeInfoOffset, vobj::FieldType::kTagged, \
+    vobj::FieldConstness::kConstAfterInit)                           \
+  V(previous, Context::kPreviousOffset, vobj::FieldType::kTagged,    \
+    vobj::FieldConstness::kConstAfterInit)
 
   DEF_SHAPE(VirtualHeapObjectShape, FIELD_LIST);
 #undef FIELD_LIST
+  static_assert(kHeaderSize ==
+                Context::OffsetOfElementAt(Context::MIN_CONTEXT_SLOTS));
 };
 
 struct VirtualSloppyArgumentsElementsShape : VirtualFixedArrayShape {
@@ -7407,14 +7414,14 @@ class CheckValueEqualsInt32 : public FixedInputNodeT<1, CheckValueEqualsInt32> {
 
 class CheckFloat64SameValue : public FixedInputNodeT<1, CheckFloat64SameValue> {
  public:
-  explicit CheckFloat64SameValue(uint64_t bitfield, Float64 value,
+  explicit CheckFloat64SameValue(uint64_t bitfield, i::Float64 value,
                                  DeoptimizeReason reason)
       : Base(bitfield | ReasonField::encode(reason)), value_(value) {}
 
   static constexpr OpProperties kProperties = OpProperties::EagerDeopt();
   DECLARE_UNOP(Float64)
 
-  Float64 value() const { return value_; }
+  i::Float64 value() const { return value_; }
 
   void SetValueLocationConstraints();
   void GenerateCode(MaglevAssembler*, const ProcessingState&);
@@ -7425,7 +7432,7 @@ class CheckFloat64SameValue : public FixedInputNodeT<1, CheckFloat64SameValue> {
   DEOPTIMIZE_REASON_FIELD
 
  private:
-  const Float64 value_;
+  const i::Float64 value_;
 };
 
 class CheckValueEqualsString
@@ -7742,9 +7749,6 @@ class CheckMaglevType : public FixedInputNodeT<1, CheckMaglevType> {
   DECLARE_INPUT_TYPES(AnyTagged)
 
   NodeType expected_type() const { return expected_type_; }
-  void set_expected_type(NodeType expected_type) {
-    expected_type_ = expected_type;
-  }
 
   int MaxCallStackArgs() const;
   void SetValueLocationConstraints();
@@ -8004,6 +8008,52 @@ class AssertEscapeAnalysisElided
 
   void SetValueLocationConstraints();
   void GenerateCode(MaglevAssembler*, const ProcessingState&);
+};
+
+// Testing/fuzzing intrinsics (%TurboshaftInt32Constant /
+// %TurboshaftFloat64Constant) lowered to Word32Constant / Float64Constant in
+// Turbolev. Kept in TURBOLEV_VALUE_NODE_LIST (not CONSTANT_VALUE_NODE_LIST)
+// and without range() so Maglev cannot constant-fold or deduce their value.
+// NotIdempotent prevents Maglev CSE from deduplicating two equal calls and
+// folding comparisons between them.
+class TurboshaftInt32Constant
+    : public FixedInputValueNodeT<0, TurboshaftInt32Constant> {
+ public:
+  explicit TurboshaftInt32Constant(uint64_t bitfield, int32_t value)
+      : Base(bitfield), value_(value) {}
+
+  static constexpr OpProperties kProperties = OpProperties::Pure() |
+                                              OpProperties::NotIdempotent() |
+                                              OpProperties::Int32();
+
+  int32_t value() const { return value_; }
+
+  void SetValueLocationConstraints();
+  void GenerateCode(MaglevAssembler*, const ProcessingState&);
+  void PrintParams(std::ostream&) const;
+
+ private:
+  const int32_t value_;
+};
+
+class TurboshaftFloat64Constant
+    : public FixedInputValueNodeT<0, TurboshaftFloat64Constant> {
+ public:
+  explicit TurboshaftFloat64Constant(uint64_t bitfield, i::Float64 value)
+      : Base(bitfield), value_(value) {}
+
+  static constexpr OpProperties kProperties = OpProperties::Pure() |
+                                              OpProperties::NotIdempotent() |
+                                              OpProperties::Float64();
+
+  i::Float64 value() const { return value_; }
+
+  void SetValueLocationConstraints();
+  void GenerateCode(MaglevAssembler*, const ProcessingState&);
+  void PrintParams(std::ostream&) const;
+
+ private:
+  const i::Float64 value_;
 };
 
 class MajorGCForCompilerTesting
@@ -8510,7 +8560,6 @@ class PolymorphicAccessInfo {
   enum Kind {
     kNotFound,
     kConstant,
-    kConstantDouble,
     kDataLoad,
     kModuleExport,
     kStringLength,
@@ -8524,10 +8573,6 @@ class PolymorphicAccessInfo {
       const ZoneVector<compiler::MapRef>& maps, compiler::ObjectRef constant) {
     return PolymorphicAccessInfo(kConstant, maps, Representation::Tagged(),
                                  constant);
-  }
-  static PolymorphicAccessInfo ConstantDouble(
-      const ZoneVector<compiler::MapRef>& maps, Float64 constant) {
-    return PolymorphicAccessInfo(kConstantDouble, maps, constant);
   }
   static PolymorphicAccessInfo DataLoad(
       const ZoneVector<compiler::MapRef>& maps, Representation representation,
@@ -8552,11 +8597,6 @@ class PolymorphicAccessInfo {
   DirectHandle<Object> constant() const {
     DCHECK_EQ(kind_, kConstant);
     return constant_.object();
-  }
-
-  double constant_double() const {
-    DCHECK_EQ(kind_, kConstantDouble);
-    return constant_double_.get_scalar();
   }
 
   DirectHandle<Cell> cell() const {
@@ -8595,8 +8635,6 @@ class PolymorphicAccessInfo {
       case kModuleExport:
       case kConstant:
         return constant_.equals(other.constant_);
-      case kConstantDouble:
-        return constant_double_ == other.constant_double_;
       case kDataLoad:
         return data_load_.holder_.equals(other.data_load_.holder_) &&
                data_load_.field_index_ == other.data_load_.field_index_;
@@ -8617,9 +8655,6 @@ class PolymorphicAccessInfo {
       case kModuleExport:
       case kConstant:
         hasher.Add(constant_);
-        break;
-      case kConstantDouble:
-        hasher.Add(constant_double_);
         break;
       case kDataLoad:
         hasher.Add(data_load_.holder_);
@@ -8648,15 +8683,6 @@ class PolymorphicAccessInfo {
   }
 
   PolymorphicAccessInfo(Kind kind, const ZoneVector<compiler::MapRef>& maps,
-                        Float64 constant)
-      : kind_(kind),
-        maps_(maps),
-        representation_(Representation::Double()),
-        constant_double_(constant) {
-    DCHECK_EQ(kind, kConstantDouble);
-  }
-
-  PolymorphicAccessInfo(Kind kind, const ZoneVector<compiler::MapRef>& maps,
                         Representation representation,
                         compiler::OptionalJSObjectRef holder,
                         FieldIndex field_index)
@@ -8673,7 +8699,6 @@ class PolymorphicAccessInfo {
   const Representation representation_;
   union {
     const compiler::ObjectRef constant_;
-    const Float64 constant_double_;
     struct {
       const compiler::OptionalJSObjectRef holder_;
       const FieldIndex field_index_;
@@ -8930,6 +8955,12 @@ class LoadContextSlotNoCells
   MaybeAssignedFlag maybe_assigned() const {
     return MaybeAssignedField::decode(bitfield());
   }
+  // Context::previous_ is initialized once on allocation and never mutated.
+  // Keep kNotAssigned user slots mutable because they start as the_hole (TDZ)
+  // and are written once on initialization.
+  bool is_const() const {
+    return offset() == Context::OffsetOfElementAt(Context::PREVIOUS_INDEX);
+  }
 
   void SetValueLocationConstraints();
   void GenerateCode(MaglevAssembler*, const ProcessingState&);
@@ -8969,44 +9000,55 @@ class LoadContextSlot : public FixedInputValueNodeT<1, LoadContextSlot> {
 
 class LoadFloat64 : public FixedInputValueNodeT<1, LoadFloat64> {
  public:
-  explicit LoadFloat64(uint64_t bitfield, int offset)
-      : Base(bitfield), offset_(offset) {}
+  explicit LoadFloat64(uint64_t bitfield, int offset,
+                       PropertyConstness constness)
+      : Base(bitfield | ConstnessField::encode(constness)), offset_(offset) {}
 
   static constexpr OpProperties kProperties =
       OpProperties::CanRead() | OpProperties::Float64();
   DECLARE_UNOP(AnyTagged)
 
   int offset() const { return offset_; }
+  PropertyConstness constness() const {
+    return ConstnessField::decode(bitfield());
+  }
+  bool is_const() const { return constness() == PropertyConstness::kConst; }
 
   void SetValueLocationConstraints();
   void GenerateCode(MaglevAssembler*, const ProcessingState&);
   void PrintParams(std::ostream&) const;
 
-  auto options() const { return std::tuple{offset()}; }
+  auto options() const { return std::tuple{offset(), constness()}; }
 
  private:
   const int offset_;
+  using ConstnessField = NextBitField<PropertyConstness, 1>;
 };
 
 class LoadInt32 : public FixedInputValueNodeT<1, LoadInt32> {
  public:
-  explicit LoadInt32(uint64_t bitfield, int offset)
-      : Base(bitfield), offset_(offset) {}
+  explicit LoadInt32(uint64_t bitfield, int offset, PropertyConstness constness)
+      : Base(bitfield | ConstnessField::encode(constness)), offset_(offset) {}
 
   static constexpr OpProperties kProperties =
       OpProperties::CanRead() | OpProperties::Int32();
   DECLARE_UNOP(AnyTagged)
 
   int offset() const { return offset_; }
+  PropertyConstness constness() const {
+    return ConstnessField::decode(bitfield());
+  }
+  bool is_const() const { return constness() == PropertyConstness::kConst; }
 
   void SetValueLocationConstraints();
   void GenerateCode(MaglevAssembler*, const ProcessingState&);
   void PrintParams(std::ostream&) const;
 
-  auto options() const { return std::tuple{offset()}; }
+  auto options() const { return std::tuple{offset(), constness()}; }
 
  private:
   const int offset_;
+  using ConstnessField = NextBitField<PropertyConstness, 1>;
 };
 
 class LoadUint32 : public FixedInputValueNodeT<1, LoadUint32> {
@@ -9919,9 +9961,6 @@ class StoreTaggedFieldWithWriteBarrier
 
   bool value_can_be_smi() const {
     return ValueCanBeSmiField::decode(bitfield());
-  }
-  void set_can_be_smi(bool value) {
-    set_bitfield(ValueCanBeSmiField::update(bitfield(), value));
   }
 
   PropertyKey property_key() const { return property_key_; }
@@ -11717,8 +11756,6 @@ class CheckDerivedConstructResult
   DECLARE_INPUT_TYPES(AnyTagged)
 
   NodeType type() const { return NodeType::kJSReceiver; }
-
-  bool for_derived_constructor();
 
   int MaxCallStackArgs() const;
   void SetValueLocationConstraints();

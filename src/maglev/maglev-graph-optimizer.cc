@@ -12,7 +12,7 @@
 #include "src/common/operation.h"
 #include "src/deoptimizer/deoptimize-reason.h"
 #include "src/maglev/maglev-basic-block.h"
-#include "src/maglev/maglev-graph-builder.h"
+#include "src/maglev/maglev-call-site-info.h"
 #include "src/maglev/maglev-graph-labeller.h"
 #include "src/maglev/maglev-graph-processor.h"
 #include "src/maglev/maglev-ir-inl.h"
@@ -1199,7 +1199,7 @@ ProcessResult MaglevGraphOptimizer::VisitCheckNotUndefined(
 ProcessResult MaglevGraphOptimizer::VisitCheckHoleyFloat64NotHoleOrUndefined(
     CheckHoleyFloat64NotHoleOrUndefined* node, const ProcessingState& state) {
   ValueNode* input = node->input_node(0);
-  if (std::optional<Float64> cst = reducer_.TryGetHoleyFloat64Constant(
+  if (std::optional<i::Float64> cst = reducer_.TryGetHoleyFloat64Constant(
           input, NodeType::kNumberOrOddball)) {
     return RemoveCheckOrDeopt(!cst->is_undefined_or_hole_nan(),
                               DeoptimizeReason::kHoleOrUndefined);
@@ -1320,6 +1320,16 @@ ProcessResult MaglevGraphOptimizer::VisitRetain(Retain*,
 
 ProcessResult MaglevGraphOptimizer::VisitTurbofanStaticAssert(
     TurbofanStaticAssert*, const ProcessingState&) {
+  return ProcessResult::kContinue;
+}
+
+ProcessResult MaglevGraphOptimizer::VisitTurboshaftInt32Constant(
+    TurboshaftInt32Constant*, const ProcessingState&) {
+  return ProcessResult::kContinue;
+}
+
+ProcessResult MaglevGraphOptimizer::VisitTurboshaftFloat64Constant(
+    TurboshaftFloat64Constant*, const ProcessingState&) {
   return ProcessResult::kContinue;
 }
 
@@ -2595,27 +2605,34 @@ ProcessResult MaglevGraphOptimizer::VisitChangeInt32ToFloat64(
 ProcessResult MaglevGraphOptimizer::VisitChangeInt32ToHoleyFloat64(
     ChangeInt32ToHoleyFloat64* node, const ProcessingState& state) {
   if (auto cst = reducer_.TryGetInt32Constant(node->input_node(0))) {
-    return ReplaceWith(
-        reducer_.GetHoleyFloat64Constant(Float64{static_cast<double>(*cst)}));
+    return ReplaceWith(reducer_.GetHoleyFloat64Constant(
+        i::Float64{static_cast<double>(*cst)}));
   }
   return ProcessResult::kContinue;
 }
 
 ProcessResult MaglevGraphOptimizer::VisitChangeUint32ToFloat64(
     ChangeUint32ToFloat64* node, const ProcessingState& state) {
-  // TODO(b/424157317): Optimize.
+  if (auto cst = reducer_.TryGetUint32Constant(node->input_node(0))) {
+    return ReplaceWith(reducer_.GetFloat64Constant(*cst));
+  }
   return ProcessResult::kContinue;
 }
 
 ProcessResult MaglevGraphOptimizer::VisitChangeUint32ToHoleyFloat64(
     ChangeUint32ToHoleyFloat64* node, const ProcessingState& state) {
-  // TODO(b/424157317): Optimize.
+  if (auto cst = reducer_.TryGetUint32Constant(node->input_node(0))) {
+    return ReplaceWith(reducer_.GetHoleyFloat64Constant(
+        i::Float64{static_cast<double>(*cst)}));
+  }
   return ProcessResult::kContinue;
 }
 
 ProcessResult MaglevGraphOptimizer::VisitChangeIntPtrToFloat64(
     ChangeIntPtrToFloat64* node, const ProcessingState& state) {
-  // TODO(b/424157317): Optimize.
+  if (auto cst = reducer_.TryGetIntPtrConstant(node->input_node(0))) {
+    return ReplaceWith(reducer_.GetFloat64Constant(static_cast<double>(*cst)));
+  }
   return ProcessResult::kContinue;
 }
 

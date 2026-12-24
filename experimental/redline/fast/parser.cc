@@ -668,13 +668,8 @@ bool Parser::IsUsingDeclarationStart() {
     return false;
   }
   if (next.value == "of" && !next.has_escape) {
-    // `for (using of x)` iterates with the identifier `using`, but V8 (and
-    // the spec) accept `using of = 1` as a declaration of `of` in C-style
-    // for loops and plain statements, and `for (using of of x)` declares `of`.
-    Token next2 = PeekNext2();
-    return next2.type == Tok::kAssign ||
-           (next2.type == Tok::kName && !next2.has_escape &&
-            next2.value == "of");
+    // Unescaped `using of` is a declaration only when `=` follows it.
+    return PeekNext2().type == Tok::kAssign;
   }
   return true;
 }
@@ -729,6 +724,7 @@ Program* Parser::ParseProgram() {
     return nullptr;
   }
   program->strict = strict;
+  program->is_module = options_.is_module;
   program->end = static_cast<int32_t>(source_.size());
   return program;
 }
@@ -859,8 +855,7 @@ Statement* Parser::ParseImportDeclaration() {
     }
     return Finish(decl);
   }
-  if (CheckName("defer") && !PeekNext().newline_before &&
-      PeekNext().type == Tok::kMul) {
+  if (CheckName("defer") && PeekNext().type == Tok::kMul) {
     Advance();  // defer
     decl->phase = ImportPhase::kDefer;
     if (!Expect(Tok::kMul) || !ExpectName("as")) {
@@ -873,9 +868,9 @@ Statement* Parser::ParseImportDeclaration() {
       return nullptr;
     }
     decl->specifiers.push_back(Finish(spec));
-  } else if (CheckName("source") && !PeekNext().newline_before &&
-             PeekNext().type == Tok::kName && PeekNext2().type == Tok::kName &&
-             !PeekNext2().has_escape && PeekNext2().value == "from") {
+  } else if (CheckName("source") && PeekNext().type == Tok::kName &&
+             PeekNext2().type == Tok::kName && !PeekNext2().has_escape &&
+             PeekNext2().value == "from") {
     Advance();  // source
     decl->phase = ImportPhase::kSource;
     ImportSpecifier* spec = New<ImportSpecifier>(start_pos());
@@ -2276,9 +2271,12 @@ Expression* Parser::ParseAssignment(bool no_in) {
     Fail("Invalid left-hand side in assignment", left->start);
     return nullptr;
   }
+  const bool parenthesized_left =
+      left->Is<Identifier>() && left->end != prev_end();
   Advance();  // operator
   AssignmentExpression* assignment = New<AssignmentExpression>(left->start);
   assignment->op = op;
+  assignment->parenthesized_left = parenthesized_left;
   assignment->left = left;
   assignment->right = ParseAssignment(no_in);
   if (assignment->right == nullptr) {
@@ -2707,8 +2705,18 @@ Expression* Parser::ParseNewExpression() {
   if (Check(Tok::kNew)) {
     callee = ParseNewExpression();
   } else if (Check(Tok::kImport)) {
-    Fail("Cannot use new with import", start_pos());
-    return nullptr;
+    // Allow `new import.meta`. Reject `new import(...)` and phase calls.
+    bool is_import_meta = false;
+    if (PeekNext().type == Tok::kPeriod) {
+      Token next2 = PeekNext2();
+      is_import_meta = next2.type == Tok::kName && !next2.has_escape &&
+                       next2.value == "meta";
+    }
+    if (!is_import_meta) {
+      Fail("Cannot use new with import", start_pos());
+      return nullptr;
+    }
+    callee = ParseImportExpressionOrMeta();
   } else {
     callee = ParsePrimary();
   }
@@ -3537,11 +3545,13 @@ Expression* Parser::ToPattern(Expression* expression, bool binding) {
     }
     case NodeKind::kAssignmentExpression: {
       auto* assignment = expression->Cast<AssignmentExpression>();
-      if (assignment->op != AssignOp::kAssign) {
+      if (assignment->op != AssignOp::kAssign ||
+          (binding && assignment->parenthesized_left)) {
         break;
       }
       AssignmentPattern* pattern = New<AssignmentPattern>(assignment->start);
       pattern->end = assignment->end;
+      pattern->parenthesized_left = assignment->parenthesized_left;
       pattern->left = ToPattern(assignment->left, binding);
       if (pattern->left == nullptr) {
         return nullptr;

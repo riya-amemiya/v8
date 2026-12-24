@@ -8357,29 +8357,6 @@ TNode<Int32T> CodeStubAssembler::ChangeTaggedNonSmiToInt32(
       });
 }
 
-TNode<Float64T> CodeStubAssembler::ChangeTaggedToFloat64(TNode<Context> context,
-                                                         TNode<Object> input) {
-  TVARIABLE(Float64T, var_result);
-  Label end(this), not_smi(this);
-
-  GotoIfNot(TaggedIsSmi(input), &not_smi);
-  var_result = SmiToFloat64(CAST(input));
-  Goto(&end);
-
-  BIND(&not_smi);
-  var_result = Select<Float64T>(
-      IsHeapNumber(CAST(input)),
-      [=, this] { return LoadHeapNumberValue(CAST(input)); },
-      [=, this] {
-        return ChangeNumberToFloat64(
-            CAST(CallBuiltin(Builtin::kNonNumberToNumber, context, input)));
-      });
-  Goto(&end);
-
-  BIND(&end);
-  return var_result.value();
-}
-
 TNode<WordT> CodeStubAssembler::TimesSystemPointerSize(TNode<WordT> value) {
   return WordShl(value, kSystemPointerSizeLog2);
 }
@@ -8669,6 +8646,47 @@ void CodeStubAssembler::SetContinuationPreservedEmbedderData(
   TNode<ExternalReference> continuation_data =
       IsolateField(IsolateFieldId::kContinuationPreservedEmbedderData);
   StoreFullTaggedNoWriteBarrier(continuation_data, value);
+}
+
+TNode<HeapObject> CodeStubAssembler::LoadCurrentMicrotask() {
+  return CAST(LoadRoot(RootIndex::kCurrentMicrotask));
+}
+
+TNode<RawPtrT> CodeStubAssembler::LoadCachedMicrotaskQueue(
+    TNode<NativeContext> native_context, Label* if_shutdown,
+    bool populate_cache) {
+  CSA_DCHECK(this, IsNativeContext(native_context));
+  TVARIABLE(RawPtrT, var_mq);
+  Label load_from_context(this, Label::kDeferred), have_mq(this);
+  TNode<Object> cached_context = LoadFullTagged(
+      IsolateField(IsolateFieldId::kCurrentMicrotaskNativeContext));
+  GotoIfNot(TaggedEqual(cached_context, native_context), &load_from_context);
+  var_mq = Load<RawPtrT>(IsolateField(IsolateFieldId::kCurrentMicrotaskQueue));
+  // Only non-null queues are cached, so a cache hit guarantees the context is
+  // not shutdown.
+  CSA_DCHECK(this, WordNotEqual(var_mq.value(), IntPtrConstant(0)));
+  Goto(&have_mq);
+
+  BIND(&load_from_context);
+  {
+    TNode<RawPtrT> mq = LoadCppHeapPointerFromObject(
+        native_context, NativeContext::kMicrotaskQueueOffset,
+        kMicrotaskQueueTag);
+    GotoIf(WordEqual(mq, IntPtrConstant(0)), if_shutdown);
+    if (populate_cache) {
+      StoreFullTaggedNoWriteBarrier(
+          IsolateField(IsolateFieldId::kCurrentMicrotaskNativeContext),
+          native_context);
+      StoreNoWriteBarrier(MachineType::PointerRepresentation(),
+                          IsolateField(IsolateFieldId::kCurrentMicrotaskQueue),
+                          mq);
+    }
+    var_mq = mq;
+    Goto(&have_mq);
+  }
+
+  BIND(&have_mq);
+  return var_mq.value();
 }
 
 TNode<BoolT> CodeStubAssembler::InstanceTypeEqual(TNode<Int32T> instance_type,
@@ -20211,8 +20229,7 @@ TNode<BoolT> CodeStubAssembler::HasAsyncEventDelegate() {
 }
 
 TNode<Uint32T> CodeStubAssembler::PromiseHookFlags() {
-  return Load<Uint32T>(ExternalConstant(
-    ExternalReference::promise_hook_flags_address(isolate())));
+  return Load<Uint32T>(IsolateField(IsolateFieldId::kPromiseHookFlags));
 }
 
 TNode<BoolT> CodeStubAssembler::IsIsolatePromiseHookEnabled(

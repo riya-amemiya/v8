@@ -509,7 +509,6 @@ void Assembler::Reset() {
   pc_ = buffer_start_;
   reloc_info_writer.Reposition(buffer_start_ + buffer_->size(), pc_);
   constpool_.Clear();
-  constpool_.SetNextCheckIn(ConstantPool::kCheckInterval);
   ClearUnresolvedBranches();
 }
 
@@ -882,6 +881,7 @@ void UnresolvedBranches::Clear() {
   }
   unresolved_bits_.Clear();
   resolved_count_ = 0;
+  unresolved_count_ = 0;
 }
 
 void UnresolvedBranches::Compact() {
@@ -894,6 +894,7 @@ void UnresolvedBranches::Compact() {
     queue->head = 0;
   }
   resolved_count_ = 0;
+  DCHECK_EQ(unresolved_count_, test_.entries.size() + cond_.entries.size());
 }
 
 bool Assembler::IsConstantPoolAt(const Instruction* instr) {
@@ -931,16 +932,6 @@ void Assembler::EmitVeneersGuard() {
   // We must generate only one instruction as this is used in scopes that
   // control the size of the code generated.
   Emit(BLR | Rn(xzr));
-}
-
-void Assembler::StartBlockVeneerPool() { ++veneer_pool_blocked_nesting_; }
-
-void Assembler::EndBlockVeneerPool() {
-  if (--veneer_pool_blocked_nesting_ == 0) {
-    // Check the veneer pool hasn't been blocked for too long.
-    DCHECK(unresolved_branches_.empty() ||
-           (pc_offset() < unresolved_branches_first_limit()));
-  }
 }
 
 void Assembler::br(const Register& xn) {
@@ -4542,13 +4533,6 @@ void Assembler::mul(const ZRegister& zd, const ZRegister& zn,
   Emit(SVE2_MUL | SVESize(zd) | Rm(zm) | Rn(zn) | Rd(zd));
 }
 
-bool Assembler::IsImmLSPair(int64_t offset, unsigned size) {
-  bool offset_is_size_multiple =
-      (static_cast<int64_t>(static_cast<uint64_t>(offset >> size) << size) ==
-       offset);
-  return offset_is_size_multiple && is_int7(offset >> size);
-}
-
 bool Assembler::IsImmLLiteral(int64_t offset) {
   int inst_size = static_cast<int>(kInstrSizeLog2);
   bool offset_is_inst_multiple =
@@ -4953,6 +4937,11 @@ void ConstantPool::Check(Emission force_emit, Jump require_jump,
   if (IsBlocked()) {
     // Something is wrong if emission is forced and blocked at the same time.
     DCHECK_EQ(force_emit, Emission::kIfNeeded);
+    // Lazily defer checks until the outermost BlockScope ends, so
+    // StartBlock/EndBlock avoid saving/restoring next_check_ on the common
+    // path.
+    deferred_next_check_ = std::min(deferred_next_check_, next_check_);
+    next_check_ = kMaxInt;
     return;
   }
 
@@ -4978,9 +4967,12 @@ void ConstantPool::Check(Emission force_emit, Jump require_jump,
 
     EmitAndClear(require_jump);
   }
-  // Since a constant pool is (now) empty, move the check offset forward by
-  // the standard interval.
-  SetNextCheckIn(ConstantPool::kCheckInterval);
+  if (IsEmpty()) {
+    // No entries pending; disable checks until RecordKey inserts one.
+    next_check_ = kMaxInt;
+  } else {
+    SetNextCheckIn(ConstantPool::kCheckInterval);
+  }
 }
 
 // Pool entries are accessed with pc relative load therefore this cannot be more
@@ -5096,10 +5088,6 @@ void Assembler::UpdateNextVeneerPoolCheck() {
           : unresolved_branches_first_limit() - kVeneerDistanceCheckMargin;
 }
 
-int Assembler::buffer_space() const {
-  return static_cast<int>(reloc_info_writer.pos() - pc_);
-}
-
 void Assembler::RecordConstPool(int size) {
   // We only need this for debugger support, to correctly compute offsets in the
   // code.
@@ -5130,12 +5118,17 @@ void PatchingAssembler::PatchAdrFar(int64_t target_offset) {
   // Patch to load the correct address.
   Register rd = Register::XRegFromCode(rd_code);
   Register scratch = Register::XRegFromCode(scratch_code);
+  // LINT.IfChange(PatchAdrFar)
   // Addresses are only 48 bits.
   adr(rd, target_offset & 0xFFFF);
   movz(scratch, (target_offset >> 16) & 0xFFFF, 16);
   movk(scratch, (target_offset >> 32) & 0xFFFF, 32);
   DCHECK_EQ(target_offset >> 48, 0);
   add(rd, rd, scratch);
+  // clang-format off
+  // LINT.ThenChange(
+  //   /src/sandbox/generated-code-validator-arm64.cc:TryMatchAdr)
+  // clang-format on
 }
 
 void PatchingAssembler::PatchSubSp(uint32_t immediate) {

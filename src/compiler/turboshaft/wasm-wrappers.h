@@ -147,9 +147,13 @@ class WasmWrapperTSGraphBuilder : public wasm::WasmGraphBuilderBase<Assembler> {
 
   void BuildCWasmEntryWrapper();
 
+  // Also canonicalizes NaNs under --correctness-fuzzer-suppressions, which
+  // covers all HeapNumber fast paths of the JS-to-Wasm conversions below
+  // (before any f32 truncation, just like the Torque builtins). The slow paths
+  // call Builtin::kWasmTaggedToFloat64, which canonicalizes on its own.
   V<Float64> HeapNumberToFloat64(V<HeapNumber> input) {
-    return __ template LoadField<Float64>(
-        input, compiler::AccessBuilder::ForHeapNumberValue());
+    return this->CanonicalizeNaNForFuzzing(__ template LoadField<Float64>(
+        input, compiler::AccessBuilder::ForHeapNumberValue()));
   }
 
   // Jumps to `done` with the Smi value equal to `input` if `input` is in i31
@@ -836,10 +840,8 @@ class WasmWrapperTSGraphBuilder : public wasm::WasmGraphBuilderBase<Assembler> {
         this->GetBuiltinPointerTarget(Builtin::kPerformPromiseThen);
     auto* then_call_desc =
         GetBuiltinCallDescriptor(Builtin::kPerformPromiseThen, __ graph_zone());
-    V<WordPtr> isolate = __ IsolateField(IsolateFieldId::kIsolateAddress);
-    V<Word32> promise_hook_flags = __ Load(
-        isolate, LoadOp::Kind::RawAligned().NotLoadEliminable(),
-        MemoryRepresentation::Uint32(), Isolate::promise_hook_flags_offset());
+    V<Word32> promise_hook_flags =
+        __ template LoadIsolateField<IsolateFieldId::kPromiseHookFlags>();
     // LINT.IfChange(PromiseHookFlags)
 #ifdef V8_ENABLE_PROMISE_HOOKS
     constexpr uint32_t kHookMask =

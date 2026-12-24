@@ -43,6 +43,7 @@
 #include "experimental/redline/commands/command.h"
 #include "experimental/redline/commands/flags_command.h"
 #include "experimental/redline/commands/selftest_checker.h"
+#include "experimental/redline/commands/selftest_coverage.h"
 #include "experimental/redline/commands/selftest_modules.h"
 #include "experimental/redline/commands/selftest_selection.h"
 #include "experimental/redline/commands/selftest_self_diff.h"
@@ -5465,15 +5466,39 @@ void RunOnDemandPreludeChecks(Checker* checker) {
     checker->Check(
         "prelude: `$262`, `promiseTestChain` and `Test262Error` get their "
         "statements",
-        has(realm, "var $262 = ") && has(realm, "var __redline_realm = ") &&
+        has(realm, "globalThis.$262 = ") &&
+            has(realm, "var __redline_realm = ") &&
             has(realm, "var __redline_call = ") &&
-            has(chain, "var promiseTestChain = ") && !has(chain, "var $262") &&
+            has(chain, "var promiseTestChain = ") &&
+            !has(chain, "globalThis.$262") &&
             has(error_text, "var Test262Error = ") &&
             has(error_text, "Test262Error.prototype.toString = ") &&
             has(error_text, "Test262Error.thrower = __redline_noop;") &&
-            !has(error_text, "var $262"),
+            !has(error_text, "globalThis.$262"),
         StringPrintf("$262 %zu bytes, Test262Error %zu bytes", realm.size(),
                      error_text.size()));
+
+    std::string v8_err;
+    const bool v8_ok = InitializeV8(FuzzConfig().v8_flags, &v8_err);
+    std::string whole_err;
+    std::string part_err;
+    bool whole_ok = false;
+    bool part_ok = false;
+    const std::string_view let_realm = "let $262 = 1;\n";
+    if (v8_ok) {
+      SyntaxChecker syntax;
+      whole_ok = syntax.Accepts(PrependPrelude(prelude, let_realm), &whole_err);
+      part_ok = syntax.Accepts(
+          ScriptWithPrelude(prelude, on_demand.get(), let_realm), &part_err);
+    }
+    const OnDemandPrelude::Selection let_sel = on_demand->Select(let_realm);
+    checker->Check(
+        "prelude: a program can declare top-level `let $262` without collision",
+        v8_ok && whole_ok && part_ok &&
+            let_sel.fallback == PreludeFallback::kNone,
+        StringPrintf("v8=%d(%s) whole=%d(%s) part=%d(%s) fallback=%s", v8_ok,
+                     v8_err.c_str(), whole_ok, whole_err.c_str(), part_ok,
+                     part_err.c_str(), PreludeFallbackName(let_sel.fallback)));
   }
 
   // 2. The search for names in the text.
@@ -5831,6 +5856,11 @@ void RunOnDemandPreludeTargetCheck(Checker* checker, ScriptRunner* runner) {
        "assert.throws(TypeError, () => { null.x; });\n"},
       {"print(String(new Test262Error('m')), typeof Test262Error.thrower);\n"},
       {"print(typeof $262.global, typeof $262.createRealm().evalScript);\n"},
+      {"let $262 = 7;\nprint($262);\n", true, Outcome::kSucceeded, "7\n",
+       nullptr},
+      {"assertThrowsAsync(Promise.reject(new SyntaxError('x'))).then(() => "
+       "print('ok'));\n",
+       true, Outcome::kSucceeded, "ok\n", nullptr},
       {"\"use strict\";\nundeclared = 1;\nprint(typeof undeclared);\n"},
       {"load('x.js');\nquit();\nprint(typeof d8.file.execute('x.js'));\n", true,
        Outcome::kSucceeded, "undefined\n", nullptr},
@@ -7702,6 +7732,79 @@ void RunExpressionMutatorChecks(Checker* checker) {
                    single_same_name, pair_same_name, pair_var_changed));
 }
 
+void RunRoundtripOfflineChecks(Checker* checker) {
+  char tmpl[] = "/tmp/redline-selftest-roundtrip.XXXXXX";
+  char* tmp = mkdtemp(tmpl);
+  char exe_buf[4096];
+  const ssize_t exe_len =
+      readlink("/proc/self/exe", exe_buf, sizeof(exe_buf) - 1);
+  if (tmp == nullptr || exe_len <= 0) {
+    if (tmp != nullptr) {
+      rmdir(tmp);
+    }
+    checker->Check("roundtrip: metadata and module edge cases", false,
+                   "temp dir or /proc/self/exe failed");
+    return;
+  }
+  const std::string dir = tmp;
+  const std::string self_exe(exe_buf, static_cast<size_t>(exe_len));
+  const std::string events = dir + "/events.jsonl";
+  std::string err;
+  const std::vector<std::pair<std::string, std::string>> files = {
+      {"divider.js", "/*---*/\n/*----*/\n/*-----*/\nlet x = 1;\n"},
+      {"flag_mod.js", "// Flags: --module\nexport const a = 1;\n"},
+      {"indented.js",
+       "/*---\nflags:\n  - module\nincludes:\n  - assert.js\n---*/\n"
+       "export const b = 2;\n"},
+      {"unindented.js",
+       "/*---\nflags:\n- module\nincludes:\n- assert.js\n---*/\n"
+       "export const c = 3;\n"},
+      {"crlf_raw.js", "// NO HARNESS\r\n/*---\nflags: [raw]\n---*/\r\n1;\r\n"},
+  };
+  bool write_ok = true;
+  for (const auto& [name, content] : files) {
+    write_ok = write_ok && WriteStringToFile(dir + "/" + name, content, &err);
+  }
+  SubprocessResult res =
+      write_ok ? RunSubprocess({self_exe, "roundtrip", "--dir=" + dir,
+                                "--no-run", "--jobs=1", "--events=" + events},
+                               30000)
+               : SubprocessResult();
+  std::string ev_text;
+  const bool read_ok =
+      res.Succeeded() && ReadFileToString(events, &ev_text, &err);
+  int ok_count = 0;
+  bool has_signal_fields = read_ok;
+  size_t pos = 0;
+  while (read_ok && pos < ev_text.size()) {
+    size_t end = ev_text.find('\n', pos);
+    if (end == std::string::npos) {
+      end = ev_text.size();
+    }
+    JsonValue obj;
+    if (JsonValue::Parse(std::string_view(ev_text).substr(pos, end - pos), &obj,
+                         &err) &&
+        obj.GetString("verdict", "") == "ok") {
+      ok_count++;
+      has_signal_fields = has_signal_fields && obj.Has("original_exit_code") &&
+                          obj.Has("original_signal") &&
+                          obj.Has("printed_signal");
+    }
+    pos = end + 1;
+  }
+  for (const auto& [name, content] : files) {
+    std::remove((dir + "/" + name).c_str());
+  }
+  std::remove(events.c_str());
+  rmdir(dir.c_str());
+  checker->Check(
+      "roundtrip: divider comments, multiline YAML flags, and modules parse",
+      write_ok && res.Succeeded() &&
+          ok_count == static_cast<int>(files.size()) && has_signal_fields,
+      StringPrintf("rc=%d ok=%d/%zu sig=%d err=%s", res.exit_code, ok_count,
+                   files.size(), has_signal_fields ? 1 : 0, err.c_str()));
+}
+
 int RunSelftest(const Flags& flags) {
   Checker checker;
   std::string error;
@@ -7736,6 +7839,7 @@ int RunSelftest(const Flags& flags) {
   RunBundleStepChecks(&checker);
   RunNodeKindChecks(&checker);
   RunPresetChecks(&checker);
+  RunRoundtripOfflineChecks(&checker);
   RunModulesOfflineChecks(&checker);
   // Run before `RunSelectionChecks`, which compiles Wasm via the public API
   // and leaves live native modules in V8.
@@ -7750,6 +7854,7 @@ int RunSelftest(const Flags& flags) {
   RunWasmModuleEditChecks(&checker);
   RunWasmInvalidChecks(&checker);
   RunWasmOpcodeCoverageChecks(&checker);
+  RunCoverageChecks(&checker);
   std::string testdata = flags.GetString("testdata", DefaultTestdataDir());
   if (testdata.empty()) {
     checker.Check("selection: locate experimental/redline/testdata", false,

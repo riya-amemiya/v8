@@ -113,6 +113,8 @@
   'd8/enable-tracing': [PASS, NO_VARIANTS],
   'd8/regress-506689382': [PASS, NO_VARIANTS],
   'd8/regress-586576754': [PASS, NO_VARIANTS, ['simulator_run', SKIP]],
+  'd8/regress-594683720': [PASS, NO_VARIANTS, ['system not in (linux, macos)', SKIP]],
+  'd8/regress-594683720-streaming': [PASS, NO_VARIANTS, ['system not in (linux, macos)', SKIP]],
   'd8/d8-os': [PASS, NO_VARIANTS],
   'd8/d8-performance-now': [PASS, NO_VARIANTS, ['mode != release or simulator_run', SKIP]],
   'regexp-global': [PASS, NO_VARIANTS],
@@ -351,6 +353,9 @@
   'regress/regress-509622555*': [['not sparkplug_plus', SKIP]],
   'sandbox/regress-567222739*': [['not sparkplug_plus', SKIP]],
   'baseline/embedded-feedback-monotonic': [['not sparkplug_plus', SKIP]],
+
+  # https://crbug.com/599500883
+  'turbolev/escape-analysis-regress-596251573': [SKIP],
 
   # Because of frontend lowerings being different in Maglev and Turbofan, some
   # unit tests don't pass when using Maglev as a frontend for Turboshaft.
@@ -887,6 +892,7 @@
   'sandbox/regress/regress-574792351': [SKIP],
   'sandbox/regress/regress-575053489': [SKIP],
   'sandbox/regress/regress-580519552': [SKIP],
+  'sandbox/regress/regress-580748798-4': [SKIP],
   'sandbox/regress/regress-581087235': [SKIP],
   'sandbox/regress/regress-581130652': [SKIP],
   'sandbox/regress/regress-581560002': [SKIP],
@@ -971,6 +977,7 @@
   'regress/wasm/regress-410295354': ['--drumbrake-exnref'],
   'regress/wasm/regress-563427048': ['--drumbrake-exnref'],
   'regress/wasm/regress-593731968-exnref': ['--drumbrake-exnref'],
+  'regress/wasm/regress-597906360*': ['--drumbrake-exnref'],
   'wasm/exnref*': ['--drumbrake-exnref'],
   'wasm/gc-casts-exnref': ['--drumbrake-exnref'],
   'wasm/js-wrapper-typechecks': ['--drumbrake-exnref'],
@@ -1577,13 +1584,6 @@
 }],  # 'full_debug'
 
 ##############################################################################
-['byteorder == big', {
-  # Emscripten requires little-endian, skip all tests on big endian platforms.
-  # TODO(mips-team): Fix Wasm for big-endian.
-  'wasm/*': [SKIP],
-}],  # 'byteorder == big'
-
-##############################################################################
 # 32-bit platforms
 ['arch in (ia32, arm, riscv32)', {
   # Needs >2GB of available contiguous memory.
@@ -2185,6 +2185,7 @@
   'compiler/regress-519664497': [SKIP],
   'maglev/regress-588321630': [SKIP],
   'maglev/regress-590928508': [SKIP],
+  'maglev/regress-598547288': [SKIP],
   'sandbox/regress/regress-575053489': [SKIP],
   'sandbox/regress/regress-585341230': [SKIP],
   'sandbox/regress/regress-594607650': [SKIP],
@@ -2390,6 +2391,8 @@
   'd8/d8-worker-sharedarraybuffer': [SKIP],
   'd8/d8-os': [SKIP],
   'd8/regress-586576754': [SKIP],
+  'd8/regress-594683720': [SKIP],
+  'd8/regress-594683720-streaming': [SKIP],
   'd8/d8-worker-shutdown': [SKIP],
   'd8/d8-worker-shutdown-gc': [SKIP],
   'd8/d8-worker-onmessage-ping-pong': [SKIP],
@@ -2410,6 +2413,7 @@
 
   # Intentionally non-deterministic using shared arraybuffers between workers.
   'huge-typedarrays-*': [SKIP],
+  'math-sum-precise/regress-585058219': [SKIP],
   'wasm/atomic-wait-multi-memory': [SKIP],
   'wasm/atomics-stress': [SKIP],
   'wasm/atomics64-stress': [SKIP],
@@ -2552,6 +2556,8 @@
   'regress/regress-324028': [SKIP],
   'regress/regress-crbug-1029658': [SKIP],
   'regress/regress-crbug-650933': [SKIP],
+  # Need to verify all wasm tests pass
+  'wasm/*': [SKIP],
 }],  # 'system == aix'
 
 ##############################################################################

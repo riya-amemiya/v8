@@ -121,6 +121,8 @@
   'debugger/restart-frame/wasm-*': [SKIP],
   'debugger/wasm-*': [SKIP],
   'cpu-profiler/console-profile-wasm': [SKIP],
+  'runtime/evaluate-side-effect-array-from-of': [SKIP],
+  'runtime/evaluate-side-effect-typed-array': [SKIP],
   'runtime/get-properties': [SKIP],
   'runtime/wasm-getter': [SKIP],
   'regress/regress-502287689': [SKIP],
@@ -346,6 +348,7 @@
 
 ##############################################################################
 ['not i18n', {
+  'runtime/evaluate-side-effect-intl-bound': [SKIP],
   'runtime/evaluate-without-side-effects-i18n': [SKIP],
 }],  # not i18n
 

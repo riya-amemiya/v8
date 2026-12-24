@@ -48,7 +48,6 @@ enum class IsolateFieldId : uint8_t;
   V(handle_scope_limit_address, "HandleScope::limit")                          \
   V(exception_address, "Isolate::exception")                                   \
   V(address_of_pending_message, "address_of_pending_message")                  \
-  V(promise_hook_flags_address, "Isolate::promise_hook_flags_address()")       \
   V(async_event_delegate_address, "Isolate::async_event_delegate_address()")   \
   V(debug_is_active_address, "Debug::is_active_address()")                     \
   V(debug_hook_on_function_call_address,                                       \
@@ -78,6 +77,8 @@ enum class IsolateFieldId : uint8_t;
   V(abort_with_sandbox_violation, "abort_with_sandbox_violation")              \
   V(address_of_log_or_trace_osr, "v8_flags.log_or_trace_osr")                  \
   V(address_of_builtin_subclassing_flag, "v8_flags.builtin_subclassing")       \
+  V(address_of_correctness_fuzzer_suppressions_flag,                           \
+    "v8_flags.correctness_fuzzer_suppressions")                                \
   V(address_of_double_abs_constant, "double_absolute_constant")                \
   V(address_of_double_neg_constant, "double_negate_constant")                  \
   V(address_of_enable_experimental_regexp_engine,                              \
@@ -89,6 +90,8 @@ enum class IsolateFieldId : uint8_t;
   V(address_of_log10_offset_table, "log10_offset_table")                       \
   V(address_of_min_int, "LDoubleConstant::min_int")                            \
   V(address_of_js_pr_3883_flag, "v8_flags.js_pr_3883")                         \
+  V(address_of_async_generator_direct_await_flag,                              \
+    "v8_flags.async_generator_direct_await")                                   \
   V(address_of_mock_arraybuffer_allocator_flag,                                \
     "v8_flags.mock_arraybuffer_allocator")                                     \
   V(address_of_one_half, "LDoubleConstant::one_half")                          \

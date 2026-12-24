@@ -8,6 +8,7 @@
 #include <memory>
 #include <optional>
 
+#include "src/codegen/bailout-reason.h"
 #include "src/compiler/heap-refs.h"
 #include "src/flags/flags.h"
 #include "src/handles/handles.h"
@@ -205,8 +206,6 @@ class MaglevCompilationInfo final {
   void set_persistent_handles(
       std::unique_ptr<PersistentHandles>&& persistent_handles);
   std::unique_ptr<PersistentHandles> DetachPersistentHandles();
-  void set_canonical_handles(
-      std::unique_ptr<CanonicalHandlesMap>&& canonical_handles);
   std::unique_ptr<CanonicalHandlesMap> DetachCanonicalHandles();
 
   bool is_detached();
@@ -223,6 +222,17 @@ class MaglevCompilationInfo final {
   }
   void set_could_not_inline_all_candidates() {
     could_not_inline_all_candidates_ = true;
+  }
+
+  BailoutReason bailout_reason() const { return bailout_reason_; }
+  bool has_bailout_reason() const {
+    return bailout_reason_ != BailoutReason::kNoReason;
+  }
+  void set_bailout_reason(BailoutReason reason) {
+    DCHECK_NE(reason, BailoutReason::kNoReason);
+    if (bailout_reason_ == BailoutReason::kNoReason) {
+      bailout_reason_ = reason;
+    }
   }
 
  private:
@@ -273,6 +283,8 @@ class MaglevCompilationInfo final {
 
   // True if some inlinees were skipped due to total size constraints.
   bool could_not_inline_all_candidates_ = false;
+
+  BailoutReason bailout_reason_ = BailoutReason::kNoReason;
 
   bool is_tracing_enabled_ = false;
   bool trace_json_enabled_ = false;

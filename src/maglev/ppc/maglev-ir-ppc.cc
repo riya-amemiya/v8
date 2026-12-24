@@ -220,12 +220,9 @@ void CheckedIntPtrToInt32::SetValueLocationConstraints() {
 void CheckedIntPtrToInt32::GenerateCode(MaglevAssembler* masm,
                                         const ProcessingState& state) {
   Register input_reg = ToRegister(ValueInput());
-  Label* deopt = __ GetDeoptLabel(this, DeoptimizeReason::kNotInt32);
-
-  __ CmpS64(input_reg, Operand(std::numeric_limits<int32_t>::max()));
-  __ bgt(deopt);
-  __ CmpS64(input_reg, Operand(std::numeric_limits<int32_t>::min()));
-  __ blt(deopt);
+  // The input fits in an Int32 if it equals its sign-extended low word.
+  __ TestIfInt32(input_reg);
+  __ EmitEagerDeoptIf(ne, DeoptimizeReason::kNotInt32, this);
 }
 
 void CheckFloat64SameValue::SetValueLocationConstraints() {
@@ -284,16 +281,55 @@ void Int32Subtract::GenerateCode(MaglevAssembler* masm,
 
 void Int32Multiply::SetValueLocationConstraints() {
   UseRegister(LeftInput());
+  if (std::optional<int32_t> constant = TryGetInt32ConstantInput(kRightIndex)) {
+    if (IsInt32MultiplyByOne(*constant)) {
+      UseAny(RightInput());
+      DefineSameAsFirst(this);
+      return;
+    }
+    if (TryGetInt32MultiplyPowerOfTwoShift(*constant)) {
+      UseAny(RightInput());
+      DefineAsRegister(this);
+      return;
+    }
+    if (TryGetInt32MultiplyPlusOneShift(*constant)) {
+      UseAny(RightInput());
+      DefineAsRegister(this);
+      set_temporaries_needed(1);
+      return;
+    }
+  }
   UseRegister(RightInput());
   DefineAsRegister(this);
 }
 void Int32Multiply::GenerateCode(MaglevAssembler* masm,
                                  const ProcessingState& state) {
   Register left = ToRegister(LeftInput());
-  Register right = ToRegister(RightInput());
   Register out = ToRegister(result());
+  if (std::optional<int32_t> constant = TryGetInt32ConstantInput(kRightIndex)) {
+    if (IsInt32MultiplyByOne(*constant)) {
+      DCHECK_EQ(out, left);
+      return;
+    }
+    if (std::optional<int> shift =
+            TryGetInt32MultiplyPowerOfTwoShift(*constant)) {
+      DCHECK_GT(*shift, 0);
+      __ ShiftLeftU32(out, left, Operand(*shift));
+      __ extsw(out, out);
+      return;
+    }
+    if (std::optional<int> shift = TryGetInt32MultiplyPlusOneShift(*constant)) {
+      DCHECK_GT(*shift, 0);
+      MaglevAssembler::TemporaryRegisterScope temps(masm);
+      Register scratch = temps.AcquireScratch();
+      __ ShiftLeftU32(scratch, left, Operand(*shift));
+      __ add(out, left, scratch);
+      __ extsw(out, out);
+      return;
+    }
+  }
+  Register right = ToRegister(RightInput());
 
-  // TODO(leszeks): peephole optimise multiplication by a constant.
   __ mullw(out, left, right);
 
   // Making sure that the 32-bit output is sign-extended.
@@ -311,8 +347,12 @@ void Int32MultiplyOverflownBits::GenerateCode(MaglevAssembler* masm,
   Register left = ToRegister(LeftInput());
   Register right = ToRegister(RightInput());
   Register out = ToRegister(result());
+#ifdef DEBUG
+  std::optional<int32_t> constant = TryGetInt32ConstantInput(kRightIndex);
+  DCHECK(!constant.has_value() ||
+         !TryGetInt32MultiplyPowerOfTwoShift(*constant).has_value());
+#endif
 
-  // TODO(leszeks): peephole optimise multiplication by a constant.
   __ mulhw(out, left, right);
 
   // Making sure that the 32-bit output is sign-extended.
@@ -438,17 +478,39 @@ void Int32SubtractWithOverflow::GenerateCode(MaglevAssembler* masm,
 
 void Int32MultiplyWithOverflow::SetValueLocationConstraints() {
   UseRegister(LeftInput());
-  UseRegister(RightInput());
+  std::optional<int32_t> constant = TryGetInt32ConstantInput(kRightIndex);
+  if (constant.has_value() && TryGetInt32MultiplyPowerOfTwoShift(*constant)) {
+    UseAny(RightInput());
+  } else {
+    UseRegister(RightInput());
+  }
   DefineAsRegister(this);
   set_temporaries_needed(1);
 }
 void Int32MultiplyWithOverflow::GenerateCode(MaglevAssembler* masm,
                                              const ProcessingState& state) {
   Register left = ToRegister(LeftInput());
-  Register right = ToRegister(RightInput());
   Register out = ToRegister(result());
+  std::optional<int32_t> constant = TryGetInt32ConstantInput(kRightIndex);
 
-  // TODO(leszeks): peephole optimise multiplication by a constant.
+  if (std::optional<int> shift =
+          constant.has_value() ? TryGetInt32MultiplyPowerOfTwoShift(*constant)
+                               : std::nullopt) {
+    MaglevAssembler::TemporaryRegisterScope temps(masm);
+    Register scratch = temps.AcquireScratch();
+    DCHECK_GT(*shift, 0);
+    __ ShiftLeftU32(scratch, left, Operand(*shift));
+    __ ShiftRightS32(scratch, scratch, Operand(*shift));
+    __ CmpS32(left, scratch);
+    DCHECK_REGLIST_EMPTY(RegList{scratch} &
+                         GetGeneralRegistersUsedAsInputs(eager_deopt_info()));
+    __ EmitEagerDeoptIf(ne, DeoptimizeReason::kOverflow, this);
+    __ ShiftLeftU32(out, left, Operand(*shift));
+    __ extsw(out, out);
+    return;
+  }
+
+  Register right = ToRegister(RightInput());
 
   MaglevAssembler::TemporaryRegisterScope temps(masm);
   Register temp = temps.AcquireScratch();

@@ -18,6 +18,7 @@
 #include "src/codegen/bailout-reason.h"
 #include "src/codegen/cpu-features.h"
 #include "src/codegen/source-position.h"
+#include "src/common/scoped-modification.h"
 #include "src/compiler/feedback-source.h"
 #include "src/deoptimizer/deoptimize-reason.h"
 #include "src/maglev/maglev-basic-block.h"
@@ -96,8 +97,8 @@ inline bool IsSupported(CpuOperation op) {
       return CpuFeatures::IsSupported(LZCNT);
 #elif defined(V8_TARGET_ARCH_RISCV64) || defined(V8_TARGET_ARCH_RISCV32)
       return CpuFeatures::IsSupported(ZBB);
-#elif defined(V8_TARGET_ARCH_IA32) || defined(V8_TARGET_ARCH_PPC64) || \
-    defined(V8_TARGET_ARCH_LOONG64) || defined(V8_TARGET_ARCH_MIPS64)
+#elif defined(V8_TARGET_ARCH_IA32) || defined(V8_TARGET_ARCH_LOONG64) || \
+    defined(V8_TARGET_ARCH_MIPS64)
       return false;
 #else
 #error "V8 does not support this architecture."
@@ -831,6 +832,20 @@ class MaglevReducer {
     LazyDeoptFrameScope* parent_;
   };
 
+  // After an observable effect we cannot restart the bytecode. Dead paths
+  // may still end in Abort, and a nested eager continuation can provide a
+  // new point to resume from.
+  class V8_NODISCARD DisallowEagerDeoptScope {
+   public:
+    explicit DisallowEagerDeoptScope(MaglevReducer* reducer)
+        : disallow_(&reducer->eager_deopt_allowed_, false) {}
+    DisallowEagerDeoptScope(const DisallowEagerDeoptScope&) = delete;
+    DisallowEagerDeoptScope& operator=(const DisallowEagerDeoptScope&) = delete;
+
+   private:
+    ScopedModification<bool> disallow_;
+  };
+
   // Pushes an eager deopt continuation frame: eager deopts of nodes created
   // while the scope is live resume in the continuation instead of
   // re-executing the current bytecode.
@@ -860,6 +875,7 @@ class MaglevReducer {
     LazyDeoptFrameScope* parent_;
     // The shadowed enclosing scope, restored on destruction.
     EagerDeoptFrameScope* previous_;
+    ScopedModification<bool> allow_eager_deopt_;
   };
 
   LazyDeoptFrameScope* current_lazy_deopt_scope() const {
@@ -871,14 +887,13 @@ class MaglevReducer {
   }
 
   // Whether an eager deopt frame is available at the current position, ie,
-  // whether a reduction is allowed to emit nodes that can eager deopt. This is
-  // always the case while building the graph, but not while optimizing it: a
-  // node that only has lazy deopt info has no eager deopt frame to clone, and
+  // whether a reduction is allowed to emit nodes that can eager deopt. While
+  // optimizing, a node with only lazy info has no eager frame to clone, and
   // its lazy deopt frame cannot be used instead, since that one describes the
   // state *after* the bytecode rather than the state needed to re-execute it.
   bool CanEagerDeopt() const {
     if constexpr (ReducerBaseWithEagerDeopt<BaseT>) {
-      return base_->CanEagerDeopt();
+      return eager_deopt_allowed_ && base_->CanEagerDeopt();
     } else {
       return false;
     }
@@ -981,12 +996,12 @@ class MaglevReducer {
   std::optional<int32_t> TryGetInt32Constant(ValueNode* value);
   std::optional<uint32_t> TryGetUint32Constant(ValueNode* value);
   std::optional<intptr_t> TryGetIntPtrConstant(ValueNode* value);
-  std::optional<Float64> TryGetFloat64Constant(ValueNode* value,
-                                               NodeType assumed_input_type) {
+  std::optional<i::Float64> TryGetFloat64Constant(ValueNode* value,
+                                                  NodeType assumed_input_type) {
     return TryGetFloatConstantImpl<UseRepresentation::kFloat64>(
         value, assumed_input_type);
   }
-  std::optional<Float64> TryGetHoleyFloat64Constant(
+  std::optional<i::Float64> TryGetHoleyFloat64Constant(
       ValueNode* value, NodeType assumed_input_type) {
     return TryGetFloatConstantImpl<UseRepresentation::kHoleyFloat64>(
         value, assumed_input_type);
@@ -1547,12 +1562,12 @@ class MaglevReducer {
       base::FunctionRef<ReduceResult(ValueNode*)> heap_number_predicate);
   MaybeReduceResult TryReduceNumberPredicate(
       CallArguments& args, bool int_result,
-      base::FunctionRef<bool(Float64)> fold_constant,
+      base::FunctionRef<bool(i::Float64)> fold_constant,
       base::FunctionRef<ReduceResult(ValueNode*)> float64_predicate,
       base::FunctionRef<ReduceResult(ValueNode*)> holey_float64_predicate);
   MaybeReduceResult TryReduceGlobalNumberPredicate(
       CallArguments& args, bool finite_result,
-      base::FunctionRef<bool(Float64)> fold_constant,
+      base::FunctionRef<bool(i::Float64)> fold_constant,
       base::FunctionRef<ReduceResult(ValueNode*)> float64_predicate);
   MaybeReduceResult TryReduceBuiltin(
       Builtin builtin_id, ValueNode* context, compiler::JSFunctionRef target,
@@ -1575,10 +1590,19 @@ class MaglevReducer {
   ReduceResult BuildLoadJSArrayLength(ValueNode* js_array,
                                       NodeType length_type = NodeType::kSmi);
 
-  template <typename ReducerCb>
-  MaybeReduceResult TryWithFastArrayElements(const char* builtin_name,
-                                             CallArguments& args,
-                                             ReducerCb Reducer);
+  struct FastArrayElementsKinds {
+    std::optional<ElementsKind> tagged_kind;
+    std::optional<ElementsKind> double_kind;
+  };
+
+  MaybeReduceResult TryCheckFastArrayElements(const char* builtin_name,
+                                              CallArguments& args,
+                                              FastArrayElementsKinds* kinds);
+
+  template <typename EmitCb>
+  ReduceResult BuildWithFastArrayElements(ValueNode* receiver,
+                                          FastArrayElementsKinds kinds,
+                                          EmitCb emit);
 
   template <typename ReducerCb>
   MaybeReduceResult TryWithArrayIterationArgs(const char* builtin_name,
@@ -1811,10 +1835,10 @@ class MaglevReducer {
   Float64Constant* GetFloat64Constant(double constant) {
     return graph()->GetFloat64Constant(constant);
   }
-  Float64Constant* GetFloat64Constant(Float64 constant) {
+  Float64Constant* GetFloat64Constant(i::Float64 constant) {
     return graph()->GetFloat64Constant(constant);
   }
-  HoleyFloat64Constant* GetHoleyFloat64Constant(Float64 constant) {
+  HoleyFloat64Constant* GetHoleyFloat64Constant(i::Float64 constant) {
     return graph()->GetHoleyFloat64Constant(constant);
   }
   RootConstant* GetRootConstant(RootIndex index) {
@@ -2120,8 +2144,8 @@ class MaglevReducer {
 
  private:
   template <UseRepresentation kUseRepr>
-  std::optional<Float64> TryGetFloatConstantImpl(ValueNode* value,
-                                                 NodeType assumed_input_type);
+  std::optional<i::Float64> TryGetFloatConstantImpl(
+      ValueNode* value, NodeType assumed_input_type);
 
   template <typename NodeT, typename... Args>
   ReduceResult EmitAbruptBlockEnd(std::initializer_list<ValueNode*> inputs,
@@ -2154,6 +2178,7 @@ class MaglevReducer {
   ZoneVector<Node*> new_nodes_at_end_;
 
   bool period_added_throwing_node_ = false;
+  bool eager_deopt_allowed_ = true;
 
   LazyDeoptFrameScope* current_lazy_deopt_scope_ = nullptr;
   EagerDeoptFrameScope* current_eager_deopt_scope_ = nullptr;
@@ -2319,7 +2344,6 @@ class SubgraphBase {
 
   MaglevReducer<BaseT>* reducer() { return reducer_; }
   MaglevCompilationUnit* dummy_unit() { return dummy_unit_; }
-  InterpreterFrameState& variable_frame() { return variable_frame_; }
 
   // Default CRTP hook; the builder side overrides to also MergeDead its
   // separate interpreter-frame-state tracking. The optimizer never

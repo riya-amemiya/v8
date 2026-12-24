@@ -1596,6 +1596,7 @@ struct IsolateFieldLoadInfo {
   V(Exception, AnyUncompressedTagged, thread_local_top().exception_)           \
   V(IsOnCentralStackFlag, Uint8, thread_local_top().is_on_central_stack_flag_) \
   V(JsLimit, UintPtr, stack_guard()->jslimit(), NotLoadEliminable())           \
+  V(PromiseHookFlags, Uint32, promise_hook_flags(), NotLoadEliminable())       \
   V(RealJsLimit, UintPtr, stack_guard()->real_jslimit(), NotLoadEliminable())  \
   V_UNCHECKED(NoHeapWriteInterruptRequest, Uint8, NotLoadEliminable())
 
@@ -1626,11 +1627,13 @@ struct IsolateFieldValueType {
   static constexpr MemoryRepresentation kRep = IsolateFieldLoadInfoFor(id).rep;
   static_assert(kRep == MemoryRepresentation::UintPtr() ||
                 kRep == MemoryRepresentation::Uint8() ||
+                kRep == MemoryRepresentation::Uint32() ||
                 kRep == MemoryRepresentation::AnyUncompressedTagged());
   using type = std::conditional_t<
       kRep == MemoryRepresentation::UintPtr(), WordPtr,
-      std::conditional_t<kRep == MemoryRepresentation::Uint8(), Word32,
-                         Object>>;
+      std::conditional_t<kRep == MemoryRepresentation::Uint8() ||
+                             kRep == MemoryRepresentation::Uint32(),
+                         Word32, Object>>;
 };
 
 template <IsolateFieldId id>
@@ -2242,6 +2245,13 @@ class AssemblerOpInterface : public Next {
                          RegisterRepresentation::WordPtr(),
                          TaggedBitcastOp::Kind::kTagAndSmiBits);
   }
+
+#if V8_ENABLE_SANDBOX
+  V<Object> DecompressTagged(V<Object> input) {
+    return ReduceIfReachableDecompressTagged(input,
+                                             RegisterRepresentation::Tagged());
+  }
+#endif
 
   V<Word32> ObjectIs(V<Object> input, ObjectIsOp::Kind kind,
                      ObjectIsOp::InputAssumptions input_assumptions) {
@@ -3114,14 +3124,18 @@ class AssemblerOpInterface : public Next {
 #endif  // V8_COMPRESS_POINTERS
   }
 
-  V<Object> LoadFixedArrayElement(V<FixedArray> array, int index) {
-    return Load(array, LoadOp::Kind::TaggedBase(),
-                MemoryRepresentation::AnyTagged(),
+  V<Object> LoadFixedArrayElement(
+      V<FixedArray> array, int index,
+      MemoryRepresentation rep = MemoryRepresentation::AnyTagged()) {
+    DCHECK(rep.IsCompressibleTagged());
+    return Load(array, LoadOp::Kind::TaggedBase(), rep,
                 FixedArray::OffsetOfElementAt(index));
   }
-  V<Object> LoadFixedArrayElement(V<FixedArray> array, V<WordPtr> index) {
-    return Load(array, index, LoadOp::Kind::TaggedBase(),
-                MemoryRepresentation::AnyTagged(),
+  V<Object> LoadFixedArrayElement(
+      V<FixedArray> array, V<WordPtr> index,
+      MemoryRepresentation rep = MemoryRepresentation::AnyTagged()) {
+    DCHECK(rep.IsCompressibleTagged());
+    return Load(array, index, LoadOp::Kind::TaggedBase(), rep,
                 FixedArray::OffsetOfElementAt(0), kTaggedSizeLog2);
   }
 
@@ -3230,6 +3244,14 @@ class AssemblerOpInterface : public Next {
     Store(base, OpIndex::Invalid(), value, kind, stored_rep, write_barrier,
           offset, 0, maybe_initializing_or_transitioning,
           maybe_trusted_pointer_tag);
+  }
+
+  void StorePair(V<WordPtr> base, OpIndex first, OpIndex second,
+                 MemoryRepresentation first_rep,
+                 MemoryRepresentation second_rep, int32_t offset,
+                 bool maybe_initializing_or_transitioning) {
+    ReduceIfReachableStorePair(base, first, second, first_rep, second_rep,
+                               offset, maybe_initializing_or_transitioning);
   }
 
   template <typename T>
@@ -3369,8 +3391,11 @@ class AssemblerOpInterface : public Next {
   V<Type> LoadTaggedField(V<Object> object, int field_offset)
     requires(is_subtype_v<Type, Object>)
   {
-    return Load(object, LoadOp::Kind::TaggedBase(),
-                MemoryRepresentation::AnyTagged(), field_offset);
+    constexpr MemoryRepresentation rep =
+        is_subtype_v<Type, HeapObject> ? MemoryRepresentation::TaggedPointer()
+        : std::is_same_v<Type, Smi>    ? MemoryRepresentation::TaggedSigned()
+                                       : MemoryRepresentation::AnyTagged();
+    return Load(object, LoadOp::Kind::TaggedBase(), rep, field_offset);
   }
 
   template <typename Base>
@@ -5271,7 +5296,13 @@ class AssemblerOpInterface : public Next {
   V<root_type_t<index>> LoadRoot() {
     using RootObjectType = root_type_t<index>;
     Isolate* isolate = __ data()->isolate();
-    if (RootsTable::IsImmortalImmovable(index)) {
+    constexpr MemoryRepresentation rep =
+        is_subtype_v<RootObjectType, HeapObject>
+            ? MemoryRepresentation::UncompressedTaggedPointer()
+        : std::is_same_v<RootObjectType, Smi>
+            ? MemoryRepresentation::UncompressedTaggedSigned()
+            : MemoryRepresentation::AnyUncompressedTagged();
+    if constexpr (RootsTable::IsImmortalImmovable(index)) {
       if (isolate != nullptr) {
         Handle<Object> root = isolate->root_handle(index);
         const bool is_smi = i::IsSmi(*root);
@@ -5286,11 +5317,9 @@ class AssemblerOpInterface : public Next {
         return HeapConstantMaybeHole(i::Cast<RootObjectType>(root));
       }
       return Load(LoadRootRegister(), LoadOp::Kind::RawAligned().Immutable(),
-                  MemoryRepresentation::AnyUncompressedTagged(),
-                  IsolateData::root_slot_offset(index));
+                  rep, IsolateData::root_slot_offset(index));
     } else {
-      return Load(LoadRootRegister(), LoadOp::Kind::RawAligned(),
-                  MemoryRepresentation::AnyUncompressedTagged(),
+      return Load(LoadRootRegister(), LoadOp::Kind::RawAligned(), rep,
                   IsolateData::root_slot_offset(index));
     }
   }

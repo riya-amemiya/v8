@@ -10,6 +10,7 @@
 #include <compare>
 #include <cstdint>
 #include <cstring>
+#include <iterator>
 #include <limits>
 #include <optional>
 #include <tuple>
@@ -324,7 +325,9 @@ using Variable = SnapshotTable<OpIndex, VariableData>::Key;
   V(LoadRootRegister)                        \
   V(Load)                                    \
   IF_SANDBOX(V, LoadTrustedPointer)          \
+  IF_SANDBOX(V, DecompressTagged)            \
   V(Store)                                   \
+  V(StorePair)                               \
   V(Retain)                                  \
   V(Parameter)                               \
   V(OsrValue)                                \
@@ -486,7 +489,7 @@ inline constexpr bool MayThrow(Opcode opcode) {
 #define THROWING_OP_BOILERPLATE(...)                                         \
   static constexpr RegisterRepresentation kOutputRepsStorage[]{__VA_ARGS__}; \
   static constexpr base::Vector<const RegisterRepresentation> kOutReps =     \
-      base::VectorOf(kOutputRepsStorage, arraysize(kOutputRepsStorage));     \
+      base::VectorOf(kOutputRepsStorage, std::size(kOutputRepsStorage));     \
   base::Vector<const RegisterRepresentation> outputs_rep() const {           \
     return {};                                                               \
   }                                                                          \
@@ -520,7 +523,7 @@ class InputsRepFactory {
   constexpr static const MaybeRegisterRepresentation* ToMaybeRepPointer(
       RegisterRepresentation rep) {
     size_t index = static_cast<size_t>(rep.value()) * 2;
-    DCHECK_LT(index, arraysize(rep_map));
+    DCHECK_LT(index, std::size(rep_map));
     return &rep_map[index];
   }
 
@@ -3480,6 +3483,40 @@ struct LoadTrustedPointerOp : FixedArityOperationT<2, LoadTrustedPointerOp> {
   void PrintOptions(std::ostream& os) const;
   auto options() const { return std::tuple{kind, tag_range, offset}; }
 };
+
+// Zero-extends the lower 32 bits of `input` and adds the main pointer
+// compression cage base (`kPtrComprCageBaseRegister`). Only valid for main-cage
+// tagged values (not trusted-space or external-code-space pointers).
+// `RunDecompressionOptimization` may mutate `rep` in place to `Compressed()`
+// when no 64-bit tagged use remains (emitting a 32-bit zero-extending move).
+struct DecompressTaggedOp : FixedArityOperationT<1, DecompressTaggedOp> {
+  RegisterRepresentation rep = RegisterRepresentation::Tagged();
+
+  static constexpr OpEffects effects = OpEffects();
+
+  explicit DecompressTaggedOp(
+      V<Object> input,
+      RegisterRepresentation rep = RegisterRepresentation::Tagged())
+      : Base(input), rep(rep) {}
+
+  base::Vector<const RegisterRepresentation> outputs_rep() const {
+    return base::VectorOf(&rep, 1);
+  }
+
+  base::Vector<const MaybeRegisterRepresentation> inputs_rep(
+      ZoneVector<MaybeRegisterRepresentation>& storage) const {
+    return MaybeRepVector<MaybeRegisterRepresentation::Compressed()>();
+  }
+
+  V<Object> input() const { return Base::input<Object>(0); }
+
+  void Validate(const Graph& graph) const {
+    DCHECK_EQ(rep, any_of(RegisterRepresentation::Tagged(),
+                          RegisterRepresentation::Compressed()));
+  }
+
+  auto options() const { return std::tuple{rep}; }
+};
 #endif
 
 struct AtomicRMWOp : OperationT<AtomicRMWOp> {
@@ -3941,6 +3978,73 @@ struct StoreOp : OperationT<StoreOp> {
                       element_size_log2,
                       maybe_initializing_or_transitioning,
                       trusted_pointer_tag()};
+  }
+};
+
+// Stores {first} at {base} + {offset} and {second} directly behind it. Both
+// values have the same size, and neither store needs a write barrier.
+struct StorePairOp : FixedArityOperationT<3, StorePairOp> {
+  MemoryRepresentation first_rep;
+  MemoryRepresentation second_rep;
+  // True if either store is initializing or transitioning, see StoreOp.
+  bool maybe_initializing_or_transitioning;
+  int32_t offset;
+
+  OpEffects Effects() const {
+    OpEffects effects = OpEffects().CanWriteMemory().CanDependOnChecks();
+    if (maybe_initializing_or_transitioning) {
+      effects = effects.CanDoRawHeapAccess();
+    }
+    return effects;
+  }
+  base::Vector<const RegisterRepresentation> outputs_rep() const { return {}; }
+
+  base::Vector<const MaybeRegisterRepresentation> inputs_rep(
+      ZoneVector<MaybeRegisterRepresentation>& storage) const {
+    return InitVectorOf(storage,
+                        {RegisterRepresentation::WordPtr(),
+                         first_rep.ToRegisterRepresentationForStore(),
+                         second_rep.ToRegisterRepresentationForStore()});
+  }
+
+  V<WordPtr> base() const { return input<WordPtr>(0); }
+  OpIndex first() const { return input(1); }
+  OpIndex second() const { return input(2); }
+
+  StorePairOp(V<WordPtr> base, OpIndex first, OpIndex second,
+              MemoryRepresentation first_rep, MemoryRepresentation second_rep,
+              int32_t offset, bool maybe_initializing_or_transitioning)
+      : Base(base, first, second),
+        first_rep(first_rep),
+        second_rep(second_rep),
+        maybe_initializing_or_transitioning(
+            maybe_initializing_or_transitioning),
+        offset(offset) {}
+
+  static constexpr bool IsSupportedRepresentation(MemoryRepresentation rep) {
+    switch (rep) {
+      case MemoryRepresentation::Int32():
+      case MemoryRepresentation::Uint32():
+      case MemoryRepresentation::Int64():
+      case MemoryRepresentation::Uint64():
+      case MemoryRepresentation::AnyTagged():
+      case MemoryRepresentation::TaggedPointer():
+      case MemoryRepresentation::TaggedSigned():
+        return true;
+      default:
+        return false;
+    }
+  }
+
+  void Validate(const Graph& graph) const {
+    DCHECK(IsSupportedRepresentation(first_rep));
+    DCHECK(IsSupportedRepresentation(second_rep));
+    DCHECK_EQ(first_rep.SizeInBytes(), second_rep.SizeInBytes());
+  }
+
+  auto options() const {
+    return std::tuple{first_rep, second_rep, offset,
+                      maybe_initializing_or_transitioning};
   }
 };
 
@@ -11291,6 +11395,8 @@ inline OpEffects Operation::Effects() const {
       return Cast<LoadOp>().Effects();
     case Opcode::kStore:
       return Cast<StoreOp>().Effects();
+    case Opcode::kStorePair:
+      return Cast<StorePairOp>().Effects();
     case Opcode::kCall:
       return Cast<CallOp>().Effects();
     case Opcode::kFindOrderedHashEntry:

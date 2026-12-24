@@ -275,6 +275,8 @@ compiler::CallDescriptor* GetLoweredCallDescriptor(
 constexpr Condition GetCompareCondition(WasmOpcode opcode) {
   switch (opcode) {
     case kExprI32Eq:
+    case kExprRefEq:
+    case kExprRefIsNull:
       return kEqual;
     case kExprI32Ne:
       return kNotEqual;
@@ -1931,6 +1933,15 @@ class LiftoffCompiler {
         [this](Address counter_addr) { __ emit_inc_i32_at(counter_addr); });
   }
 
+  // Returns whether {NextInstruction} needs to be called by the decoder. In
+  // release builds without code comments, it only emits debugging info.
+  bool NeedsNextInstruction() const {
+    return DEBUG_BOOL || for_debugging_ != kNotForDebugging ||
+           v8_flags.code_comments;
+  }
+
+  // In release builds, this is only called if {NeedsNextInstruction()}
+  // returns true.
   void NextInstruction(FullDecoder* decoder, WasmOpcode opcode) {
     TraceCacheState(decoder);
     SLOW_DCHECK(__ ValidateCacheState());
@@ -2565,32 +2576,48 @@ class LiftoffCompiler {
     }
   }
 
+  struct PrepareForBranchParams {
+    uint32_t arity;
+    LiftoffAssembler::IgnoreLocals ignore_locals;
+  };
+
   // Before emitting the conditional branch, {will_freeze} will be initialized
-  // to prevent cache state changes in conditionally executed code.
-  void JumpIfFalse(FullDecoder* decoder, Label* false_dst,
-                   std::optional<FreezeCacheState>& will_freeze) {
+  // to prevent cache state changes in conditionally executed code. If
+  // {prepare} is set, PrepareForBranch is called after popping the condition
+  // operands (pinning them) and before freezing the cache state.
+  void JumpIfFalse(
+      Label* false_dst, std::optional<FreezeCacheState>& will_freeze,
+      std::optional<PrepareForBranchParams> prepare = std::nullopt) {
     DCHECK(!will_freeze.has_value());
+    auto prepare_and_freeze = [&](LiftoffRegList pinned) {
+      if (prepare.has_value()) {
+        __ PrepareForBranch(prepare->arity, pinned, prepare->ignore_locals);
+      }
+      will_freeze.emplace(asm_);
+    };
+
     Condition cond =
         test_and_reset_outstanding_op(kExprI32Eqz) ? kNotZero : kZero;
 
     if (!has_outstanding_op()) {
       // Unary comparison.
       Register value = __ PopToRegister().gp();
-      will_freeze.emplace(asm_);
+      prepare_and_freeze(LiftoffRegList{value});
       __ emit_cond_jump(cond, false_dst, kI32, value, no_reg, *will_freeze);
       return;
     }
 
-    // Binary comparison of i32 values.
+    // Binary comparison of i32 values (or references).
     cond = Negate(GetCompareCondition(outstanding_op_));
     outstanding_op_ = kNoOutstandingOp;
     VarState rhs_slot = __ cache_state()->stack_state.back();
     if (rhs_slot.is_const()) {
-      // Compare to a constant.
+      // Compare to a constant. For folded ref.is_null, kI32 intentionally
+      // compares the reference's low 32 bits against the compressed root.
       int32_t rhs_imm = rhs_slot.i32_const();
       __ cache_state()->stack_state.pop_back();
       Register lhs = __ PopToRegister().gp();
-      will_freeze.emplace(asm_);
+      prepare_and_freeze(LiftoffRegList{lhs});
       __ emit_i32_cond_jumpi(cond, false_dst, lhs, rhs_imm, *will_freeze);
       return;
     }
@@ -2602,15 +2629,15 @@ class LiftoffCompiler {
       int32_t lhs_imm = lhs_slot.i32_const();
       __ cache_state()->stack_state.pop_back();
       // Flip the condition, because {lhs} and {rhs} are swapped.
-      will_freeze.emplace(asm_);
+      prepare_and_freeze(LiftoffRegList{rhs});
       __ emit_i32_cond_jumpi(Flip(cond), false_dst, rhs, lhs_imm, *will_freeze);
       return;
     }
 
     // Compare two arbitrary values.
     Register lhs = __ PopToRegister(LiftoffRegList{rhs}).gp();
-    will_freeze.emplace(asm_);
-    __ emit_cond_jump(cond, false_dst, kI32, lhs, rhs, *will_freeze);
+    prepare_and_freeze(LiftoffRegList{lhs, rhs});
+    __ emit_cond_jump(cond, false_dst, lhs_slot.kind(), lhs, rhs, *will_freeze);
   }
 
   void If(FullDecoder* decoder, const Value& cond, Control* if_block) {
@@ -2622,7 +2649,7 @@ class LiftoffCompiler {
 
     // Test the condition on the value stack, jump to else if zero.
     std::optional<FreezeCacheState> frozen;
-    JumpIfFalse(decoder, if_block->else_state->label.get(), frozen);
+    JumpIfFalse(if_block->else_state->label.get(), frozen);
     frozen.reset();
 
     // Store the state (after popping the value) for executing the else branch.
@@ -2899,6 +2926,18 @@ class LiftoffCompiler {
     __ PushRegister(dst_kind, dst);
   }
 
+  // For one-byte comparisons, leave the operands on the stack for JumpIfFalse.
+  bool TryFoldComparisonIntoBranch(FullDecoder* decoder, WasmOpcode opcode) {
+    DCHECK(decoder->lookahead(0, opcode));
+    if (for_debugging_ ||
+        !(decoder->lookahead(1, kExprBrIf) || decoder->lookahead(1, kExprIf))) {
+      return false;
+    }
+    DCHECK(!has_outstanding_op());
+    outstanding_op_ = opcode;
+    return true;
+  }
+
   void EmitIsNull(WasmOpcode opcode, ValueType type) {
     LiftoffRegList pinned;
     LiftoffRegister ref = pinned.set(__ PopToRegister());
@@ -3012,14 +3051,7 @@ class LiftoffCompiler {
                            &ExternalReference::wasm_float64_to_uint64_sat,
                            kNoTrap)
       case kExprI32Eqz:
-        DCHECK(decoder->lookahead(0, kExprI32Eqz));
-        if ((decoder->lookahead(1, kExprBrIf) ||
-             decoder->lookahead(1, kExprIf)) &&
-            !for_debugging_) {
-          DCHECK(!has_outstanding_op());
-          outstanding_op_ = kExprI32Eqz;
-          break;
-        }
+        if (TryFoldComparisonIntoBranch(decoder, opcode)) return;
         return EmitUnOp<kI32, kI32>(&LiftoffAssembler::emit_i32_eqz);
       case kExprI64Eqz:
         return EmitUnOp<kI64, kI32>(&LiftoffAssembler::emit_i64_eqz);
@@ -3047,6 +3079,16 @@ class LiftoffCompiler {
                                       nullptr);
             });
       case kExprRefIsNull:
+#if V8_STATIC_ROOTS_BOOL
+        static_assert(COMPRESS_POINTERS_BOOL);
+        if (TryFoldComparisonIntoBranch(decoder, kExprRefIsNull)) {
+          // Keep the reference tagged and compare its low word to the root.
+          __ PushConstant(
+              kI32, static_cast<int32_t>(CompressedNullValue(value.type)));
+          return;
+        }
+        [[fallthrough]];
+#endif
       // We abuse ref.as_non_null, which isn't otherwise used in this switch, as
       // a sentinel for the negation of ref.is_null.
       case kExprRefAsNonNull:
@@ -3179,13 +3221,7 @@ class LiftoffCompiler {
 
   template <WasmOpcode opcode>
   void EmitI32CmpOp(FullDecoder* decoder) {
-    DCHECK(decoder->lookahead(0, opcode));
-    if ((decoder->lookahead(1, kExprBrIf) || decoder->lookahead(1, kExprIf)) &&
-        !for_debugging_) {
-      DCHECK(!has_outstanding_op());
-      outstanding_op_ = opcode;
-      return;
-    }
+    if (TryFoldComparisonIntoBranch(decoder, opcode)) return;
     return EmitBinOp<kI32, kI32>(BindFirst(&LiftoffAssembler::emit_i32_set_cond,
                                            GetCompareCondition(opcode)));
   }
@@ -3535,6 +3571,7 @@ class LiftoffCompiler {
           }
         });
       case kExprRefEq: {
+        if (TryFoldComparisonIntoBranch(decoder, kExprRefEq)) return;
 #if defined(V8_COMPRESS_POINTERS)
         // In pointer compression, we smi-corrupt (the upper bits of a
         // Smi are arbitrary). So, we should only compare the lower 32 bits.
@@ -3864,8 +3901,10 @@ class LiftoffCompiler {
 #endif
     VarState local_slot = __ cache_state()->stack_state[imm.index];
     // Copying an existing local preserves its kind, so {has_ref_values_} was
-    // already updated when the local was initialized.
-    int offset = __ NextSpillOffset(local_slot.kind());
+    // already updated when the local was initialized. Because {imm.index} is
+    // valid, {stack_state} is guaranteed to be non-empty.
+    int offset = LiftoffAssembler::NextSpillOffset(
+        local_slot.kind(), __ cache_state()->stack_state.back().offset());
     if (V8_LIKELY(local_slot.is_reg())) {
       __ cache_state()->inc_used(local_slot.reg());
     } else if (local_slot.is_stack()) {
@@ -4239,17 +4278,18 @@ class LiftoffCompiler {
   }
 
   void BrIf(FullDecoder* decoder, const Value& /* cond */, uint32_t depth) {
+    Label cont_false;
+
     // Avoid having sequences of branches do duplicate work.
     bool is_return = depth == decoder->control_depth() - 1;
-    __ PrepareForBranch(decoder->control_at(depth)->br_merge()->arity, {},
-                        is_return ? LiftoffAssembler::kIgnoreLocals
-                                  : LiftoffAssembler::kIncludeLocals);
-
-    Label cont_false;
+    PrepareForBranchParams prepare{
+        decoder->control_at(depth)->br_merge()->arity,
+        is_return ? LiftoffAssembler::kIgnoreLocals
+                  : LiftoffAssembler::kIncludeLocals};
 
     // Test the condition on the value stack, jump to {cont_false} if zero.
     std::optional<FreezeCacheState> frozen;
-    JumpIfFalse(decoder, &cont_false, frozen);
+    JumpIfFalse(&cont_false, frozen, prepare);
 
     BrOrRet(decoder, depth);
 
@@ -4499,55 +4539,68 @@ class LiftoffCompiler {
                         trap.frozen());
     }
 
+    // If the end offset is larger than the smallest memory, dynamically check
+    // the end offset against the actual memory size, which is not known at
+    // compile time. Otherwise, only one check is required (see below) and we
+    // can subtract the constant directly from {mem_size}.
+    const bool check_end_offset = end_offset > memory->min_memory_size;
+
     // Note that allocating the registers here before creating the trap label is
     // needed to prevent the tagged bits for the ool safe point to be
     // invalidated!
-    LiftoffRegister end_offset_reg =
-        pinned.set(__ GetUnusedRegister(kGpReg, pinned));
-    LiftoffRegister mem_size = pinned.set(__ GetUnusedRegister(kGpReg, pinned));
+    Register mem_size = pinned.set(__ GetUnusedRegister(kGpReg, pinned)).gp();
+    Register end_offset_reg =
+        check_end_offset ? pinned.set(__ GetUnusedRegister(kGpReg, pinned)).gp()
+                         : no_reg;
 
     // TODO(13957): Clamp the loaded memory size to a safe value.
     if (memory->index == 0) {
-      LOAD_INSTANCE_FIELD(mem_size.gp(), Memory0SizeOrAddress,
-                          kSystemPointerSize, pinned);
+      LOAD_INSTANCE_FIELD(mem_size, Memory0SizeOrAddress, kSystemPointerSize,
+                          pinned);
     } else {
-      LOAD_PROTECTED_PTR_INSTANCE_FIELD(mem_size.gp(), MemoryBasesAndSizes,
-                                        pinned);
+      LOAD_PROTECTED_PTR_INSTANCE_FIELD(mem_size, MemoryBasesAndSizes, pinned);
       int buffer_offset = OFFSET_OF_DATA_START(ByteArray) - kHeapObjectTag +
                           kSystemPointerSize * (memory->index * 2 + 1);
-      __ LoadFullPointer(mem_size.gp(), mem_size.gp(), buffer_offset);
+      __ LoadFullPointer(mem_size, mem_size, buffer_offset);
     }
     if (memory->is_shared) {
       // mem_size holds the address of the atomic byte_length_; dereference it.
-      __ LoadFullPointer(mem_size.gp(), mem_size.gp(), 0);
+      __ LoadFullPointer(mem_size, mem_size, 0);
     }
 
     // {for_debugging_} needs spill slots in out of line code.
     OolTrapLabel trap =
         AddOutOfLineTrap(decoder, Builtin::kThrowWasmTrapMemOutOfBounds);
 
-    __ LoadConstant(end_offset_reg, WasmValue::ForUintPtr(end_offset));
-
-    // If the end offset is larger than the smallest memory, dynamically check
-    // the end offset against the actual memory size, which is not known at
-    // compile time. Otherwise, only one check is required (see below).
-    if (end_offset > memory->min_memory_size) {
+    // Compute the effective size into {mem_size} (guaranteed >= 0 because
+    // either {end_offset <= memory->min_memory_size} or we check dynamically
+    // below).
+    if (check_end_offset) {
+      __ LoadConstant(LiftoffRegister{end_offset_reg},
+                      WasmValue::ForUintPtr(end_offset));
       __ emit_cond_jump(kUnsignedGreaterThanEqual, trap.label(), kIntPtrKind,
-                        end_offset_reg.gp(), mem_size.gp(), trap.frozen());
+                        end_offset_reg, mem_size, trap.frozen());
+      __ emit_ptrsize_sub(mem_size, mem_size, end_offset_reg);
+    } else if (end_offset != 0) {
+      DCHECK_LE(end_offset,
+                static_cast<uintptr_t>(std::numeric_limits<intptr_t>::max()));
+      if constexpr (kSystemPointerSize == 4) {
+        // Use emit_i32_subi on 32-bit targets so ARM32 can
+        // materialize 9..16-bit non-shifter offsets with movw + sub instead of
+        // movw + movt + add.
+        __ emit_i32_subi(mem_size, mem_size, static_cast<int32_t>(end_offset));
+      } else {
+        __ emit_ptrsize_addi(mem_size, mem_size,
+                             -static_cast<intptr_t>(end_offset));
+      }
     }
-
-    // Just reuse the end_offset register for computing the effective size
-    // (which is >= 0 because of the check above).
-    LiftoffRegister effective_size_reg = end_offset_reg;
-    __ emit_ptrsize_sub(effective_size_reg.gp(), mem_size.gp(),
-                        end_offset_reg.gp());
 
     if (memory->is_memory64()) {
       __ emit_cond_jump(kUnsignedGreaterThanEqual, trap.label(), kIntPtrKind,
-                        index_ptrsize, effective_size_reg.gp(), trap.frozen());
+                        index_ptrsize, mem_size, trap.frozen());
     } else {
-      __ emit_u32_index_bounds_check(index_ptrsize, effective_size_reg.gp(),
-                                     trap.label(), trap.frozen());
+      __ emit_u32_index_bounds_check(index_ptrsize, mem_size, trap.label(),
+                                     trap.frozen());
     }
     return index_ptrsize;
   }
@@ -5308,17 +5361,18 @@ class LiftoffCompiler {
   void BrOnNull(FullDecoder* decoder, const Value& ref_object, uint32_t depth,
                 bool pass_null_along_branch,
                 Value* /* result_on_fallthrough */) {
-    // Avoid having sequences of branches do duplicate work.
-    if (depth != decoder->control_depth() - 1) {
-      __ PrepareForBranch(decoder->control_at(depth)->br_merge()->arity, {},
-                          LiftoffAssembler::kIncludeLocals);
-    }
-
-    Label cont_false;
     LiftoffRegList pinned;
     LiftoffRegister ref =
         pinned.set(pass_null_along_branch ? __ PeekToRegister(0, pinned)
                                           : __ PopToRegister(pinned));
+
+    // Avoid having sequences of branches do duplicate work.
+    if (depth != decoder->control_depth() - 1) {
+      __ PrepareForBranch(decoder->control_at(depth)->br_merge()->arity, pinned,
+                          LiftoffAssembler::kIncludeLocals);
+    }
+
+    Label cont_false;
     Register null = pinned.set(__ GetUnusedRegister(kGpReg, pinned)).gp();
     LoadNullValueForCompare(null, pinned, ref_object.type);
     {
@@ -11375,6 +11429,13 @@ class LiftoffCompiler {
             : IsolateData::root_slot_offset(RootIndex::kNullValue));
   }
 
+#if V8_STATIC_ROOTS_BOOL
+  static uint32_t CompressedNullValue(ValueType type) {
+    return type.use_wasm_null() ? StaticReadOnlyRoot::kWasmNull
+                                : StaticReadOnlyRoot::kNullValue;
+  }
+#endif
+
   // Stores the null value representation in the passed register.
   // If pointer compression is active, only the compressed tagged pointer
   // will be stored. Any operations with this register therefore must
@@ -11382,10 +11443,8 @@ class LiftoffCompiler {
   void LoadNullValueForCompare(Register null, LiftoffRegList pinned,
                                ValueType type) {
 #if V8_STATIC_ROOTS_BOOL
-    uint32_t value = type.use_wasm_null() ? StaticReadOnlyRoot::kWasmNull
-                                          : StaticReadOnlyRoot::kNullValue;
     __ LoadConstant(LiftoffRegister(null),
-                    WasmValue(static_cast<uint32_t>(value)));
+                    WasmValue(CompressedNullValue(type)));
 #else
     LoadNullValue(null, type);
 #endif
@@ -12060,6 +12119,8 @@ class LiftoffCompilationContext::ArenaAssemblerBuffer final
   uint8_t* start() const override { return start_; }
 
   int size() const override { return size_; }
+
+  bool allows_writes_past_pc() const override { return true; }
 
   std::unique_ptr<AssemblerBuffer> Grow(int new_size) override {
     DCHECK_LT(size(), new_size);

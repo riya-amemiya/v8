@@ -74,7 +74,6 @@ bool IsParallelMovePresent(int instr_index, Instruction::GapPosition gap_pos,
   return found_match;
 }
 
-
 class RegisterAllocatorTest : public InstructionSequenceTest {
  public:
   void Allocate() {
@@ -770,6 +769,51 @@ TEST_F(RegisterAllocatorTest, ValidMultipleDeferredBlockSpills) {
             GetParallelMoveCount(start_of_b6, Instruction::START, sequence()));
 }
 
+TEST_F(RegisterAllocatorTest, SpillPlacerMultipleBatches) {
+  // Exceed SpillPlacer's 64-range batch size across independent diamonds, with
+  // untouched blocks before first_block_ and after last_block_ of the first
+  // batch to exercise ClearData() and its SLOW_DCHECK.
+  constexpr int kNumRanges = 66;
+  int after_def_indices[kNumRanges];
+  int call_indices[kNumRanges];
+
+  StartBlock();  // Untouched leading block before first_block_.
+  EmitNop();
+  EndBlock();
+
+  for (int i = 0; i < kNumRanges; ++i) {
+    StartBlock();
+    VReg var = EmitOI(Reg(0));
+    after_def_indices[i] = static_cast<int>(sequence()->instructions().size());
+    EndBlock(Branch(Reg(var), 1, 2));
+
+    StartBlock();
+    EndBlock(Jump(2));
+
+    StartBlock(true);
+    call_indices[i] = static_cast<int>(sequence()->instructions().size());
+    EmitCall(Slot(-1), Slot(var));
+    EndBlock();
+
+    StartBlock();
+    EmitI(Reg(var, 0));
+    EndBlock();
+  }
+
+  StartBlock();
+  Return(EmitOI(Reg(0)));
+  EndBlock();
+
+  Allocate();
+
+  for (int i : {0, 64, kNumRanges - 1}) {
+    EXPECT_EQ(0, GetParallelMoveCount(after_def_indices[i], Instruction::START,
+                                      sequence()));
+    EXPECT_TRUE(IsParallelMovePresent(call_indices[i], Instruction::START,
+                                      sequence(), Reg(0), Slot()));
+  }
+}
+
 namespace {
 
 enum class ParameterType { kFixedSlot, kSlot, kRegister, kFixedRegister };
@@ -966,6 +1010,34 @@ TEST_F(RegisterAllocatorTest, DeferredFixedConflictSplitsAtPrevGap) {
   Allocate();
 }
 
+TEST_F(RegisterAllocatorTest, DeferredFixedConflictRetiresInactiveRange) {
+  const int ret_reg = kReturnRegister0.code();
+
+  StartBlock();  // B0 (non-deferred) -> {B1, B3}
+  VReg v = EmitOI(Reg(ret_reg));
+  EndBlock(Branch(Imm(), 1, 3));
+
+  StartBlock();  // B1 (non-deferred) -> {B2, B4}: `v` is not live here.
+  EndBlock(Branch(Imm(), 1, 3));
+
+  StartBlock(true);  // B2 (deferred): first of two consecutive deferred blocks.
+  EmitNop();
+  EndBlock(Last());
+
+  StartBlock(true);  // B3 (deferred handler): blocks `ret_reg` from Gap::START.
+  current_block()->MarkHandler();
+  VReg ex = EmitOI(Reg(ret_reg));
+  EmitI(Reg(ex), Reg(v));
+  Return(Imm());
+  EndBlock(Last());
+
+  StartBlock();  // B4 (non-deferred)
+  Return(Imm());
+  EndBlock(Last());
+
+  Allocate();
+}
+
 TEST_F(RegisterAllocatorTest,
        OversubscribedUsedAtEndBlockedAtInstructionStart) {
   SetNumRegs(2, 1);
@@ -1035,6 +1107,90 @@ TEST_F(RegisterAllocatorTest, EvictInactiveRangeWithRegisterUseInCurrentHole) {
   EndBlock(Last());
 
   Allocate();
+}
+
+TEST_F(RegisterAllocatorTest, SameAsInputReusesDuplicateUsedAtStart) {
+  SetNumRegs(3, 2);
+  StartBlock();
+  auto next_index = [&] {
+    return static_cast<int>(sequence()->instructions().size());
+  };
+
+  VReg x = Define(Reg(0));
+  int add_index = next_index();
+  VReg sum = EmitOI(Same(), Reg(x), Reg(x));
+  EmitI(Reg(sum));
+
+  // USED_AT_END (UniqueReg) must stay distinct from the SameAsInput output.
+  VReg y = Define(Reg(0));
+  int uniq_index = next_index();
+  VReg uniq_out = EmitOI(Same(), Reg(y), UniqueReg(y));
+  EmitI(Reg(uniq_out));
+
+  // Multi-output SameAsInput instructions bail out.
+  VReg a = Define(Reg(0));
+  int multi_index = next_index();
+  VRegPair multi_out = EmitOOI(Same(), Reg(), Reg(a), Reg(a));
+  EmitI(Reg(multi_out.first), Reg(multi_out.second));
+
+  // Non-register-policy tied inputs bail out.
+  VReg b = Define(Reg(0));
+  int flex_index = next_index();
+  VReg flex_out = EmitOI(Same(), Use(b), Use(b));
+  EmitI(Reg(flex_out));
+
+  // Slot-policy duplicate inputs stay on input_vreg; without the guard,
+  // Allocate()'s verifier fails because input 1 reads out_vreg's spill slot
+  // before it is initialized after the instruction.
+  VReg c = Define(Reg(0));
+  int slot_index = next_index();
+  VReg slot_out = EmitOI(Same(), Reg(c), Slot(c));
+  EmitI(Reg(slot_out));
+
+  // Mismatched FP/SIMD representations bail out.
+  VReg fp_in = Define(FPReg(0, kFloat64));
+  int fp_index = next_index();
+  VReg fp_out = EmitOI(Same(), Reg(fp_in), Reg(fp_in));
+  sequence()->MarkAsRepresentation(kFloat32, fp_out.value_);
+  Return(Reg(fp_out));
+  EndBlock(Last());
+
+  Allocate();
+
+  const Instruction* add = sequence()->InstructionAt(add_index);
+  EXPECT_EQ(*add->OutputAt(0), *add->InputAt(0));
+  EXPECT_EQ(*add->OutputAt(0), *add->InputAt(1));
+  EXPECT_EQ(0, GetParallelMoveCount(add_index, Instruction::END, sequence()));
+
+  const Instruction* uniq = sequence()->InstructionAt(uniq_index);
+  EXPECT_EQ(*uniq->OutputAt(0), *uniq->InputAt(0));
+  EXPECT_NE(*uniq->OutputAt(0), *uniq->InputAt(1));
+
+  const Instruction* multi = sequence()->InstructionAt(multi_index);
+  EXPECT_EQ(*multi->OutputAt(0), *multi->InputAt(0));
+  EXPECT_NE(*multi->OutputAt(0), *multi->InputAt(1));
+
+  const Instruction* flex = sequence()->InstructionAt(flex_index);
+  EXPECT_EQ(*flex->OutputAt(0), *flex->InputAt(0));
+  EXPECT_NE(*flex->OutputAt(0), *flex->InputAt(1));
+
+  const Instruction* slot = sequence()->InstructionAt(slot_index);
+  EXPECT_EQ(*slot->OutputAt(0), *slot->InputAt(0));
+  EXPECT_TRUE(slot->InputAt(1)->IsStackSlot());
+
+  const Instruction* fp = sequence()->InstructionAt(fp_index);
+  EXPECT_EQ(*fp->OutputAt(0), *fp->InputAt(0));
+  EXPECT_FALSE(fp->OutputAt(0)->InterferesWith(*fp->InputAt(1)));
+}
+
+TEST_F(RegisterAllocatorTest, UseWithoutDefinition) {
+  StartBlock();
+  VReg undef(sequence()->NextVirtualRegister());
+  Return(Reg(undef));
+  EndBlock(Last());
+
+  ASSERT_DEATH_IF_SUPPORTED(
+      Allocate(), V8_LOGGING_LEVEL == 0 ? ".*" : "ExistsUseWithoutDefinition");
 }
 
 }  // namespace

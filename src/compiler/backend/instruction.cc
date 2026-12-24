@@ -37,8 +37,6 @@ namespace v8 {
 namespace internal {
 namespace compiler {
 
-const RegisterConfiguration* (*GetRegConfig)() = RegisterConfiguration::Default;
-
 FlagsCondition CommuteFlagsCondition(FlagsCondition condition) {
   switch (condition) {
     case kSignedLessThan:
@@ -100,8 +98,8 @@ bool InstructionOperand::InterferesWithSlow(
     MachineRepresentation other_rep = other_loc.representation();
     if (rep == other_rep) return EqualsCanonicalized(other);
     // FP register-register interference.
-    return GetRegConfig()->AreAliases(rep, loc.register_code(), other_rep,
-                                      other_loc.register_code());
+    return RegisterConfiguration::AreAliases(
+        rep, loc.register_code(), other_rep, other_loc.register_code());
   }
   if (IsAnyStackSlot() && other.IsAnyStackSlot()) {
     // Complex multi-slot operand interference:
@@ -346,6 +344,15 @@ bool ParallelMove::Equals(const ParallelMove& that) const {
     if (!(*this)[i]->Equals(*that[i])) return false;
   }
   return true;
+}
+
+size_t ParallelMove::hash_value() const {
+  base::Hasher hasher;
+  hasher.Add(size());
+  for (const MoveOperands* move : *this) {
+    hasher.Add(*move);
+  }
+  return hasher.hash();
 }
 
 void ParallelMove::Eliminate() {
@@ -644,15 +651,6 @@ InstructionBlock::InstructionBlock(Zone* zone, RpoNumber rpo_number,
       must_construct_frame_(false),
       must_deconstruct_frame_(false),
       omitted_by_jump_threading_(false) {}
-
-size_t InstructionBlock::PredecessorIndexOf(RpoNumber rpo_number) const {
-  size_t j = 0;
-  for (InstructionBlock::Predecessors::const_iterator i = predecessors_.begin();
-       i != predecessors_.end(); ++i, ++j) {
-    if (*i == rpo_number) break;
-  }
-  return j;
-}
 
 static RpoNumber GetRpo(const BasicBlock* block) {
   if (block == nullptr) return RpoNumber::Invalid();
@@ -1014,7 +1012,7 @@ static MachineRepresentation FilterRepresentation(MachineRepresentation rep) {
     case MachineRepresentation::kBit:
     case MachineRepresentation::kWord8:
     case MachineRepresentation::kWord16:
-      return InstructionSequence::DefaultRepresentation();
+      return MachineRepresentation::kWord32;
     case MachineRepresentation::kFloat16:
       return MachineRepresentation::kFloat32;
     case MachineRepresentation::kWord32:
@@ -1109,21 +1107,6 @@ void InstructionSequence::PrintBlock(int block_id) const {
   const InstructionBlock* block = InstructionBlockAt(rpo);
   CHECK(block->rpo_number() == rpo);
   StdoutStream{} << PrintableInstructionBlock{block, this} << std::endl;
-}
-
-const RegisterConfiguration*
-    InstructionSequence::registerConfigurationForTesting_ = nullptr;
-
-const RegisterConfiguration*
-InstructionSequence::RegisterConfigurationForTesting() {
-  DCHECK_NOT_NULL(registerConfigurationForTesting_);
-  return registerConfigurationForTesting_;
-}
-
-void InstructionSequence::SetRegisterConfigurationForTesting(
-    const RegisterConfiguration* regConfig) {
-  registerConfigurationForTesting_ = regConfig;
-  GetRegConfig = InstructionSequence::RegisterConfigurationForTesting;
 }
 
 namespace {

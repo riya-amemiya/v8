@@ -7039,14 +7039,18 @@ TEST_F(TurboshaftInstructionSelectorTest, Sha3Test) {
                       m.I64x2ShrU(x, m.Int32Constant(63))));
     Stream s = m.Build();
     if (CpuFeatures::IsSupported(SHA3)) {
-      ASSERT_EQ(2U, s.size());
+      ASSERT_EQ(3U, s.size());
       EXPECT_EQ(kArm64S128And, s[0]->arch_opcode());
       EXPECT_EQ(s.ToVreg(m.Parameter(0)), s.ToVreg(s[0]->InputAt(0)));
       EXPECT_EQ(s.ToVreg(m.Parameter(1)), s.ToVreg(s[0]->InputAt(1)));
-      EXPECT_EQ(kArm64Xar, s[1]->arch_opcode());
-      EXPECT_EQ(s.ToVreg(s[0]->Output()), s.ToVreg(s[1]->InputAt(0)));
-      EXPECT_EQ(s.ToInt32(s[1]->InputAt(1)), 0);
-      EXPECT_EQ(s.ToInt32(s[1]->InputAt(2)), 63);
+      EXPECT_EQ(kArm64S128Const, s[1]->arch_opcode());
+      for (size_t i = 0; i < 4; ++i) {
+        EXPECT_EQ(0, s.ToInt32(s[1]->InputAt(i)));
+      }
+      EXPECT_EQ(kArm64Xar, s[2]->arch_opcode());
+      EXPECT_EQ(s.ToVreg(s[0]->Output()), s.ToVreg(s[2]->InputAt(0)));
+      EXPECT_EQ(s.ToVreg(s[1]->Output()), s.ToVreg(s[2]->InputAt(1)));
+      EXPECT_EQ(s.ToInt32(s[2]->InputAt(2)), 63);
     } else {
       ASSERT_EQ(4U, s.size());
     }
@@ -8878,6 +8882,36 @@ TEST_F(TurboshaftInstructionSelectorTest, StoreFloat16) {
             stream.ToVreg(stream[1]->InputAt(0)));
 }
 
+TEST_F(TurboshaftInstructionSelectorTest, StorePair) {
+  const struct {
+    MemoryRepresentation rep;
+    ArchOpcode opcode;
+  } kCases[] = {
+      {MemoryRepresentation::Int32(), kArm64StrWPair},
+      {MemoryRepresentation::Int64(), kArm64StrPair},
+      {MemoryRepresentation::AnyTagged(),
+       COMPRESS_POINTERS_BOOL ? kArm64StrWPair : kArm64StrPair},
+  };
+  for (const auto& test : kCases) {
+    const MachineType type = test.rep.ToMachineType();
+    StreamBuilder m(this, MachineType::Int32(), MachineType::Pointer(), type,
+                    type);
+    m.StorePair(m.Parameter(0), m.Parameter(1), m.Parameter(2), test.rep,
+                test.rep, 16, false);
+    m.Return(m.Int32Constant(0));
+    Stream s = m.Build();
+    ASSERT_EQ(1U, s.size());
+    EXPECT_EQ(test.opcode, s[0]->arch_opcode());
+    EXPECT_EQ(kMode_MRI, s[0]->addressing_mode());
+    ASSERT_EQ(4U, s[0]->InputCount());
+    EXPECT_EQ(s.ToVreg(m.Parameter(1)), s.ToVreg(s[0]->InputAt(0)));
+    EXPECT_EQ(s.ToVreg(m.Parameter(2)), s.ToVreg(s[0]->InputAt(1)));
+    EXPECT_EQ(s.ToVreg(m.Parameter(0)), s.ToVreg(s[0]->InputAt(2)));
+    EXPECT_EQ(16, s.ToInt32(s[0]->InputAt(3)));
+    EXPECT_EQ(0U, s[0]->OutputCount());
+  }
+}
+
 // -----------------------------------------------------------------------------
 // Comparison instructions.
 
@@ -10616,6 +10650,37 @@ TEST_F(TurboshaftInstructionSelectorTest, Word32AndWithWord32Shl) {
         EXPECT_EQ(width, s.ToInt32(s[0]->InputAt(2)));
       }
     }
+  }
+}
+
+// Input:
+//   CountTrailingZeros(x)
+// Expect:
+//   CTZ(x)        (CSSC)
+//   CLZ(RBIT(x))  (otherwise)
+TEST_F(TurboshaftInstructionSelectorTest, WordCtz) {
+  for (bool is64 : {false, true}) {
+    SCOPED_TRACE(is64);
+    MachineType type = is64 ? MachineType::Uint64() : MachineType::Uint32();
+    StreamBuilder m(this, type, type);
+    ASSERT_TRUE(is64 ? SupportedOperations::word64_ctz()
+                     : SupportedOperations::word32_ctz());
+    OpIndex input = m.Parameter(0);
+    WordRepresentation rep =
+        is64 ? WordRepresentation::Word64() : WordRepresentation::Word32();
+    m.Return(m.WordCountTrailingZeros(input, rep));
+    Stream s = m.Build();
+
+    if (CpuFeatures::IsSupported(CSSC)) {
+      ASSERT_EQ(1U, s.size());
+      EXPECT_EQ(is64 ? kArm64Ctz : kArm64Ctz32, s[0]->arch_opcode());
+    } else {
+      ASSERT_EQ(2U, s.size());
+      EXPECT_EQ(is64 ? kArm64Rbit : kArm64Rbit32, s[0]->arch_opcode());
+      EXPECT_EQ(is64 ? kArm64Clz : kArm64Clz32, s[1]->arch_opcode());
+      EXPECT_EQ(s.ToVreg(s[0]->Output()), s.ToVreg(s[1]->InputAt(0)));
+    }
+    EXPECT_EQ(s.ToVreg(input), s.ToVreg(s[0]->InputAt(0)));
   }
 }
 

@@ -815,4 +815,203 @@ TEST_F(MachineOptimizationReducerTest, EqualZeroOnShiftRightOutZeros) {
   }
 }
 
+TEST_F(MachineOptimizationReducerTest, TaggedPointerLoadSmiCheckAndCompare) {
+  struct Case {
+    MemoryRepresentation mem_rep;
+    bool is_uncompressed;
+    bool should_fold;
+  };
+  constexpr Case kCases[] = {
+      {MemoryRepresentation::TaggedPointer(), false, true},
+      {MemoryRepresentation::UncompressedTaggedPointer(), true, true},
+      {MemoryRepresentation::AnyTagged(), false, false},
+      {MemoryRepresentation::AnyUncompressedTagged(), true, false},
+      {MemoryRepresentation::TaggedSigned(), false, false},
+      {MemoryRepresentation::UncompressedTaggedSigned(), true, false},
+  };
+  auto check_folded_to_zero = [](TestInstance& test, const char* name,
+                                 bool should_fold) {
+    const ConstantOp* constant = test.GetCapture(name).GetFirst<ConstantOp>();
+    if (should_fold) {
+      ASSERT_NE(constant, nullptr) << name;
+      EXPECT_EQ(constant->kind, ConstantOp::Kind::kWord32) << name;
+      EXPECT_EQ(constant->word32(), 0u) << name;
+    } else {
+      EXPECT_EQ(constant, nullptr) << name;
+    }
+  };
+  constexpr Tagged<Smi> kSmis[] = {Smi::zero(), Smi::FromInt(-1)};
+  for (const Case& c : kCases) {
+    base::SmallVector<RegisterRepresentation, 1> reps = {
+        c.is_uncompressed ? RegisterRepresentation::WordPtr()
+                          : RegisterRepresentation::Tagged()};
+    for (Tagged<Smi> smi_val : kSmis) {
+      auto test = CreateFromGraph(base::VectorOf(reps), [c, smi_val](auto& t) {
+        V<Object> loaded =
+            c.is_uncompressed
+                ? t.Asm().Load(t.template GetParameter<WordPtr>(0),
+                               LoadOp::Kind::RawAligned(), c.mem_rep, 0)
+                : t.Asm().Load(t.template GetParameter<HeapObject>(0),
+                               LoadOp::Kind::TaggedBase(), c.mem_rep, 0);
+        V<Word32> is_smi = t.Asm().IsSmi(loaded);
+        V<Smi> smi = t.Asm().SmiConstant(smi_val);
+        V<Word32> eq_smi = t.Asm().TaggedEqual(loaded, smi);
+        V<Word32> smi_eq = t.Asm().TaggedEqual(smi, loaded);
+        t.Capture(is_smi, "is_smi");
+        t.Capture(eq_smi, "eq_smi");
+        t.Capture(smi_eq, "smi_eq");
+        t.Asm().Return(t.Asm().Word32BitwiseOr(
+            is_smi, t.Asm().Word32BitwiseOr(eq_smi, smi_eq)));
+      });
+      test.Run<MachineOptimizationReducer>();
+      check_folded_to_zero(test, "is_smi", c.should_fold);
+      check_folded_to_zero(test, "eq_smi", c.should_fold);
+      check_folded_to_zero(test, "smi_eq", c.should_fold);
+    }
+  }
+
+  // Ensure both operand orders fold when both inputs are ConstantOps
+  // (HeapConstant vs. SmiConstant).
+  for (Tagged<Smi> smi_val : kSmis) {
+    auto const_test = CreateFromGraph(0, [smi_val](auto& t) {
+      V<HeapObject> heap_const = t.Asm().HeapConstant(t.factory().null_value());
+      V<Smi> smi_const = t.Asm().SmiConstant(smi_val);
+      V<Word32> heap_eq_smi = t.Asm().TaggedEqual(heap_const, smi_const);
+      V<Word32> smi_eq_heap = t.Asm().TaggedEqual(smi_const, heap_const);
+      t.Capture(heap_eq_smi, "heap_eq_smi");
+      t.Capture(smi_eq_heap, "smi_eq_heap");
+      t.Asm().Return(t.Asm().Word32BitwiseOr(heap_eq_smi, smi_eq_heap));
+    });
+    const_test.Run<MachineOptimizationReducer>();
+    check_folded_to_zero(const_test, "heap_eq_smi", true);
+    check_folded_to_zero(const_test, "smi_eq_heap", true);
+  }
+}
+
+TEST_F(MachineOptimizationReducerTest, SelectSameValues) {
+  // Select(cond, x, x) -> x for Word32.
+  {
+    const RegisterRepresentation rep32 = RegisterRepresentation::Word32();
+    base::SmallVector<RegisterRepresentation, 2> reps = {rep32, rep32};
+    auto test = CreateFromGraph(base::VectorOf(reps), [](auto& t) {
+      V<Word32> cond = t.template GetParameter<Word32>(0);
+      V<Word32> val = t.template GetParameter<Word32>(1);
+      t.Asm().Return(t.Asm().Word32Select(cond, val, val));
+    });
+    test.Run<MachineOptimizationReducer>();
+    const ReturnOp* ret =
+        test.graph().Get(test.graph().LastOperation()).TryCast<ReturnOp>();
+    ASSERT_NE(ret, nullptr);
+    ASSERT_EQ(ret->return_values().size(), 1u);
+    const ParameterOp* param =
+        test.graph().Get(ret->return_values()[0]).TryCast<ParameterOp>();
+    ASSERT_NE(param, nullptr);
+    EXPECT_EQ(param->parameter_index, 1);
+  }
+
+  // Select(cond, x, x) -> x for Float64.
+  {
+    base::SmallVector<RegisterRepresentation, 2> reps = {
+        RegisterRepresentation::Word32(), RegisterRepresentation::Float64()};
+    auto test = CreateFromGraph(base::VectorOf(reps), [](auto& t) {
+      V<Word32> cond = t.template GetParameter<Word32>(0);
+      V<Float64> val = t.template GetParameter<Float64>(1);
+      t.Asm().Return(t.Asm().Float64Select(cond, val, val));
+    });
+    test.Run<MachineOptimizationReducer>();
+    const ReturnOp* ret =
+        test.graph().Get(test.graph().LastOperation()).TryCast<ReturnOp>();
+    ASSERT_NE(ret, nullptr);
+    ASSERT_EQ(ret->return_values().size(), 1u);
+    const ParameterOp* param =
+        test.graph().Get(ret->return_values()[0]).TryCast<ParameterOp>();
+    ASSERT_NE(param, nullptr);
+    EXPECT_EQ(param->parameter_index, 1);
+  }
+
+  // Select(cond, x, y) with distinct values is preserved.
+  {
+    const RegisterRepresentation rep32 = RegisterRepresentation::Word32();
+    base::SmallVector<RegisterRepresentation, 3> reps = {rep32, rep32, rep32};
+    auto test = CreateFromGraph(base::VectorOf(reps), [](auto& t) {
+      V<Word32> cond = t.template GetParameter<Word32>(0);
+      V<Word32> vtrue = t.template GetParameter<Word32>(1);
+      V<Word32> vfalse = t.template GetParameter<Word32>(2);
+      t.Asm().Return(t.Asm().Word32Select(cond, vtrue, vfalse));
+    });
+    test.Run<MachineOptimizationReducer>();
+    const ReturnOp* ret =
+        test.graph().Get(test.graph().LastOperation()).TryCast<ReturnOp>();
+    ASSERT_NE(ret, nullptr);
+    ASSERT_EQ(ret->return_values().size(), 1u);
+    EXPECT_TRUE(test.graph().Get(ret->return_values()[0]).Is<SelectOp>());
+  }
+}
+
+#if V8_TARGET_ARCH_64_BIT
+TEST_F(MachineOptimizationReducerTest, SplitAddBaseAndIndexFoldsShiftScale) {
+  const RegisterRepresentation rep64 = RegisterRepresentation::Word64();
+  const RegisterRepresentation rep32 = RegisterRepresentation::Word32();
+
+  // Case 1: ExternalConstant + (index << 2). ReduceWordBinop canonicalizes
+  // ExternalConstant onto the RHS, and ReduceLoad should keep it as base so
+  // ReduceMemoryIndex folds the shift into element_scale = 2.
+  {
+    base::SmallVector<RegisterRepresentation, 1> reps = {rep64};
+    auto test = CreateFromGraph(base::VectorOf(reps), [](auto& t) {
+      V<Word64> index = t.template GetParameter<Word64>(0);
+      V<Word64> shifted = t.Asm().Word64ShiftLeft(index, 2);
+      V<WordPtr> base =
+          t.Asm().ExternalConstant(ExternalReference::address_of_min_int());
+      V<Word64> addr = t.Asm().Word64Add(base, shifted);
+      V<Word32> loaded = t.Asm().Load(addr, LoadOp::Kind::RawAligned(),
+                                      MemoryRepresentation::Uint32(), 8);
+      t.Capture(loaded, "loaded");
+      t.Asm().Return(loaded);
+    });
+
+    test.Run<MachineOptimizationReducer>();
+    const LoadOp* load = test.GetCapturedAs<LoadOp>("loaded");
+    ASSERT_NE(load, nullptr);
+    EXPECT_TRUE(test.graph().Get(load->base()).Is<ConstantOp>());
+    ASSERT_TRUE(load->index().valid());
+    EXPECT_TRUE(test.graph().Get(load->index().value()).Is<ParameterOp>());
+    EXPECT_EQ(load->element_size_log2, 2);
+    EXPECT_EQ(load->offset, 8);
+  }
+
+  // Case 2: (index << 2) + base_param on Store. ReduceStore should put the
+  // non-shifted base parameter in base and fold the shift into element_scale.
+  {
+    base::SmallVector<RegisterRepresentation, 3> reps = {rep64, rep64, rep32};
+    auto test = CreateFromGraph(base::VectorOf(reps), [](auto& t) {
+      V<Word64> base = t.template GetParameter<Word64>(0);
+      V<Word64> index = t.template GetParameter<Word64>(1);
+      V<Word32> val = t.template GetParameter<Word32>(2);
+      V<Word64> shifted = t.Asm().Word64ShiftLeft(index, 2);
+      V<Word64> addr = t.Asm().Word64Add(shifted, base);
+      t.Asm().Store(addr, val, StoreOp::Kind::RawAligned(),
+                    MemoryRepresentation::Uint32(),
+                    WriteBarrierKind::kNoWriteBarrier, 4);
+      t.Asm().Return(val);
+    });
+
+    test.Run<MachineOptimizationReducer>();
+    const StoreOp* store = nullptr;
+    for (OpIndex idx : test.graph().AllOperationIndices()) {
+      if (const StoreOp* s = test.graph().Get(idx).TryCast<StoreOp>()) {
+        store = s;
+        break;
+      }
+    }
+    ASSERT_NE(store, nullptr);
+    EXPECT_EQ(store->element_size_log2, 2);
+    EXPECT_EQ(store->offset, 4);
+    ASSERT_TRUE(store->index().valid());
+    EXPECT_TRUE(test.graph().Get(store->base()).Is<ParameterOp>());
+    EXPECT_TRUE(test.graph().Get(store->index().value()).Is<ParameterOp>());
+  }
+}
+#endif  // V8_TARGET_ARCH_64_BIT
+
 }  // namespace v8::internal::compiler::turboshaft

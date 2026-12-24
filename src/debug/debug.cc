@@ -34,9 +34,11 @@
 #include "src/logging/runtime-call-stats-scope.h"
 #include "src/objects/abstract-code-inl.h"
 #include "src/objects/api-callbacks-inl.h"
+#include "src/objects/backing-store.h"
 #include "src/objects/debug-objects-inl.h"
 #include "src/objects/function-kind.h"
 #include "src/objects/hash-table-inl.h"
+#include "src/objects/js-array-buffer-inl.h"
 #include "src/objects/js-generator-inl.h"
 #include "src/objects/js-promise-inl.h"
 #include "src/objects/slots.h"
@@ -61,6 +63,7 @@ class Debug::TemporaryObjectsTracker : public HeapObjectAllocationTracker {
   TemporaryObjectsTracker& operator=(const TemporaryObjectsTracker&) = delete;
 
   void AllocationEvent(Address addr, int size) override {
+    base::MutexGuard guard(&mutex_);
     if (disabled) {
       RemoveFromRegions(addr, addr + size);
       return;
@@ -91,8 +94,35 @@ class Debug::TemporaryObjectsTracker : public HeapObjectAllocationTracker {
       // with embedder fields as non temporary.
       return false;
     }
+    base::MutexGuard guard(&mutex_);
     Address addr = obj->address();
-    return HasRegionContainingObject(addr, addr + obj->Size());
+    if (!HasRegionContainingObject(addr, addr + obj->Size())) return false;
+    if (Tagged<JSTypedArray> typed_array; TryCast(*obj, &typed_array)) {
+      // A newly allocated TypedArray wrapper (e.g. via new Uint8Array(buf) or
+      // subarray()) can still alias a pre-existing backing store.
+      if (typed_array->is_on_heap()) {
+        Tagged<HeapObject> base = Cast<HeapObject>(typed_array->base_pointer());
+        Address base_addr = base.address();
+        return HasRegionContainingObject(base_addr, base_addr + base->Size());
+      }
+      Tagged<JSArrayBuffer> array_buffer;
+      if (!TryCast(typed_array->buffer(), &array_buffer)) return false;
+      if (array_buffer->is_shared().value() || array_buffer->is_external()) {
+        return false;
+      }
+      if (ArrayBufferExtension* ext = array_buffer->extension()) {
+        std::shared_ptr<BackingStore> bs = ext->backing_store();
+        if (bs && bs->is_wasm_memory()) return false;
+      }
+      // Depending on v8_array_buffer_internal_field_count, JSArrayBuffer may
+      // have embedder fields (e.g. 2 in Node.js and Bazel defaults vs. 0 in
+      // Chromium/V8 GN), so check the region directly after confirming the
+      // buffer is non-shared, non-external, and non-Wasm.
+      Address buf_addr = array_buffer.address();
+      return HasRegionContainingObject(buf_addr,
+                                       buf_addr + array_buffer->Size());
+    }
+    return true;
   }
 
   bool disabled = false;
@@ -176,7 +206,7 @@ class Debug::TemporaryObjectsTracker : public HeapObjectAllocationTracker {
   // (exclusive) address of regions. We index by end address for faster lookup.
   // Map: end address => start address
   std::map<Address, Address> regions_;
-  base::Mutex mutex_;
+  mutable base::Mutex mutex_;
 };
 
 Debug::Debug(Isolate* isolate)
@@ -3731,23 +3761,19 @@ void Debug::StartSideEffectCheckMode() {
   temporary_objects_.reset(new TemporaryObjectsTracker());
   isolate_->heap()->AddHeapObjectAllocationTracker(temporary_objects_.get());
 
-  DirectHandle<RegExpMatchInfo> current_match_info(
-      isolate_->native_context()->regexp_last_match_info(), isolate_);
-  int register_count = current_match_info->number_of_capture_registers();
-  regexp_match_info_ = indirect_handle(
-      RegExpMatchInfo::New(isolate_,
-                           JSRegExp::CaptureCountForRegisters(register_count)),
-      isolate_);
-  DCHECK_EQ(regexp_match_info_->number_of_capture_registers(),
-            current_match_info->number_of_capture_registers());
-  regexp_match_info_->set_last_subject(current_match_info->last_subject());
-  regexp_match_info_->set_last_input(current_match_info->last_input());
-  RegExpMatchInfo::CopyElements(isolate_, *regexp_match_info_, 0,
-                                *current_match_info, 0, register_count,
-                                SKIP_WRITE_BARRIER);
+  DCHECK(native_context_snapshots_.empty());
+  SnapshotNativeContext(isolate_->native_context());
 
   // Update debug infos to have correct execution mode.
   UpdateDebugInfosForExecutionMode();
+}
+
+bool Debug::FailSideEffectCheck() {
+  DCHECK(isolate_->should_check_side_effects());
+  side_effect_check_failed_ = true;
+  // Throw an uncatchable termination exception.
+  isolate_->TerminateExecution();
+  return false;
 }
 
 void Debug::StopSideEffectCheckMode() {
@@ -3769,12 +3795,42 @@ void Debug::StopSideEffectCheckMode() {
   DCHECK(temporary_objects_);
   isolate_->heap()->RemoveHeapObjectAllocationTracker(temporary_objects_.get());
   temporary_objects_.reset();
-  isolate_->native_context()->set_regexp_last_match_info(*regexp_match_info_);
-  regexp_match_info_ = Handle<RegExpMatchInfo>::null();
+  RestoreNativeContextSnapshots();
 
   // Update debug infos to have correct execution mode.
   UpdateDebugInfosForExecutionMode();
   if (!is_active_) Unload();
+}
+
+void Debug::SnapshotNativeContext(DirectHandle<NativeContext> context) {
+  for (const NativeContextSnapshot& snapshot : native_context_snapshots_) {
+    if (*snapshot.context == *context) return;
+  }
+  DirectHandle<RegExpMatchInfo> current_match_info(
+      context->regexp_last_match_info(), isolate_);
+  int register_count = current_match_info->number_of_capture_registers();
+  DirectHandle<RegExpMatchInfo> match_info_copy = RegExpMatchInfo::New(
+      isolate_, JSRegExp::CaptureCountForRegisters(register_count));
+  DCHECK_EQ(match_info_copy->number_of_capture_registers(),
+            current_match_info->number_of_capture_registers());
+  match_info_copy->set_last_subject(current_match_info->last_subject());
+  match_info_copy->set_last_input(current_match_info->last_input());
+  RegExpMatchInfo::CopyElements(isolate_, *match_info_copy, 0,
+                                *current_match_info, 0, register_count,
+                                SKIP_WRITE_BARRIER);
+  native_context_snapshots_.push_back(
+      {isolate_->global_handles()->Create(*context),
+       isolate_->global_handles()->Create(*match_info_copy)});
+}
+
+void Debug::RestoreNativeContextSnapshots() {
+  for (const NativeContextSnapshot& snapshot : native_context_snapshots_) {
+    snapshot.context->set_regexp_last_match_info(
+        *snapshot.regexp_last_match_info);
+    GlobalHandles::Destroy(snapshot.context.location());
+    GlobalHandles::Destroy(snapshot.regexp_last_match_info.location());
+  }
+  native_context_snapshots_.clear();
 }
 
 void Debug::ApplySideEffectChecks(DirectHandle<DebugInfo> debug_info) {
@@ -3823,6 +3879,17 @@ bool Debug::PerformSideEffectCheck(DirectHandle<JSFunction> function,
       debug_info->GetSideEffectState(isolate_);
   if (shared->HasBuiltinId()) {
     PrepareBuiltinForSideEffectCheck(isolate_, shared->builtin_id());
+    if (side_effect_state != DebugInfo::kHasSideEffects) {
+      DCHECK(!native_context_snapshots_.empty());
+      if (*native_context_snapshots_[0].context != function->native_context()) {
+        // Builtins may mutate per-context data on their own realm (currently
+        // only regexp_last_match_info). Snapshot the callee's native context on
+        // first entry so StopSideEffectCheckMode restores it alongside the
+        // entry context.
+        SnapshotNativeContext(
+            direct_handle(function->native_context(), isolate_));
+      }
+    }
   }
   switch (side_effect_state) {
     case DebugInfo::kHasSideEffects:
@@ -3830,10 +3897,7 @@ bool Debug::PerformSideEffectCheck(DirectHandle<JSFunction> function,
         PrintF("[debug-evaluate] Function %s failed side effect check.\n",
                function->shared()->DebugNameCStr().get());
       }
-      side_effect_check_failed_ = true;
-      // Throw an uncatchable termination exception.
-      isolate_->TerminateExecution();
-      return false;
+      return FailSideEffectCheck();
     case DebugInfo::kRequiresRuntimeChecks: {
       if (!shared->HasBytecodeArray()) {
         return PerformSideEffectCheckForObject(receiver);
@@ -3921,10 +3985,7 @@ bool Debug::PerformSideEffectCheckForAccessor(
     PrintF("' may cause side effect.\n");
   }
 
-  side_effect_check_failed_ = true;
-  // Throw an uncatchable termination exception.
-  isolate_->TerminateExecution();
-  return false;
+  return FailSideEffectCheck();
 }
 
 void Debug::IgnoreSideEffectsOnNextCallTo(
@@ -3959,10 +4020,7 @@ bool Debug::PerformSideEffectCheckForCallback(
     PrintF("[debug-evaluate] FunctionTemplateInfo may cause side effect.\n");
   }
 
-  side_effect_check_failed_ = true;
-  // Throw an uncatchable termination exception.
-  isolate_->TerminateExecution();
-  return false;
+  return FailSideEffectCheck();
 }
 
 bool Debug::PerformSideEffectCheckForInterceptor(
@@ -3978,10 +4036,7 @@ bool Debug::PerformSideEffectCheckForInterceptor(
     PrintF("[debug-evaluate] API Interceptor may cause side effect.\n");
   }
 
-  side_effect_check_failed_ = true;
-  // Throw an uncatchable termination exception.
-  isolate_->TerminateExecution();
-  return false;
+  return FailSideEffectCheck();
 }
 
 void Debug::FailSideEffectCheckForDeferredModuleEvaluation() {
@@ -3998,9 +4053,7 @@ void Debug::FailSideEffectCheckForDeferredModuleEvaluation() {
         "effect.\n");
   }
 
-  side_effect_check_failed_ = true;
-  // Throw an uncatchable termination exception.
-  isolate_->TerminateExecution();
+  FailSideEffectCheck();
 }
 
 bool Debug::PerformSideEffectCheckAtBytecode(InterpretedFrame* frame) {
@@ -4029,10 +4082,7 @@ bool Debug::PerformSideEffectCheckAtBytecode(InterpretedFrame* frame) {
     if (DebugEvaluate::IsSideEffectFreeIntrinsic(id)) {
       return true;
     }
-    side_effect_check_failed_ = true;
-    // Throw an uncatchable termination exception.
-    isolate_->TerminateExecution();
-    return false;
+    return FailSideEffectCheck();
   }
   interpreter::Register reg;
   switch (bytecode) {
@@ -4063,10 +4113,7 @@ bool Debug::PerformSideEffectCheckForObject(DirectHandle<Object> object) {
   if (v8_flags.trace_side_effect_free_debug_evaluate) {
     PrintF("[debug-evaluate] failed runtime side effect check.\n");
   }
-  side_effect_check_failed_ = true;
-  // Throw an uncatchable termination exception.
-  isolate_->TerminateExecution();
-  return false;
+  return FailSideEffectCheck();
 }
 
 void Debug::SetTemporaryObjectTrackingDisabled(bool disabled) {

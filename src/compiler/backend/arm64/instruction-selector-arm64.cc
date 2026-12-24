@@ -2,6 +2,7 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
+#include <iterator>
 #include <optional>
 
 #include "src/base/bits.h"
@@ -632,7 +633,7 @@ bool TryEmitExtendingLoad(InstructionSelector* selector, OpIndex node) {
     DCHECK(is_int32(m.immediate()));
     inputs[1] = g.TempImmediate(static_cast<int32_t>(m.immediate()));
     InstructionOperand outputs[] = {g.DefineAsRegister(node)};
-    selector->Emit(opcode, arraysize(outputs), outputs, arraysize(inputs),
+    selector->Emit(opcode, std::size(outputs), outputs, std::size(inputs),
                    inputs);
     return true;
   }
@@ -1009,8 +1010,8 @@ void VisitBinopImpl(InstructionSelector* selector, OpIndex binop_idx,
   }
   DCHECK_NE(0u, input_count);
   DCHECK((output_count != 0) || IsComparisonField::decode(properties));
-  DCHECK_GE(arraysize(inputs), input_count);
-  DCHECK_GE(arraysize(outputs), output_count);
+  DCHECK_GE(std::size(inputs), input_count);
+  DCHECK_GE(std::size(outputs), output_count);
 
   selector->EmitWithContinuation(opcode, output_count, outputs, input_count,
                                  inputs, cont);
@@ -1149,56 +1150,34 @@ bool TryEmitMultiplySub(InstructionSelector* selector, OpIndex node,
 }
 
 std::tuple<InstructionCode, ImmediateMode> GetStoreOpcodeAndImmediate(
-    MemoryRepresentation stored_rep, bool paired) {
+    MemoryRepresentation stored_rep) {
   switch (stored_rep) {
     case MemoryRepresentation::Int8():
     case MemoryRepresentation::Uint8():
-      CHECK(!paired);
       return {kArm64Strb, kLoadStoreImm8};
     case MemoryRepresentation::Int16():
     case MemoryRepresentation::Uint16():
-      CHECK(!paired);
       return {kArm64Strh, kLoadStoreImm16};
     case MemoryRepresentation::Int32():
     case MemoryRepresentation::Uint32():
-      return {paired ? kArm64StrWPair : kArm64StrW, kLoadStoreImm32};
+      return {kArm64StrW, kLoadStoreImm32};
     case MemoryRepresentation::Int64():
     case MemoryRepresentation::Uint64():
-      return {paired ? kArm64StrPair : kArm64Str, kLoadStoreImm64};
+      return {kArm64Str, kLoadStoreImm64};
     case MemoryRepresentation::Float16():
-      CHECK(!paired);
       return {kArm64StrVh, kLoadStoreImm16};
     case MemoryRepresentation::Float32():
-      CHECK(!paired);
       return {kArm64StrVs, kLoadStoreImm32};
     case MemoryRepresentation::Float64():
-      CHECK(!paired);
       return {kArm64StrVd, kLoadStoreImm64};
     case MemoryRepresentation::AnyTagged():
     case MemoryRepresentation::TaggedPointer():
     case MemoryRepresentation::TaggedSigned():
-      if (paired) {
-        // There is an inconsistency here on how we treat stores vs. paired
-        // stores. In the normal store case we have special opcodes for
-        // compressed fields and the backend decides whether to write 32 or 64
-        // bits. However, for pairs this does not make sense, since the
-        // paired values could have different representations (e.g.,
-        // compressed paired with word32). Therefore, we decide on the actual
-        // machine representation already in instruction selection.
-#ifdef V8_COMPRESS_POINTERS
-        static_assert(ElementSizeLog2Of(MachineRepresentation::kTagged) == 2);
-        return {kArm64StrWPair, kLoadStoreImm32};
-#else
-        static_assert(ElementSizeLog2Of(MachineRepresentation::kTagged) == 3);
-        return {kArm64StrPair, kLoadStoreImm64};
-#endif
-      }
       return {kArm64StrCompressTagged,
               COMPRESS_POINTERS_BOOL ? kLoadStoreImm32 : kLoadStoreImm64};
     case MemoryRepresentation::AnyUncompressedTagged():
     case MemoryRepresentation::UncompressedTaggedPointer():
     case MemoryRepresentation::UncompressedTaggedSigned():
-      CHECK(!paired);
       return {kArm64Str, kLoadStoreImm64};
     case MemoryRepresentation::ProtectedPointer():
       // We never store directly to protected pointers from generated code.
@@ -1206,10 +1185,8 @@ std::tuple<InstructionCode, ImmediateMode> GetStoreOpcodeAndImmediate(
     case MemoryRepresentation::TrustedPointer():
       return {kArm64StrTrustedPointer, kLoadStoreImm32};
     case MemoryRepresentation::SandboxedPointer():
-      CHECK(!paired);
       return {kArm64StrEncodeSandboxedPointer, kLoadStoreImm64};
     case MemoryRepresentation::Simd128():
-      CHECK(!paired);
       return {kArm64StrVq, kLoadStoreImm128};
     case MemoryRepresentation::Simd256():
       UNREACHABLE();
@@ -1466,7 +1443,7 @@ void InstructionSelector::VisitMemoryCopy(OpIndex node) {
   outputs[1] = g.DefineSameAsInputForVreg(out2, 1);
   outputs[2] = g.DefineSameAsInputForVreg(out3, 2);
 
-  Emit(kArm64Cpy, arraysize(outputs), outputs, arraysize(inputs), inputs);
+  Emit(kArm64Cpy, std::size(outputs), outputs, std::size(inputs), inputs);
 }
 
 void InstructionSelector::VisitMemoryFill(OpIndex node) {
@@ -1488,7 +1465,7 @@ void InstructionSelector::VisitMemoryFill(OpIndex node) {
   outputs[0] = g.DefineSameAsFirstForVreg(out1);
   outputs[1] = g.DefineSameAsInputForVreg(out2, 2);
 
-  Emit(kArm64Set, arraysize(outputs), outputs, arraysize(inputs), inputs);
+  Emit(kArm64Set, std::size(outputs), outputs, std::size(inputs), inputs);
 }
 #endif  // V8_ENABLE_WEBASSEMBLY
 
@@ -1596,7 +1573,18 @@ void InstructionSelector::VisitTrappingLoad(OpIndex node) { VisitLoad(node); }
 
 void InstructionSelector::VisitStorePair(OpIndex node) {
   Arm64OperandGenerator g(this);
-  UNIMPLEMENTED();
+  const StorePairOp& store = Cast<StorePairOp>(node);
+  InstructionCode opcode =
+      store.first_rep.SizeInBytes() == 4 ? kArm64StrWPair : kArm64StrPair;
+
+  InstructionOperand inputs[4];
+  size_t input_count = 0;
+  inputs[input_count++] = g.UseRegisterOrImmediateZero(store.first());
+  inputs[input_count++] = g.UseRegisterOrImmediateZero(store.second());
+  inputs[input_count++] = g.UseRegister(store.base());
+  inputs[input_count++] = g.UseImmediate(store.offset);
+  opcode |= AddressingModeField::encode(kMode_MRI);
+  Emit(opcode, 0, nullptr, input_count, inputs);
 }
 
 void InstructionSelector::VisitStore(OpIndex node) {
@@ -1678,8 +1666,7 @@ void InstructionSelector::VisitStore(OpIndex node) {
 
   InstructionCode opcode;
   ImmediateMode immediate_mode;
-  std::tie(opcode, immediate_mode) =
-      GetStoreOpcodeAndImmediate(store_rep, false);
+  std::tie(opcode, immediate_mode) = GetStoreOpcodeAndImmediate(store_rep);
 
   InstructionOperand value_operand =
       g.UseRegisterOrImmediateZero(store_view.value());
@@ -1882,7 +1869,7 @@ static void VisitCompareChain(InstructionSelector* selector, OpIndex left_node,
   inputs[input_count++] =
       g.TempImmediate(static_cast<int32_t>(cont->num_conditional_compares()));
 
-  DCHECK_GE(arraysize(inputs), input_count);
+  DCHECK_GE(std::size(inputs), input_count);
 
   selector->EmitWithContinuation(opcode, 0, nullptr, input_count, inputs, cont);
 }
@@ -2342,7 +2329,7 @@ void InstructionSelector::VisitStackPointerGreaterThan(
                                         : OperandGenerator::kRegister;
 
   InstructionOperand inputs[] = {g.UseRegisterWithMode(value, register_mode)};
-  static constexpr int input_count = arraysize(inputs);
+  static constexpr int input_count = std::size(inputs);
 
   EmitWithContinuation(opcode, output_count, outputs, input_count, inputs,
                        temp_count, temps, cont);
@@ -2655,15 +2642,25 @@ RRR_OP_T_LIST(RRR_VISITOR)
 #undef RRR_OP_T_LIST
 
 void InstructionSelector::VisitWord32Ctz(OpIndex node) {
-  DCHECK(CpuFeatures::IsSupported(CSSC));
-
-  VisitRR(this, kArm64Ctz32, node);
+  if (CpuFeatures::IsSupported(CSSC)) {
+    return VisitRR(this, kArm64Ctz32, node);
+  }
+  Arm64OperandGenerator g(this);
+  OpIndex input = Cast<WordUnaryOp>(node).input();
+  InstructionOperand reversed = g.TempRegister();
+  Emit(kArm64Rbit32, reversed, g.UseRegister(input));
+  Emit(kArm64Clz32, g.DefineAsRegister(node), reversed);
 }
 
 void InstructionSelector::VisitWord64Ctz(OpIndex node) {
-  DCHECK(CpuFeatures::IsSupported(CSSC));
-
-  VisitRR(this, kArm64Ctz, node);
+  if (CpuFeatures::IsSupported(CSSC)) {
+    return VisitRR(this, kArm64Ctz, node);
+  }
+  Arm64OperandGenerator g(this);
+  OpIndex input = Cast<WordUnaryOp>(node).input();
+  InstructionOperand reversed = g.TempRegister();
+  Emit(kArm64Rbit, reversed, g.UseRegister(input));
+  Emit(kArm64Clz, g.DefineAsRegister(node), reversed);
 }
 
 void InstructionSelector::VisitInt32Add(OpIndex node) {
@@ -3093,8 +3090,8 @@ void InstructionSelector::VisitTruncateFloat64ToFloat16RawBits(OpIndex node) {
   InstructionOperand inputs[] = {g.UseRegister(op.input())};
   InstructionOperand outputs[] = {g.DefineAsRegister(node)};
   InstructionOperand temps[] = {g.TempDoubleRegister()};
-  Emit(kArm64Float64ToFloat16RawBits, arraysize(outputs), outputs,
-       arraysize(inputs), inputs, arraysize(temps), temps);
+  Emit(kArm64Float64ToFloat16RawBits, std::size(outputs), outputs,
+       std::size(inputs), inputs, std::size(temps), temps);
 }
 
 void InstructionSelector::VisitChangeFloat16RawBitsToFloat64(OpIndex node) {
@@ -3103,8 +3100,8 @@ void InstructionSelector::VisitChangeFloat16RawBitsToFloat64(OpIndex node) {
   InstructionOperand inputs[] = {g.UseRegister(op.input())};
   InstructionOperand outputs[] = {g.DefineAsRegister(node)};
   InstructionOperand temps[] = {g.TempDoubleRegister()};
-  Emit(kArm64Float16RawBitsToFloat64, arraysize(outputs), outputs,
-       arraysize(inputs), inputs, arraysize(temps), temps);
+  Emit(kArm64Float16RawBitsToFloat64, std::size(outputs), outputs,
+       std::size(inputs), inputs, std::size(temps), temps);
 }
 
 void InstructionSelector::VisitTryTruncateFloat32ToUint64(OpIndex node) {
@@ -4144,12 +4141,12 @@ void VisitAtomicExchange(InstructionSelector* selector, OpIndex node,
   }
   if (CpuFeatures::IsSupported(LSE)) {
     InstructionOperand temps[] = {g.TempRegister()};
-    selector->Emit(code, arraysize(outputs), outputs, arraysize(inputs), inputs,
-                   arraysize(temps), temps);
+    selector->Emit(code, std::size(outputs), outputs, std::size(inputs), inputs,
+                   std::size(temps), temps);
   } else {
     InstructionOperand temps[] = {g.TempRegister(), g.TempRegister()};
-    selector->Emit(code, arraysize(outputs), outputs, arraysize(inputs), inputs,
-                   arraysize(temps), temps);
+    selector->Emit(code, std::size(outputs), outputs, std::size(inputs), inputs,
+                   std::size(temps), temps);
   }
 }
 
@@ -4179,12 +4176,12 @@ void VisitAtomicCompareExchange(InstructionSelector* selector, OpIndex node,
   }
   if (CpuFeatures::IsSupported(LSE)) {
     InstructionOperand temps[] = {g.TempRegister()};
-    selector->Emit(code, arraysize(outputs), outputs, arraysize(inputs), inputs,
-                   arraysize(temps), temps);
+    selector->Emit(code, std::size(outputs), outputs, std::size(inputs), inputs,
+                   std::size(temps), temps);
   } else {
     InstructionOperand temps[] = {g.TempRegister(), g.TempRegister()};
-    selector->Emit(code, arraysize(outputs), outputs, arraysize(inputs), inputs,
-                   arraysize(temps), temps);
+    selector->Emit(code, std::size(outputs), outputs, std::size(inputs), inputs,
+                   std::size(temps), temps);
   }
 }
 
@@ -4255,8 +4252,8 @@ void VisitAtomicLoad(InstructionSelector* selector, OpIndex node,
 
   code |=
       AddressingModeField::encode(kMode_MRR) | AtomicWidthField::encode(width);
-  selector->Emit(code, arraysize(outputs), outputs, arraysize(inputs), inputs,
-                 arraysize(temps), temps);
+  selector->Emit(code, std::size(outputs), outputs, std::size(inputs), inputs,
+                 std::size(temps), temps);
 }
 
 AtomicStoreParameters AtomicStoreParametersOf(InstructionSelector* selector,
@@ -4356,7 +4353,7 @@ void VisitAtomicStore(InstructionSelector* selector, OpIndex node,
   }
 
   code |= AddressingModeField::encode(kMode_MRR);
-  selector->Emit(code, 0, nullptr, arraysize(inputs), inputs, temp_count,
+  selector->Emit(code, 0, nullptr, std::size(inputs), inputs, temp_count,
                  temps);
 }
 
@@ -4381,13 +4378,13 @@ void VisitAtomicBinop(InstructionSelector* selector, OpIndex node,
 
   if (CpuFeatures::IsSupported(LSE)) {
     InstructionOperand temps[] = {g.TempRegister()};
-    selector->Emit(code, arraysize(outputs), outputs, arraysize(inputs), inputs,
-                   arraysize(temps), temps);
+    selector->Emit(code, std::size(outputs), outputs, std::size(inputs), inputs,
+                   std::size(temps), temps);
   } else {
     InstructionOperand temps[] = {g.TempRegister(), g.TempRegister(),
                                   g.TempRegister()};
-    selector->Emit(code, arraysize(outputs), outputs, arraysize(inputs), inputs,
-                   arraysize(temps), temps);
+    selector->Emit(code, std::size(outputs), outputs, std::size(inputs), inputs,
+                   std::size(temps), temps);
   }
 }
 
@@ -5528,8 +5525,11 @@ bool TryEmitS128Xar(InstructionSelector* selector, OpIndex node) {
     }
   }
   // If we don't find an xor, pass a zero so we perform a rotate and no xor.
+  InstructionOperand zero = g.TempSimd128Register();
+  selector->Emit(kArm64S128Const, zero, g.UseImmediate(0), g.UseImmediate(0),
+                 g.UseImmediate(0), g.UseImmediate(0));
   selector->Emit(kArm64Xar, g.DefineAsRegister(node),
-                 g.UseRegister(shl_op->input()), g.TempImmediate(0),
+                 g.UseRegister(shl_op->input()), zero,
                  g.UseImmediate(shru_const));
   return true;
 }
@@ -7740,7 +7740,7 @@ void InstructionSelector::VisitSimd128LoadPairDeinterleave(OpIndex node) {
       EmitAddBeforeLoadOrStore(this, node, &opcode),
       g.TempImmediate(0),
   };
-  Emit(opcode, arraysize(outputs), outputs, arraysize(inputs), inputs);
+  Emit(opcode, std::size(outputs), outputs, std::size(inputs), inputs);
 }
 
 #endif  // V8_ENABLE_SIMD128
@@ -7791,6 +7791,8 @@ InstructionSelector::SupportedMachineOperatorFlags() {
                MachineOperatorBuilder::kFloat64RoundTiesEven |
                MachineOperatorBuilder::kFloat16MemAccess |
                MachineOperatorBuilder::kFloat16RawBitsConversion |
+               MachineOperatorBuilder::kWord32Ctz |
+               MachineOperatorBuilder::kWord64Ctz |
                MachineOperatorBuilder::kWord32Popcnt |
                MachineOperatorBuilder::kWord64Popcnt |
                MachineOperatorBuilder::kWord32ShiftIsSafe |
@@ -7807,10 +7809,6 @@ InstructionSelector::SupportedMachineOperatorFlags() {
                MachineOperatorBuilder::kLoadStorePairs;
   if (CpuFeatures::IsSupported(FP16)) {
     flags |= MachineOperatorBuilder::kFloat16Arithmetic;
-  }
-  if (CpuFeatures::IsSupported(CSSC)) {
-    flags |=
-        MachineOperatorBuilder::kWord32Ctz | MachineOperatorBuilder::kWord64Ctz;
   }
   return flags;
 }

@@ -1193,6 +1193,11 @@ class MachineOptimizationReducer : public Next {
     if (matcher_.MatchHeapConstant(idx)) return true;
     if (matcher_.Is<AllocateOp>(idx)) return true;
     if (matcher_.Is<Opmask::kTaggedBitcastHeapObject>(idx)) return true;
+    if (const LoadOp* load = matcher_.TryCast<LoadOp>(idx)) {
+      return load->loaded_rep ==
+             any_of(MemoryRepresentation::TaggedPointer(),
+                    MemoryRepresentation::UncompressedTaggedPointer());
+    }
 
     // A Phi whose inputs are all HeapObject is itself a HeapObject.
     if (const PhiOp* phi = matcher_.TryCast<Opmask::kTaggedPhi>(idx)) {
@@ -2202,6 +2207,7 @@ class MachineOptimizationReducer : public Next {
     if (ShouldSkipOptimizationStep()) goto no_change;
 
     // Try to remove the Select.
+    if (vtrue == vfalse) return vtrue;
     if (std::optional<bool> decision = MatchBoolConstant(cond)) {
       return *decision ? vtrue : vfalse;
     }
@@ -2268,6 +2274,13 @@ class MachineOptimizationReducer : public Next {
     if (stored_rep.SizeInBytes() <= 4) {
       value = TryRemoveWord32ToWord64Conversion(value);
     }
+#if V8_ENABLE_SANDBOX
+    // Compressible tagged stores write only the lower 32 bits; unwrap strictly
+    // for compressible main-cage reps (not TrustedPointer/ProtectedPointer).
+    if (stored_rep.IsCompressibleTagged()) {
+      value = TryUnwrapDecompressTagged(value);
+    }
+#endif  // V8_ENABLE_SANDBOX
     index =
         ReduceMemoryIndex(index.value_or_invalid(), &offset, &element_scale);
     switch (stored_rep) {
@@ -2292,13 +2305,12 @@ class MachineOptimizationReducer : public Next {
         break;
     }
 
-    // If index is invalid and base is `left+right`, we use `left` as base and
-    // `right` as index.
+    // If index is invalid and base is `left+right`, split it into base and
+    // index so ReduceMemoryIndex can fold shifts into `element_scale`.
     if (!index.valid() && matcher_.Is<Opmask::kWord64Add>(base_idx)) {
       DCHECK_EQ(element_scale, 0);
       const WordBinopOp& base = matcher_.Cast<WordBinopOp>(base_idx);
-      base_idx = base.left();
-      index = base.right();
+      std::tie(base_idx, index) = SplitAddBaseAndIndex(base);
       // We go through the Store stack again, which might merge {index} into
       // {offset}, or just do other optimizations on this Store.
       __ Store(base_idx, index, value, kind, stored_rep, write_barrier, offset,
@@ -2401,13 +2413,12 @@ class MachineOptimizationReducer : public Next {
       }
     }
 
-    // If index is invalid and base is `left+right`, we use `left` as base and
-    // `right` as index.
+    // If index is invalid and base is `left+right`, split it into base and
+    // index so ReduceMemoryIndex can fold shifts into `element_scale`.
     if (!index.valid() && matcher_.Is<Opmask::kWord64Add>(base_idx)) {
       DCHECK_EQ(element_scale, 0);
       const WordBinopOp& base = matcher_.Cast<WordBinopOp>(base_idx);
-      base_idx = base.left();
-      index = base.right();
+      std::tie(base_idx, index) = SplitAddBaseAndIndex(base);
       // We go through the Load stack again, which might merge {index} into
       // {offset}, or just do other optimizations on this Load.
       return __ Load(base_idx, index, kind, loaded_rep, result_rep, offset,
@@ -2416,6 +2427,24 @@ class MachineOptimizationReducer : public Next {
 
     return Next::ReduceLoad(base_idx, index, kind, loaded_rep, result_rep,
                             offset, element_scale, gc_reordering);
+  }
+
+  std::pair<OpIndex, OpIndex> SplitAddBaseAndIndex(const WordBinopOp& add) {
+    OpIndex base = add.left();
+    OpIndex index = add.right();
+    if (const ConstantOp* index_const = matcher_.TryCast<ConstantOp>(index)) {
+      // ReduceWordBinop canonicalizes constants (including ExternalConstant)
+      // onto the RHS. Keep non-integral constants in `base` (and integral
+      // constants in `index` so ReduceMemoryIndex folds them into `offset`).
+      if (!index_const->IsIntegral()) {
+        std::swap(base, index);
+      }
+    } else if (matcher_.Is<Opmask::kWord64ShiftLeft>(base)) {
+      // Put a left-shifted operand in `index` so ReduceMemoryIndex can fold the
+      // shift into `element_scale`.
+      std::swap(base, index);
+    }
+    return {base, index};
   }
 
 #if V8_ENABLE_WEBASSEMBLY
@@ -2727,6 +2756,14 @@ class MachineOptimizationReducer : public Next {
 
   V<Word32> ReduceCompareEqual(V<Any> left, V<Any> right,
                                RegisterRepresentation rep) {
+#if V8_ENABLE_SANDBOX
+    // Tagged equality only compares the lower 32 bits under pointer
+    // compression, so main-cage decompression does not affect the result.
+    if (rep == RegisterRepresentation::Tagged()) {
+      left = TryUnwrapDecompressTagged(left);
+      right = TryUnwrapDecompressTagged(right);
+    }
+#endif  // V8_ENABLE_SANDBOX
     if (left == right && !rep.IsFloat()) {
       return __ Word32Constant(1);
     }
@@ -2774,20 +2811,21 @@ class MachineOptimizationReducer : public Next {
                     TryCompareEqualHeapConstants(left, right)) {
               return __ Word32Constant(*result);
             }
-            if ((TryMatchHeapObject(left) &&
-                 matcher_.Is<Opmask::kSmiConstant>(right)) ||
-                (TryMatchHeapObject(right) &&
-                 matcher_.Is<Opmask::kSmiConstant>(left))) {
-              // Comparing a HeapObject with a Smi always returns false.
-              return __ Word32Constant(0);
-            }
             break;
           }
           default:
             UNREACHABLE();
         }
       }
-      if (rep.IsWord()) {
+      if (rep == RegisterRepresentation::Tagged()) {
+        if ((matcher_.Is<Opmask::kSmiConstant>(right) &&
+             TryMatchHeapObject(left)) ||
+            (matcher_.Is<Opmask::kSmiConstant>(left) &&
+             TryMatchHeapObject(right))) {
+          // Comparing a HeapObject with a Smi always returns false.
+          return __ Word32Constant(0);
+        }
+      } else if (rep.IsWord()) {
         WordRepresentation rep_w{rep};
         // (x == 0) == 0  =>  x  if x is 0 or 1
         if (rep_w == WordRepresentation::Word32() &&
@@ -3148,6 +3186,18 @@ class MachineOptimizationReducer : public Next {
     }
     return value;
   }
+
+#if V8_ENABLE_SANDBOX
+  OpIndex TryUnwrapDecompressTagged(OpIndex value) {
+    if (const auto* decompress = matcher_.TryCast<DecompressTaggedOp>(value)) {
+      OpIndex input = decompress->input();
+      DCHECK_EQ(matcher_.Get(input).outputs_rep()[0],
+                RegisterRepresentation::Tagged());
+      return input;
+    }
+    return value;
+  }
+#endif  // V8_ENABLE_SANDBOX
 
   uint64_t TruncateWord(uint64_t value, WordRepresentation rep) {
     if (rep == WordRepresentation::Word32()) {

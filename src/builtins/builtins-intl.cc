@@ -10,10 +10,12 @@
 #include <iterator>
 #include <list>
 #include <memory>
+#include <optional>
 
 #include "src/builtins/builtins-utils-inl.h"
 #include "src/builtins/builtins.h"
 #include "src/date/date.h"
+#include "src/debug/debug.h"
 #include "src/logging/counters.h"
 #include "src/objects/elements.h"
 #include "src/objects/intl-objects.h"
@@ -227,6 +229,13 @@ namespace {
 DirectHandle<JSFunction> CreateBoundFunction(Isolate* isolate,
                                              DirectHandle<JSObject> object,
                                              Builtin builtin, int len) {
+  // Disable temporary object tracking when lazily allocating a bound function
+  // cached on a permanent Intl instance.
+  std::optional<DisableTemporaryObjectTracking> no_temp_tracking;
+  if (!isolate->debug()->IsTemporaryObject(object)) {
+    no_temp_tracking.emplace(isolate->debug());
+  }
+
   DirectHandle<NativeContext> native_context(
       isolate->context()->native_context(), isolate);
   DirectHandle<Context> context = isolate->factory()->NewBuiltinContext(
@@ -773,14 +782,8 @@ BUILTIN(LocaleConstructor) {
                                        Object::ToString(isolate, tag));
   }
 
-  // 10. Set options to ? CoerceOptionsToObject(options).
-  DirectHandle<JSReceiver> options_object;
-  ASSIGN_RETURN_FAILURE_ON_EXCEPTION(
-      isolate, options_object,
-      CoerceOptionsToObject(isolate, options, method_name));
-
-  RETURN_RESULT_OR_FAILURE(
-      isolate, JSLocale::New(isolate, map, locale_string, options_object));
+  RETURN_RESULT_OR_FAILURE(isolate,
+                           JSLocale::New(isolate, map, locale_string, options));
 }
 
 // https://tc39.es/ecma402/#sec-Intl.Locale.prototype.maximize

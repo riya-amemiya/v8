@@ -31,6 +31,7 @@
 #include <climits>
 #include <csignal>
 #include <format>
+#include <iterator>
 #include <map>
 #include <memory>
 #include <optional>
@@ -427,7 +428,7 @@ THREADED_TEST(ApiTest, ReceiverSignature) {
       "fun_instance", "sub_fun_instance", "direct_instance", "plain",
       "unrelated",    "inherited",        "inherited_direct"};
   unsigned bad_signature_start_offset = 3;
-  for (unsigned i = 0; i < arraysize(test_objects); i++) {
+  for (unsigned i = 0; i < std::size(test_objects); i++) {
     std::array<char, 200> source;
     v8::base::SNPrintF(source, "var test_object = %s; test_object",
                        test_objects[i]);
@@ -1509,7 +1510,7 @@ THREADED_PROFILED_TEST(ApiTest, FastReturnValues) {
   v8::Local<v8::Value> value;
   // check int32_t and uint32_t
   int32_t int_values[] = {0, 234, -723, i::Smi::kMinValue, i::Smi::kMaxValue};
-  for (size_t i = 0; i < arraysize(int_values); i++) {
+  for (size_t i = 0; i < std::size(int_values); i++) {
     for (int modifier = -1; modifier <= 1; modifier++) {
       int int_value = v8::base::AddWithWraparound(int_values[i], modifier);
       // check int32_t
@@ -1541,7 +1542,7 @@ THREADED_PROFILED_TEST(ApiTest, FastReturnValues) {
   // check oddballs
   ReturnValueOddball oddballs[] = {kNullReturnValue, kUndefinedReturnValue,
                                    kEmptyStringReturnValue};
-  for (size_t i = 0; i < arraysize(oddballs); i++) {
+  for (size_t i = 0; i < std::size(oddballs); i++) {
     fast_return_value_void = oddballs[i];
     value = TestFastReturnValues<void>();
     switch (fast_return_value_void) {
@@ -3231,7 +3232,7 @@ TEST_F(ApiTest, InternalFieldsSubclassing) {
                    kMaxNofProperties + 2,
                    kMaxNofProperties * 2,
                    kMaxNofProperties * 2};
-    for (size_t i = 0; i < arraysize(sizes); i++) {
+    for (size_t i = 0; i < std::size(sizes); i++) {
       int nof_properties = sizes[i];
       bool in_object_only = nof_properties <= kMaxNofProperties;
       std::ostringstream src;
@@ -3289,7 +3290,7 @@ THREADED_TEST(ApiTest, InternalFieldsOfRegularObjects) {
   v8::HandleScope scope(isolate);
 
   const char* sources[] = {"new Object()", "{ a: 'a property' }", "arguments"};
-  for (size_t i = 0; i < arraysize(sources); ++i) {
+  for (size_t i = 0; i < std::size(sources); ++i) {
     std::array<char, 128> source;
     v8::base::SNPrintF(source, "(function() { return %s })()", sources[i]);
     v8::Local<v8::Object> obj = CompileRun(source.data()).As<v8::Object>();
@@ -5509,6 +5510,201 @@ THREADED_TEST(ApiTest, MessagePrintCurrentStackTraceWithFiltering) {
       "normal.js:5:7");
 
   CHECK_EQ(stack_trace_string, expected);
+}
+
+THREADED_TEST(ApiTest, MessagePrintCurrentStackTraceEvalAndSourceURLFiltering) {
+  v8::Isolate* isolate = v8::Isolate::GetCurrent();
+  v8::HandleScope scope(isolate);
+  Local<ObjectTemplate> templ = ObjectTemplate::New(isolate);
+  templ->Set(isolate, "getFilteredStack",
+             v8::FunctionTemplate::New(isolate, GetCurrentFilteredStackTrace));
+  LocalContext context(nullptr, templ);
+
+  CompileRunWithOrigin("function leaf() { return getFilteredStack(); }",
+                       "normal.js");
+
+  // 1. eval, new Function, //# sourceURL= spoofing, and scriptless builtins
+  // inside filtered extension.js must all be redacted.
+  v8::ScriptOrigin ext_origin(v8_str("extension.js"), 0, 0, true);
+  Local<Value> eval_trace =
+      v8::Script::Compile(
+          context.local(),
+          v8_str("function extEval() {\n"
+                 "  return eval(\n"
+                 "      'var out; [0].forEach(function evalInExt() {' +\n"
+                 "      '  out = leaf();' +\n"
+                 "      '}); out; //# sourceURL=harmless.js');\n"
+                 "}\n"
+                 "extEval();\n"),
+          &ext_origin)
+          .ToLocalChecked()
+          ->Run(context.local())
+          .ToLocalChecked();
+  v8::String::Utf8Value eval_utf8(isolate, eval_trace);
+  CHECK_EQ(std::string(*eval_utf8),
+           "leaf (normal.js:1:26)\n"
+           "<redacted>\n"
+           "<redacted>\n"
+           "<redacted>\n"
+           "<redacted>\n"
+           "<redacted>");
+
+  Local<Value> fn_trace =
+      v8::Script::Compile(context.local(),
+                          v8_str("function extNewFunction() {\n"
+                                 "  return new Function('return leaf();')();\n"
+                                 "}\n"
+                                 "extNewFunction();\n"
+                                 "//# sourceURL=spoofed.js\n"),
+                          &ext_origin)
+          .ToLocalChecked()
+          ->Run(context.local())
+          .ToLocalChecked();
+  v8::String::Utf8Value fn_utf8(isolate, fn_trace);
+  CHECK_EQ(std::string(*fn_utf8),
+           "leaf (normal.js:1:26)\n"
+           "<redacted>\n"
+           "<redacted>\n"
+           "<redacted>");
+
+  // Nested eval -> new Function chain must walk all the way back to
+  // extension.js so every frame inside it is redacted.
+  Local<Value> nested_eval_trace =
+      v8::Script::Compile(
+          context.local(),
+          v8_str("function extNestedEval() {\n"
+                 "  return eval(\n"
+                 "      'new Function(\"return leaf();\\\\n' +\n"
+                 "      '//# sourceURL=inner.js\")()\\n' +\n"
+                 "      '//# sourceURL=middle.js');\n"
+                 "}\n"
+                 "extNestedEval();\n"),
+          &ext_origin)
+          .ToLocalChecked()
+          ->Run(context.local())
+          .ToLocalChecked();
+  v8::String::Utf8Value nested_eval_utf8(isolate, nested_eval_trace);
+  CHECK_EQ(std::string(*nested_eval_utf8),
+           "leaf (normal.js:1:26)\n"
+           "<redacted>\n"
+           "<redacted>\n"
+           "<redacted>\n"
+           "<redacted>");
+
+  // 2. Empty script name with //# sourceURL=extension.js must still fall back
+  // to sourceURL so it gets redacted.
+  v8::ScriptOrigin empty_name_origin(v8_str(""), 0, 0, true);
+  Local<Value> empty_name_trace =
+      v8::Script::Compile(context.local(),
+                          v8_str("function fromSourceUrl() { return leaf(); }\n"
+                                 "fromSourceUrl();\n"
+                                 "//# sourceURL=extension.js\n"),
+                          &empty_name_origin)
+          .ToLocalChecked()
+          ->Run(context.local())
+          .ToLocalChecked();
+  v8::String::Utf8Value empty_name_utf8(isolate, empty_name_trace);
+  CHECK_EQ(std::string(*empty_name_utf8),
+           "leaf (normal.js:1:26)\n"
+           "<redacted>\n"
+           "<redacted>");
+
+  // 3. Unnamed outer script running eval with //# sourceURL=extension.js must
+  // still redact the eval frames instead of overwriting with the empty outer
+  // script name.
+  Local<Value> unnamed_outer_eval_trace =
+      v8::Script::Compile(
+          context.local(),
+          v8_str("eval('function evalInUnnamed() { return leaf(); }\\n' +\n"
+                 "     'evalInUnnamed();\\n' +\n"
+                 "     '//# sourceURL=extension.js');\n"),
+          &empty_name_origin)
+          .ToLocalChecked()
+          ->Run(context.local())
+          .ToLocalChecked();
+  v8::String::Utf8Value unnamed_outer_eval_utf8(isolate,
+                                                unnamed_outer_eval_trace);
+  CHECK_EQ(std::string(*unnamed_outer_eval_utf8),
+           "leaf (normal.js:1:26)\n"
+           "<redacted>\n"
+           "<redacted>\n"
+           "<anonymous>:1:1");
+
+  // 4. Opaque non-shared script with empty name must not expose //# sourceURL=
+  // to the filter callback (so //# sourceURL=extension.js is suppressed and
+  // does not trigger extension.js redaction).
+  v8::ScriptOrigin opaque_empty_origin(
+      v8_str(""), 0, 0, /*resource_is_shared_cross_origin=*/false, -1,
+      Local<Value>(), /*resource_is_opaque=*/true);
+  Local<Value> opaque_source_url_trace =
+      v8::Script::Compile(
+          context.local(),
+          v8_str("function opaqueSourceUrl() { return leaf(); }\n"
+                 "opaqueSourceUrl();\n"
+                 "//# sourceURL=extension.js\n"),
+          &opaque_empty_origin)
+          .ToLocalChecked()
+          ->Run(context.local())
+          .ToLocalChecked();
+  v8::String::Utf8Value opaque_source_url_utf8(isolate,
+                                               opaque_source_url_trace);
+  CHECK_EQ(std::string(*opaque_source_url_utf8),
+           "leaf (normal.js:1:26)\n"
+           "opaqueSourceUrl (<anonymous>:1:37)\n"
+           "<anonymous>:2:1");
+}
+
+THREADED_TEST(ApiTest, MessagePrintCurrentStackTraceWithAsyncBuiltinFrame) {
+  v8::Isolate* isolate = v8::Isolate::GetCurrent();
+  v8::HandleScope scope(isolate);
+  Local<ObjectTemplate> templ = ObjectTemplate::New(isolate);
+  templ->Set(
+      isolate, "getCurrentStackTrace",
+      v8::FunctionTemplate::New(isolate, GetCurrentStackTraceWithOriginFilter));
+  LocalContext context(nullptr, templ);
+
+  v8::ScriptOrigin unshared_origin(v8_str("unshared.js"));
+  v8::Script::Compile(
+      context.local(),
+      v8_str("var stack;\n"
+             "class SecretReceiver {\n"
+             "  constructor() {\n"
+             "    this.length = 1;\n"
+             "    this[0] = 42;\n"
+             "    this.secretProp = Array.prototype.forEach;\n"
+             "  }\n"
+             "}\n"
+             "const secretObj = new SecretReceiver();\n"
+             "function secretCb() {\n"
+             "  stack = getCurrentStackTrace();\n"
+             "}\n"
+             "function unsharedAsync() {\n"
+             "  return Promise.resolve().then(\n"
+             "      Array.prototype.forEach.bind(secretObj, secretCb));\n"
+             "}\n"),
+      &unshared_origin)
+      .ToLocalChecked()
+      ->Run(context.local())
+      .ToLocalChecked();
+
+  v8::ScriptOrigin shared_origin(v8_str("shared.js"), 0, 0, true);
+  v8::Script::Compile(context.local(),
+                      v8_str("async function caller() {\n"
+                             "  await unsharedAsync();\n"
+                             "}\n"
+                             "caller();\n"),
+                      &shared_origin)
+      .ToLocalChecked()
+      ->Run(context.local())
+      .ToLocalChecked();
+  isolate->PerformMicrotaskCheckpoint();
+
+  Local<Value> result =
+      context->Global()->Get(context.local(), v8_str("stack")).ToLocalChecked();
+  CHECK(result->IsString());
+  v8::String::Utf8Value stack(isolate, result);
+  CHECK_EQ(std::string(*stack),
+           "<redacted>\n<redacted>\nasync caller (shared.js:2:3)");
 }
 
 THREADED_TEST(ApiTest, GetSetProperty) {
@@ -9216,7 +9412,7 @@ THREADED_TEST(ApiTest, OverlongSequencesAndSurrogates) {
       {0x58, 0xFFFD, 0xFFFD, 0x59},
       {0x58, 0xFFFD, 0xFFFD, 0xFFFD, 0x59},
   };
-  CHECK_EQ(unicode_expected.size(), arraysize(cases));
+  CHECK_EQ(unicode_expected.size(), std::size(cases));
   TestUtf8DecodingAgainstReference(context.isolate(), cases, unicode_expected);
 }
 
@@ -16202,7 +16398,7 @@ TEST_F(ApiTest, ErrorLevelWarning) {
   error_level_message_count = 0;
   isolate->AddMessageListenerWithErrorLevel(ErrorLevelListener,
                                             v8::Isolate::kMessageAll);
-  for (size_t i = 0; i < arraysize(levels); i++) {
+  for (size_t i = 0; i < std::size(levels); i++) {
     i::MessageLocation location(script, 0, 0);
     i::DirectHandle<i::String> msg(
         i_isolate->factory()->InternalizeString("test"));
@@ -16214,7 +16410,7 @@ TEST_F(ApiTest, ErrorLevelWarning) {
     i::MessageHandler::ReportMessage(i_isolate, &location, message);
   }
   isolate->RemoveMessageListeners(ErrorLevelListener);
-  DCHECK_EQ(arraysize(levels), error_level_message_count);
+  DCHECK_EQ(std::size(levels), error_level_message_count);
 }
 
 v8::PromiseRejectEvent reject_event = v8::kPromiseRejectWithNoHandler;
@@ -18916,7 +19112,7 @@ TEST_F(ApiTest, ContainsOnlyOneByte) {
           .ToLocalChecked();
   USE(two_byte);
   USE(cons_strings);
-  for (size_t i = 0; i < arraysize(cons_strings); i++) {
+  for (size_t i = 0; i < std::size(cons_strings); i++) {
     // Base assumptions.
     string = cons_strings[i];
     CHECK(string->IsOneByte() && string->ContainsOnlyOneByte());
@@ -22352,6 +22548,219 @@ TEST_F(ApiTest, RequestInterruptTestWithCppIterator) {
   RequestInterruptTestWithCppIterator().RunTest();
 }
 
+// Test that TerminateExecution and RequestInterrupt are processed in the C++
+// IterableForEach slow-path loop (e.g. Math.sumPrecise) when the iterator's
+// .next() method is a C++ builtin or API callback that never runs JS bytecode.
+TEST_F(ApiTest, TerminateExecutionInIterableForEach) {
+  v8::Isolate* isolate = v8_isolate();
+  v8::HandleScope scope(isolate);
+  LocalContext env;
+  Local<Context> context = env.local();
+
+  Local<Object> math =
+      env->Global()->Get(context, v8_str("Math")).ToLocalChecked().As<Object>();
+  Local<Function> sum_precise =
+      math->Get(context, v8_str("sumPrecise")).ToLocalChecked().As<Function>();
+
+  // Case 1: Pure C++ JS builtin .next() (Object.freeze.bind(null, iter)) with
+  // TerminateExecution() requested mid-loop. A native data property getter for
+  // .done bounds the loop to kMaxIterations so the test fails fast instead of
+  // hanging when IterableForEach ignores the termination request.
+  {
+    constexpr int kMaxIterations = 10000;
+    struct State {
+      int calls = 0;
+      int max_iterations = kMaxIterations;
+    } state;
+
+    auto done_getter = [](Local<Name>,
+                          const v8::PropertyCallbackInfo<v8::Value>& info) {
+      State* st = reinterpret_cast<State*>(
+          info.Data().As<v8::External>()->Value(kTestPtrTag));
+      v8::Isolate* iso = info.GetIsolate();
+      ++st->calls;
+      if (st->calls == 1) {
+        iso->TerminateExecution();
+      }
+      info.GetReturnValue().Set(st->calls >= st->max_iterations);
+    };
+
+    Local<v8::ObjectTemplate> tmpl = v8::ObjectTemplate::New(isolate);
+    tmpl->SetNativeDataProperty(
+        v8_str("done"), done_getter, nullptr,
+        v8::External::New(isolate, &state, kTestPtrTag));
+    Local<Object> iter = tmpl->NewInstance(context).ToLocalChecked();
+    iter->Set(context, v8_str("value"), v8::Integer::New(isolate, 1))
+        .FromJust();
+    CHECK(env->Global()->Set(context, v8_str("iter1"), iter).FromJust());
+    CompileRun(
+        "iter1[Symbol.iterator] = Object.freeze.bind(null, iter1);"
+        "iter1.next = Object.freeze.bind(null, iter1);");
+
+    v8::TryCatch try_catch(isolate);
+    Local<Value> args[] = {iter};
+    MaybeLocal<Value> result = sum_precise->Call(context, math, 1, args);
+    EXPECT_LT(state.calls, kMaxIterations);
+    EXPECT_TRUE(result.IsEmpty());
+    EXPECT_TRUE(try_catch.HasTerminated());
+    isolate->CancelTerminateExecution();
+  }
+
+  // Case 2: C++ API .next() callback that requests TerminateExecution()
+  // mid-loop (after IterableForEach has already started iterating).
+  {
+    constexpr int kMaxIterations = 10000;
+    struct State {
+      int calls = 0;
+      int max_iterations = kMaxIterations;
+    } state;
+
+    auto next_callback = [](const v8::FunctionCallbackInfo<v8::Value>& info) {
+      State* st = reinterpret_cast<State*>(
+          info.Data().As<v8::External>()->Value(kTestPtrTag));
+      v8::Isolate* iso = info.GetIsolate();
+      Local<Context> ctx = iso->GetCurrentContext();
+      ++st->calls;
+      if (st->calls == 1) {
+        iso->TerminateExecution();
+      }
+      bool done = st->calls >= st->max_iterations;
+      Local<Object> res = Object::New(iso);
+      res->Set(ctx, v8_str("value"), v8::Integer::New(iso, 1)).FromJust();
+      res->Set(ctx, v8_str("done"), v8::Boolean::New(iso, done)).FromJust();
+      info.GetReturnValue().Set(res);
+    };
+
+    Local<Object> iter = Object::New(isolate);
+    Local<Function> next_fn =
+        Function::New(context, next_callback,
+                      v8::External::New(isolate, &state, kTestPtrTag))
+            .ToLocalChecked();
+    iter->Set(context, v8_str("next"), next_fn).FromJust();
+    CHECK(env->Global()->Set(context, v8_str("iter2"), iter).FromJust());
+    CompileRun("iter2[Symbol.iterator] = () => iter2;");
+
+    v8::TryCatch try_catch(isolate);
+    Local<Value> result = CompileRun("Math.sumPrecise(iter2);");
+    EXPECT_LT(state.calls, kMaxIterations);
+    EXPECT_TRUE(result.IsEmpty());
+    EXPECT_TRUE(try_catch.HasTerminated());
+    isolate->CancelTerminateExecution();
+  }
+
+  // Case 3: C++ API .next() callback that requests a regular API interrupt
+  // via RequestInterrupt() mid-loop.
+  {
+    constexpr int kMaxIterations = 10000;
+    struct State {
+      int calls = 0;
+      int max_iterations = kMaxIterations;
+      bool interrupted = false;
+    } state;
+
+    auto next_callback = [](const v8::FunctionCallbackInfo<v8::Value>& info) {
+      State* st = reinterpret_cast<State*>(
+          info.Data().As<v8::External>()->Value(kTestPtrTag));
+      v8::Isolate* iso = info.GetIsolate();
+      Local<Context> ctx = iso->GetCurrentContext();
+      ++st->calls;
+      if (st->calls == 1) {
+        iso->RequestInterrupt(
+            [](v8::Isolate*, void* data) {
+              static_cast<State*>(data)->interrupted = true;
+            },
+            st);
+      }
+      bool done = st->interrupted || st->calls >= st->max_iterations;
+      Local<Object> res = Object::New(iso);
+      res->Set(ctx, v8_str("value"), v8::Integer::New(iso, 1)).FromJust();
+      res->Set(ctx, v8_str("done"), v8::Boolean::New(iso, done)).FromJust();
+      info.GetReturnValue().Set(res);
+    };
+
+    Local<Object> iter = Object::New(isolate);
+    Local<Function> next_fn =
+        Function::New(context, next_callback,
+                      v8::External::New(isolate, &state, kTestPtrTag))
+            .ToLocalChecked();
+    iter->Set(context, v8_str("next"), next_fn).FromJust();
+    CHECK(env->Global()->Set(context, v8_str("iter3"), iter).FromJust());
+    CompileRun("iter3[Symbol.iterator] = () => iter3;");
+
+    Local<Value> result = CompileRun("Math.sumPrecise(iter3);");
+    EXPECT_FALSE(result.IsEmpty());
+    EXPECT_TRUE(state.interrupted);
+    EXPECT_LT(state.calls, kMaxIterations);
+    // Drain any unprocessed interrupt before |state| goes out of scope.
+    CompileRun("(() => {})();");
+  }
+
+  // Case 4: C++ API .next() callback when C++ stack overflow has already been
+  // reached (InterruptRequested() && HasOverflowed()) throws RangeError instead
+  // of spinning on HandleInterrupts().
+  {
+    constexpr int kMaxIterations = 10000;
+    struct State {
+      int calls = 0;
+      int max_iterations = kMaxIterations;
+      uintptr_t outer_sp = 0;
+    } state;
+
+    auto next_callback = [](const v8::FunctionCallbackInfo<v8::Value>& info) {
+      State* st = reinterpret_cast<State*>(
+          info.Data().As<v8::External>()->Value(kTestPtrTag));
+      v8::Isolate* iso = info.GetIsolate();
+      Local<Context> ctx = iso->GetCurrentContext();
+      ++st->calls;
+      bool done = st->calls >= st->max_iterations;
+      Local<Object> res = Object::New(iso);
+      res->Set(ctx, v8_str("value"), v8::Integer::New(iso, 1)).FromJust();
+      res->Set(ctx, v8_str("done"), v8::Boolean::New(iso, done)).FromJust();
+      info.GetReturnValue().Set(res);
+
+      // Step real_climit upward from inner_sp toward outer_sp in 1 KB
+      // increments so IteratorStep catches HasOverflowed() before any
+      // configuration exceeds Isolate::StackOverflow()'s kStackOverflowSlack.
+      const uintptr_t inner_sp = i::GetCurrentStackPosition();
+      const uintptr_t limit =
+          st->outer_sp > inner_sp
+              ? inner_sp + std::min<uintptr_t>(
+                               static_cast<uintptr_t>(st->calls) * i::KB,
+                               st->outer_sp - inner_sp)
+              : st->outer_sp;
+      reinterpret_cast<i::Isolate*>(iso)->stack_guard()->SetStackLimit(limit);
+    };
+
+    Local<Object> iter = Object::New(isolate);
+    Local<Function> next_fn =
+        Function::New(context, next_callback,
+                      v8::External::New(isolate, &state, kTestPtrTag))
+            .ToLocalChecked();
+    iter->Set(context, v8_str("next"), next_fn).FromJust();
+    Local<Function> iter_fn =
+        Function::New(context,
+                      [](const v8::FunctionCallbackInfo<v8::Value>& info) {
+                        info.GetReturnValue().Set(info.This());
+                      })
+            .ToLocalChecked();
+    iter->Set(context, v8::Symbol::GetIterator(isolate), iter_fn).FromJust();
+
+    const uintptr_t original_limit = i_isolate()->stack_guard()->real_climit();
+    state.outer_sp = i::GetCurrentStackPosition();
+
+    v8::TryCatch try_catch(isolate);
+    Local<Value> args[] = {iter};
+    MaybeLocal<Value> result = sum_precise->Call(context, math, 1, args);
+    i_isolate()->stack_guard()->SetStackLimit(original_limit);
+    EXPECT_TRUE(result.IsEmpty());
+    EXPECT_TRUE(try_catch.HasCaught());
+    EXPECT_FALSE(try_catch.HasTerminated());
+    EXPECT_STREQ("RangeError: Maximum call stack size exceeded",
+                 *v8::String::Utf8Value(isolate, try_catch.Exception()));
+    EXPECT_LT(state.calls, kMaxIterations);
+  }
+}
+
 class RequestMultipleInterrupts : public RequestInterruptTestBase {
  public:
   RequestMultipleInterrupts() : i_thread(this), counter_(0) {}
@@ -22705,11 +23114,11 @@ THREADED_TEST(ApiTest, ObjectNew) {
     Local<v8::Name> names[3] = {v8_str("a"), v8_str("b"), v8_str("c")};
     Local<v8::Value> values[3] = {v8_num(1), v8_num(2), v8_num(3)};
     Local<v8::Object> obj = v8::Object::New(isolate, v8::Null(isolate), names,
-                                            values, arraysize(values));
+                                            values, std::size(values));
     Verify(isolate, obj);
     Local<Array> keys = obj->GetOwnPropertyNames(env.local()).ToLocalChecked();
-    CHECK_EQ(arraysize(names), keys->Length());
-    for (uint32_t i = 0; i < arraysize(names); ++i) {
+    CHECK_EQ(std::size(names), keys->Length());
+    for (uint32_t i = 0; i < std::size(names); ++i) {
       CHECK(names[i]->SameValue(keys->Get(env.local(), i).ToLocalChecked()));
       CHECK(values[i]->SameValue(
           obj->Get(env.local(), names[i]).ToLocalChecked()));
@@ -22721,12 +23130,12 @@ THREADED_TEST(ApiTest, ObjectNew) {
     Local<v8::Name> names[3] = {v8_str("x"), v8_str("y"), v8_str("z")};
     Local<v8::Value> values[3] = {v8_num(1), v8_num(2), v8_num(3)};
     Local<v8::Object> obj =
-        v8::Object::New(isolate, proto, names, values, arraysize(values));
+        v8::Object::New(isolate, proto, names, values, std::size(values));
     CHECK(obj->GetPrototype()->SameValue(proto));
     Verify(isolate, obj);
     Local<Array> keys = obj->GetOwnPropertyNames(env.local()).ToLocalChecked();
-    CHECK_EQ(arraysize(names), keys->Length());
-    for (uint32_t i = 0; i < arraysize(names); ++i) {
+    CHECK_EQ(std::size(names), keys->Length());
+    for (uint32_t i = 0; i < std::size(names); ++i) {
       CHECK(names[i]->SameValue(keys->Get(env.local(), i).ToLocalChecked()));
       CHECK(values[i]->SameValue(
           obj->Get(env.local(), names[i]).ToLocalChecked()));
@@ -22737,7 +23146,7 @@ THREADED_TEST(ApiTest, ObjectNew) {
     Local<v8::Name> names[3] = {v8_str("a"), v8_str("a"), v8_str("a")};
     Local<v8::Value> values[3] = {v8_num(1), v8_num(2), v8_num(3)};
     Local<v8::Object> obj = v8::Object::New(isolate, v8::Null(isolate), names,
-                                            values, arraysize(values));
+                                            values, std::size(values));
     Verify(isolate, obj);
     Local<Array> keys = obj->GetOwnPropertyNames(env.local()).ToLocalChecked();
     CHECK_EQ(1, keys->Length());
@@ -22750,11 +23159,11 @@ THREADED_TEST(ApiTest, ObjectNew) {
     Local<v8::Name> names[2] = {v8_str("0"), v8_str("1")};
     Local<v8::Value> values[2] = {v8_num(0), v8_num(1)};
     Local<v8::Object> obj = v8::Object::New(isolate, v8::Null(isolate), names,
-                                            values, arraysize(values));
+                                            values, std::size(values));
     Verify(isolate, obj);
     Local<Array> keys = obj->GetOwnPropertyNames(env.local()).ToLocalChecked();
-    CHECK_EQ(arraysize(names), keys->Length());
-    for (uint32_t i = 0; i < arraysize(names); ++i) {
+    CHECK_EQ(std::size(names), keys->Length());
+    for (uint32_t i = 0; i < std::size(names); ++i) {
       CHECK(v8::Number::New(isolate, i)
                 ->SameValue(keys->Get(env.local(), i).ToLocalChecked()));
       CHECK(values[i]->SameValue(obj->Get(env.local(), i).ToLocalChecked()));
@@ -22765,10 +23174,10 @@ THREADED_TEST(ApiTest, ObjectNew) {
     Local<v8::Name> names[2] = {v8_str("0"), v8_str("x")};
     Local<v8::Value> values[2] = {v8_num(42), v8_num(24)};
     Local<v8::Object> obj = v8::Object::New(isolate, v8::Null(isolate), names,
-                                            values, arraysize(values));
+                                            values, std::size(values));
     Verify(isolate, obj);
     Local<Array> keys = obj->GetOwnPropertyNames(env.local()).ToLocalChecked();
-    CHECK_EQ(arraysize(names), keys->Length());
+    CHECK_EQ(std::size(names), keys->Length());
     // 0 -> 42
     CHECK(v8_num(0)->SameValue(keys->Get(env.local(), 0).ToLocalChecked()));
     CHECK(
@@ -22783,18 +23192,18 @@ THREADED_TEST(ApiTest, ObjectNew) {
     size_t const kLength = 10 * 1024;
     Local<v8::Name> names[kLength];
     Local<v8::Value> values[kLength];
-    for (size_t i = 0; i < arraysize(names); ++i) {
+    for (size_t i = 0; i < std::size(names); ++i) {
       std::ostringstream ost;
       ost << "a" << i;
       names[i] = v8_str(ost.str().c_str());
       values[i] = v8_num(static_cast<double>(i));
     }
     Local<v8::Object> obj = v8::Object::New(isolate, v8::Null(isolate), names,
-                                            values, arraysize(names));
+                                            values, std::size(names));
     Verify(isolate, obj);
     Local<Array> keys = obj->GetOwnPropertyNames(env.local()).ToLocalChecked();
-    CHECK_EQ(arraysize(names), keys->Length());
-    for (uint32_t i = 0; i < arraysize(names); ++i) {
+    CHECK_EQ(std::size(names), keys->Length());
+    for (uint32_t i = 0; i < std::size(names); ++i) {
       CHECK(names[i]->SameValue(keys->Get(env.local(), i).ToLocalChecked()));
       CHECK(values[i]->SameValue(
           obj->Get(env.local(), names[i]).ToLocalChecked()));
@@ -22889,12 +23298,12 @@ class ApiCallOptimizationChecker {
   void RunAll() {
     SignatureType signature_types[] = {kNoSignature, kSignatureOnReceiver,
                                        kSignatureOnPrototype};
-    for (unsigned i = 0; i < arraysize(signature_types); i++) {
+    for (unsigned i = 0; i < std::size(signature_types); i++) {
       SignatureType signature_type = signature_types[i];
       for (int j = 0; j < 2; j++) {
         bool global = j == 0;
         int key =
-            signature_type + arraysize(signature_types) * (global ? 1 : 0);
+            signature_type + std::size(signature_types) * (global ? 1 : 0);
         Run(signature_type, global, key);
       }
     }
@@ -27582,7 +27991,7 @@ TEST_F(ApiTest, ObjectTemplateArrayProtoIntrinsics) {
       {"prop_values", "Array.prototype[Symbol.iterator]"},
   };
 
-  for (unsigned i = 0; i < arraysize(intrinsics_comparisons); i++) {
+  for (unsigned i = 0; i < std::size(intrinsics_comparisons); i++) {
     std::array<char, 64> test_string;
 
     v8::base::SNPrintF(test_string, "typeof obj1.%s",
@@ -29068,7 +29477,7 @@ TEST_F(ApiTest, BigIntAPI) {
     CHECK_EQ(lossless, false);
     CHECK_EQ(bi->WordCount(), 2);
     int real_sign_bit;
-    int word_count = arraysize(words2);
+    int word_count = std::size(words2);
     bi->ToWordsArray(&real_sign_bit, &word_count, words2);
     CHECK_EQ(real_sign_bit, sign_bit);
     CHECK_EQ(word_count, 2);

@@ -4643,6 +4643,134 @@ TEST_F(AssemblerX64Test, PartialConstPoolSeparatesRelocModes) {
   } while (std::next_permutation(modes.begin(), modes.end()));
 }
 
+// Covers ConstPool inline hits, SmallMap overflow into the backing hash map,
+// and RelocInfo::Mode separation after overflow.
+TEST_F(AssemblerX64Test, PartialConstantPool) {
+  if (!v8_flags.partial_constant_pool) return;
+
+  auto buffer = AllocateAssemblerBuffer();
+  Assembler masm(AssemblerOptions{}, buffer->CreateView());
+
+  constexpr int kNumConstants = 20;  // Exceeds ConstPool's inline capacity.
+  uint64_t expected = 0;
+  auto emit_and_mix = [&](Register reg, int idx, int expected_size,
+                          RelocInfo::Mode mode = RelocInfo::NO_INFO) {
+    uint64_t val = 0x1122334455667700ULL + idx;
+    int before = masm.pc_offset();
+    __ movq(reg, Immediate64(static_cast<int64_t>(val), mode));
+    CHECK_EQ(expected_size, masm.pc_offset() - before);
+    __ rolq(rax, Immediate(1));
+    __ xorq(rax, reg);
+    expected = ((expected << 1) | (expected >> 63)) ^ val;
+  };
+  __ xorq(rax, rax);
+
+  for (int i = 0; i < kNumConstants; ++i) {
+    emit_and_mix(rcx, i, 10);  // First occurrence: 10-byte movq reg, imm64.
+    emit_and_mix(rdx, i, 7);   // Duplicate: 7-byte RIP-relative load.
+    emit_and_mix(r8, 0, 7);    // Re-load oldest entry (survives overflow).
+  }
+  // Same bit pattern as i == 0 under a distinct RelocInfo::Mode after overflow:
+  // must emit a fresh 10-byte load, then fold on repeat.
+  emit_and_mix(rcx, 0, 10, RelocInfo::EXTERNAL_REFERENCE);
+  emit_and_mix(rdx, 0, 7, RelocInfo::EXTERNAL_REFERENCE);
+  __ ret(0);
+
+  CodeDesc desc;
+  masm.GetCode(i_isolate(), &desc);
+  buffer->MakeExecutable();
+  auto f = GeneratedCode<uint64_t()>::FromBuffer(i_isolate(), buffer->start());
+  CHECK_EQ(expected, f.Call());
+}
+
+#ifdef V8_ENABLE_APX_F
+TEST_F(AssemblerX64Test, PartialConstantPoolApxRex2) {
+  if (!v8_flags.partial_constant_pool) return;
+
+  auto buffer = AllocateAssemblerBuffer();
+  Assembler masm(AssemblerOptions{}, buffer->CreateView());
+
+  constexpr int64_t kVal = 0x1122334455667788LL;
+  __ movq(r16, kVal);
+  __ movq(r17, kVal);
+  __ movq(rcx, kVal);
+
+  uint8_t expected[] = {
+      // movq r16, 0x1122334455667788 (REX2 + opcode + imm64, 11 bytes)
+      0xd5, 0x18, 0xb8, 0x88, 0x77, 0x66, 0x55, 0x44, 0x33, 0x22, 0x11,
+      // movq r17, [rip - 16] (REX2 + opcode + ModRM + disp32, 8 bytes)
+      0xd5, 0x48, 0x8b, 0x0d, 0xf0, 0xff, 0xff, 0xff,
+      // movq rcx, [rip - 23] (REX + opcode + ModRM + disp32, 7 bytes)
+      0x48, 0x8b, 0x0d, 0xe9, 0xff, 0xff, 0xff};
+  CHECK_EQ(static_cast<int>(sizeof(expected)), masm.pc_offset());
+
+  CodeDesc desc;
+  masm.GetCode(i_isolate(), &desc);
+  CHECK_EQ(0, memcmp(expected, desc.buffer, sizeof(expected)));
+}
+#endif  // V8_ENABLE_APX_F
+
+TEST_F(AssemblerX64Test, ExternalBufferOperandNoTrailingOverwrite) {
+  // Verify that emitting Operand-based instructions into a buffer that
+  // disallows writes past pc_ (such as ExternalAssemblerBuffer) never
+  // overwrites trailing bytes and produces identical encodings to a default
+  // buffer that allows writes past pc_, across all x64 memory operand lengths
+  // (1, 2, 3, 5, 6) and bound label operands.
+  constexpr uint8_t kSentinel = 0xA5;
+  const Operand operands[] = {
+      Operand(rbx, 0),                         // len 1: ModR/M
+      Operand(rbx, 16),                        // len 2: ModR/M + disp8
+      Operand(rbx, rcx, times_2, 16),          // len 3: ModR/M + SIB + disp8
+      Operand(rbx, 0x12345678),                // len 5: ModR/M + disp32
+      Operand(rbx, rcx, times_2, 0x12345678),  // len 6: ModR/M + SIB + disp32
+  };
+  auto check_sequence = [&](Operand ext_op, Operand default_op, Assembler& masm,
+                            Assembler& default_masm,
+                            const uint8_t (&buffer)[128]) {
+    CHECK(!masm.buffer_allows_writes_past_pc());
+    CHECK(default_masm.buffer_allows_writes_past_pc());
+    __ movq(rax, ext_op);
+    default_masm.movq(rax, default_op);
+    for (size_t i = masm.pc_offset(); i < sizeof(buffer); ++i) {
+      CHECK_EQ(kSentinel, buffer[i]);
+    }
+    __ movl(ext_op, rdx);
+    default_masm.movl(default_op, rdx);
+    for (size_t i = masm.pc_offset(); i < sizeof(buffer); ++i) {
+      CHECK_EQ(kSentinel, buffer[i]);
+    }
+    __ addq(rax, ext_op);
+    default_masm.addq(rax, default_op);
+    int after_addq = masm.pc_offset();
+    for (size_t i = after_addq; i < sizeof(buffer); ++i) {
+      CHECK_EQ(kSentinel, buffer[i]);
+    }
+    CHECK_EQ(default_masm.pc_offset(), after_addq);
+    CHECK_EQ(0, memcmp(default_masm.buffer_start(), buffer, after_addq));
+  };
+  for (const Operand& op : operands) {
+    uint8_t buffer[128];
+    memset(buffer, kSentinel, sizeof(buffer));
+    Assembler masm(AssemblerOptions{},
+                   ExternalAssemblerBuffer(buffer, sizeof(buffer)));
+    Assembler default_masm(AssemblerOptions{});
+    check_sequence(op, op, masm, default_masm, buffer);
+  }
+  {
+    uint8_t buffer[128];
+    memset(buffer, kSentinel, sizeof(buffer));
+    Assembler masm(AssemblerOptions{},
+                   ExternalAssemblerBuffer(buffer, sizeof(buffer)));
+    Assembler default_masm(AssemblerOptions{});
+    Label label;
+    Label default_label;
+    __ bind(&label);
+    default_masm.bind(&default_label);
+    check_sequence(Operand(&label), Operand(&default_label), masm, default_masm,
+                   buffer);
+  }
+}
+
 #undef __
 
 }  // namespace internal

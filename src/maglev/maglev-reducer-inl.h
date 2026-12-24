@@ -15,6 +15,7 @@
 #include "src/base/division-by-constant.h"
 #include "src/base/ieee754.h"
 #include "src/base/logging.h"
+#include "src/base/numbers/double.h"
 #include "src/builtins/builtins.h"
 #include "src/codegen/interface-descriptors.h"
 #include "src/common/scoped-modification.h"
@@ -131,7 +132,8 @@ MaglevReducer<BaseT>::EagerDeoptFrameScope::EagerDeoptFrameScope(
                              : reducer->zone()->CloneVector(parameters),
           context, maybe_js_target}),
       parent_(reducer->current_lazy_deopt_scope_),
-      previous_(reducer->current_eager_deopt_scope_) {
+      previous_(reducer->current_eager_deopt_scope_),
+      allow_eager_deopt_(&reducer->eager_deopt_allowed_, true) {
   DCHECK_IMPLIES(nesting == kMustBeOutermost, previous_ == nullptr);
   if constexpr (ReducerBaseWithDeoptFrameScopeHooks<BaseT>) {
     reducer->base_->OnBeginEagerDeoptFrameScope();
@@ -480,6 +482,7 @@ template <typename NodeT>
 void MaglevReducer<BaseT>::AttachDeoptCheckpoint(NodeT* node) {
   if constexpr (NodeT::kProperties.is_deopt_checkpoint()) {
     static_assert(ReducerBaseWithEagerDeopt<BaseT>);
+    CHECK(CanEagerDeopt());
     DeoptFrame* top_frame = base_->GetDeoptFrameForEagerDeopt();
     node->SetEagerDeoptInfo(zone(), top_frame);
   }
@@ -490,6 +493,7 @@ template <typename NodeT>
 void MaglevReducer<BaseT>::AttachEagerDeoptInfo(NodeT* node) {
   if constexpr (NodeT::kProperties.can_eager_deopt()) {
     static_assert(ReducerBaseWithEagerDeopt<BaseT>);
+    CHECK(CanEagerDeopt());
     DeoptFrame* top_frame = base_->GetDeoptFrameForEagerDeopt();
     node->SetEagerDeoptInfo(zone(), top_frame, current_speculation_feedback_);
   }
@@ -895,17 +899,17 @@ ReduceResult MaglevReducer<BaseT>::BuildStoreMap(ValueNode* object,
   RETURN_IF_ABORT(AddNewNode<StoreMap>({object}, map, kind));
   NodeType object_type = StaticTypeForMap(map, broker());
   NodeInfo* node_info = GetOrCreateInfoFor(object);
-  if (map.is_stable()) {
-    if (!node_info->SetPossibleMaps(PossibleMaps{map}, false, object_type,
-                                    broker(), known_node_aspects())) {
-      return EmitUnconditionalDeopt(DeoptimizeReason::kWrongValue);
-    }
+  const bool is_stable = map.is_stable();
+  if (!node_info->SetPossibleMaps(PossibleMaps{map}, !is_stable, object_type,
+                                  broker(), known_node_aspects())) {
+    // Map stores must preserve NodeType, so a contradiction means this path
+    // was already dead. Deopting here would replay the bytecode after its
+    // side effects.
+    return BuildAbort(AbortReason::kUnreachable);
+  }
+  if (is_stable) {
     broker()->dependencies()->DependOnStableMap(map);
   } else {
-    if (!node_info->SetPossibleMaps(PossibleMaps{map}, true, object_type,
-                                    broker(), known_node_aspects())) {
-      return EmitUnconditionalDeopt(DeoptimizeReason::kWrongValue);
-    }
     known_node_aspects().MarkSideEffectsRequireInvalidation();
   }
   return ReduceResult::Done();
@@ -916,7 +920,7 @@ ReduceResult MaglevReducer<BaseT>::ConvertForField(ValueNode* value,
                                                    const vobj::Field& desc) {
   switch (desc.type) {
     case vobj::FieldType::kTagged:
-      // Canonicalizes Smis and deopts on empty types.
+      // Canonicalizes Smis and aborts on empty types.
       return GetTaggedValue(value);
     case vobj::FieldType::kTrustedPointer:
       DCHECK(value->Is<TrustedConstant>());
@@ -1153,9 +1157,9 @@ ReduceResult MaglevReducer<BaseT>::BuildLoadJSArrayLength(
 }
 
 template <typename BaseT>
-template <typename ReducerCb>
-MaybeReduceResult MaglevReducer<BaseT>::TryWithFastArrayElements(
-    const char* builtin_name, CallArguments& args, ReducerCb Reducer) {
+MaybeReduceResult MaglevReducer<BaseT>::TryCheckFastArrayElements(
+    const char* builtin_name, CallArguments& args,
+    FastArrayElementsKinds* kinds) {
   if (!CanSpeculateCall()) return {};
 
   ValueNode* receiver = args.receiver();
@@ -1163,21 +1167,31 @@ MaybeReduceResult MaglevReducer<BaseT>::TryWithFastArrayElements(
 
   MapInference<MaglevReducer<BaseT>> inference(this, receiver);
   auto possible_maps = inference.TryGetPossibleMaps();
-  if (!possible_maps) {
+  if (!possible_maps || possible_maps->is_empty()) {
     MAGLEV_FAIL("to reduce " << builtin_name << " - receiver map is unknown");
   }
 
-  ElementsKind elements_kind;
-  // TODO(42204525): Support polymorphism. I.e., DOUBLE_ELEMENTS and ELEMENTS
-  // together.
-  if (!CanInlineArrayIteratingBuiltin(broker(), *possible_maps,
-                                      &elements_kind)) {
-    MAGLEV_FAIL("to reduce " << builtin_name
-                             << " - doesn't support fast array iteration or "
-                                "incompatible maps");
+  std::optional<ElementsKind> tagged_kind;
+  std::optional<ElementsKind> double_kind;
+  bool has_holey_elements = false;
+  for (compiler::MapRef map : *possible_maps) {
+    if (!map.supports_fast_array_iteration(broker())) {
+      MAGLEV_FAIL("to reduce " << builtin_name
+                               << " - doesn't support fast array iteration");
+    }
+    ElementsKind kind = map.elements_kind();
+    has_holey_elements |= IsHoleyElementsKind(kind);
+    auto& group = IsDoubleElementsKind(kind) ? double_kind : tagged_kind;
+    if (!group) {
+      group = kind;
+    } else {
+      bool union_ok = UnionElementsKindUptoSize(&*group, kind);
+      DCHECK(union_ok);
+      USE(union_ok);
+    }
   }
 
-  if (IsHoleyElementsKind(elements_kind) &&
+  if (has_holey_elements &&
       !broker()->dependencies()->DependOnNoElementsProtector()) {
     MAGLEV_FAIL("to reduce " << builtin_name
                              << " - invalidated no elements protector");
@@ -1185,52 +1199,92 @@ MaybeReduceResult MaglevReducer<BaseT>::TryWithFastArrayElements(
 
   RETURN_IF_ABORT(inference.InsertMapChecks(zone()));
 
-  ValueNode* length;
-  GET_VALUE_OR_ABORT(length, BuildLoadJSArrayLength(receiver));
+  *kinds = {tagged_kind, double_kind};
+  return ReduceResult::Done();
+}
 
+template <typename BaseT>
+template <typename EmitCb>
+ReduceResult MaglevReducer<BaseT>::BuildWithFastArrayElements(
+    ValueNode* receiver, FastArrayElementsKinds kinds, EmitCb emit) {
+  DCHECK(kinds.tagged_kind || kinds.double_kind);
+  if (!kinds.tagged_kind || !kinds.double_kind) {
+    ElementsKind kind =
+        kinds.tagged_kind ? *kinds.tagged_kind : *kinds.double_kind;
+    ValueNode* elements;
+    GET_VALUE_OR_ABORT(elements, BuildLoadElements(receiver, kind));
+    return emit(kind, elements);
+  }
+
+  // One backing store map check covers all receiver maps. Empty double
+  // arrays use the tagged path if they share the empty FixedArray.
+  DCHECK(!V8_MAP_PACKING_BOOL);
   ValueNode* elements;
-  GET_VALUE_OR_ABORT(elements, BuildLoadElements(receiver, elements_kind));
-
-  ReduceResult res = Reducer(elements_kind, elements, length);
-  return res;
+  GET_VALUE_OR_ABORT(elements, BuildLoadElements(receiver));
+  ValueNode* map;
+  GET_VALUE_OR_ABORT(map,
+                     BuildLoadTaggedField(elements, offsetof(HeapObject, map_),
+                                          NodeType::kAnyHeapObject));
+  return Select(
+      [&](auto& builder) {
+        return builder.template Build<BranchIfRootConstant>(
+            {map}, RootIndex::kFixedDoubleArrayMap);
+      },
+      [&]() -> ReduceResult {
+        if (is_turbolev()) {
+          RETURN_IF_ABORT(
+              BuildAssumeMapForElements(elements, *kinds.double_kind));
+        }
+        return emit(*kinds.double_kind, elements);
+      },
+      [&]() -> ReduceResult {
+        if (is_turbolev()) {
+          RETURN_IF_ABORT(
+              BuildAssumeMapForElements(elements, *kinds.tagged_kind));
+        }
+        return emit(*kinds.tagged_kind, elements);
+      });
 }
 
 template <typename BaseT>
 template <typename ReducerCb>
 MaybeReduceResult MaglevReducer<BaseT>::TryWithArrayIterationArgs(
     const char* builtin_name, CallArguments& args, ReducerCb Reducer) {
-  return TryWithFastArrayElements(
-      builtin_name, args,
-      [&](ElementsKind elements_kind, ValueNode* elements, ValueNode* length) {
-        ValueNode* search_element =
-            args.count() > 0 ? args[0]
-                             : GetRootConstant(RootIndex::kUndefinedValue);
+  FastArrayElementsKinds kinds;
+  RETURN_IF_NOT_DONE_WITHOUT_ABORT(
+      TryCheckFastArrayElements(builtin_name, args, &kinds));
+  ValueNode* receiver = args.receiver();
+  ValueNode* length;
+  GET_VALUE_OR_ABORT(length, BuildLoadJSArrayLength(receiver));
 
-        ValueNode* from_index = GetValueOrZeroIfUndefined(args[1]);
-        if (!from_index->Is<Int32Constant>() ||
-            from_index->Cast<Int32Constant>()->value() != 0) {
-          GET_VALUE_OR_ABORT(from_index, GetInt32(from_index));
-          GET_VALUE_OR_ABORT(
-              from_index,
-              Select(
-                  [&](BranchBuilder& builder) {
-                    return BuildBranchIfInt32Compare(
-                        builder, Operation::kLessThan, from_index,
-                        GetInt32Constant(0));
-                  },
-                  [&]() -> ReduceResult {
-                    ValueNode* adjusted;
-                    GET_VALUE_OR_ABORT(
-                        adjusted, AddNewNode<Int32Add>({length, from_index}));
-                    return BuildInt32Max(adjusted, GetInt32Constant(0));
-                  },
-                  [&]() -> ReduceResult { return from_index; }));
-        }
+  ValueNode* search_element =
+      args.count() > 0 ? args[0] : GetRootConstant(RootIndex::kUndefinedValue);
 
-        GET_VALUE_OR_ABORT(from_index, GetSmiValue(from_index));
+  ValueNode* from_index = GetValueOrZeroIfUndefined(args[1]);
+  if (!from_index->Is<Int32Constant>() ||
+      from_index->Cast<Int32Constant>()->value() != 0) {
+    GET_VALUE_OR_ABORT(from_index, GetInt32(from_index));
+    GET_VALUE_OR_ABORT(
+        from_index,
+        Select(
+            [&](BranchBuilder& builder) {
+              return BuildBranchIfInt32Compare(builder, Operation::kLessThan,
+                                               from_index, GetInt32Constant(0));
+            },
+            [&]() -> ReduceResult {
+              ValueNode* adjusted;
+              GET_VALUE_OR_ABORT(adjusted,
+                                 AddNewNode<Int32Add>({length, from_index}));
+              return BuildInt32Max(adjusted, GetInt32Constant(0));
+            },
+            [&]() -> ReduceResult { return from_index; }));
+  }
 
-        return Reducer(elements_kind, elements, search_element, length,
-                       from_index);
+  GET_VALUE_OR_ABORT(from_index, GetSmiValue(from_index));
+
+  return BuildWithFastArrayElements(
+      receiver, kinds, [&](ElementsKind kind, ValueNode* elements) {
+        return Reducer(kind, elements, search_element, length, from_index);
       });
 }
 
@@ -1412,89 +1466,84 @@ ReduceResult MaglevReducer<BaseT>::BuildAssumeMapForElements(
 template <typename BaseT>
 MaybeReduceResult MaglevReducer<BaseT>::TryReduceArrayPrototypeAt(
     ValueNode* context, compiler::JSFunctionRef target, CallArguments& args) {
-  return TryWithFastArrayElements(
-      "Array.prototype.at", args,
-      [&](ElementsKind elements_kind, ValueNode* elements, ValueNode* length) {
-        ValueNode* index = GetValueOrZeroIfUndefined(args[0]);
-        if (!index->Is<Int32Constant>() ||
-            index->Cast<Int32Constant>()->value() != 0) {
-          GET_VALUE_OR_ABORT(index, GetInt32(index));
-          GET_VALUE_OR_ABORT(index,
-                             SelectInt32(
-                                 [&](auto& branch) -> BranchResult {
-                                   return BuildBranchIfInt32Compare(
-                                       branch, Operation::kLessThan, index,
-                                       GetInt32Constant(0));
-                                 },
-                                 [&]() -> ReduceResult {
-                                   return AddNewNode<Int32Add>({index, length});
-                                 },
-                                 [&]() -> ReduceResult { return index; }));
-        }
+  FastArrayElementsKinds kinds;
+  RETURN_IF_NOT_DONE_WITHOUT_ABORT(
+      TryCheckFastArrayElements("Array.prototype.at", args, &kinds));
+  ValueNode* receiver = args.receiver();
+  ValueNode* length;
+  GET_VALUE_OR_ABORT(length, BuildLoadJSArrayLength(receiver));
 
+  ValueNode* index = GetValueOrZeroIfUndefined(args[0]);
+  if (!index->Is<Int32Constant>() ||
+      index->Cast<Int32Constant>()->value() != 0) {
+    GET_VALUE_OR_ABORT(index, GetInt32(index));
+    GET_VALUE_OR_ABORT(index,
+                       SelectInt32(
+                           [&](auto& branch) -> BranchResult {
+                             return BuildBranchIfInt32Compare(
+                                 branch, Operation::kLessThan, index,
+                                 GetInt32Constant(0));
+                           },
+                           [&]() -> ReduceResult {
+                             return AddNewNode<Int32Add>({index, length});
+                           },
+                           [&]() -> ReduceResult { return index; }));
+  }
+
+  auto load_element = [&](ElementsKind elements_kind,
+                          ValueNode* elements) -> ReduceResult {
+    ValueNode* element;
+    if (elements_kind == HOLEY_DOUBLE_ELEMENTS) {
+      RETURN_IF_ABORT(AbortIfInvalidFixedArrayIndex<FixedDoubleArray>(index));
+      GET_VALUE_OR_ABORT(element, AddNewNode<LoadHoleyFixedDoubleArrayElement>(
+                                      {elements, index}));
+    } else if (elements_kind == PACKED_DOUBLE_ELEMENTS) {
+      GET_VALUE_OR_ABORT(element,
+                         BuildLoadFixedDoubleArrayElement(elements, index));
+    } else {
+      LoadType type = elements_kind == PACKED_SMI_ELEMENTS ? LoadType::kSmi
+                                                           : LoadType::kUnknown;
+      std::optional<ValueNode*> maybe_element;
+      if (auto constant = TryGetInt32Constant(index)) {
+        GET_OPTVALUE_OR_ABORT(maybe_element,
+                              TryBuildLoadFixedArrayElementConstantIndex(
+                                  elements, constant.value(), type));
+      }
+      if (maybe_element) {
+        element = *maybe_element;
+      } else {
+        GET_VALUE_OR_ABORT(element, AddNewNode<LoadFixedArrayElement>(
+                                        {elements, index}, type));
+      }
+    }
+    if (IsHoleyElementsKind(elements_kind)) {
+      GET_VALUE_OR_ABORT(element,
+                         AddNewNode<ConvertHoleToUndefined>({element}));
+    }
+
+    return element;
+  };
+
+  return Select(
+      [&](auto& branch) -> BranchResult {
+        return BuildBranchIfInt32Compare(branch, Operation::kGreaterThanOrEqual,
+                                         index, GetInt32Constant(0));
+      },
+      [&]() {
         return Select(
             [&](auto& branch) -> BranchResult {
-              return BuildBranchIfInt32Compare(branch,
-                                               Operation::kGreaterThanOrEqual,
-                                               index, GetInt32Constant(0));
+              return BuildBranchIfInt32Compare(branch, Operation::kLessThan,
+                                               index, length);
             },
-            [&]() {
-              return Select(
-                  [&](auto& branch) -> BranchResult {
-                    return BuildBranchIfInt32Compare(
-                        branch, Operation::kLessThan, index, length);
-                  },
-                  [&]() -> ReduceResult {
-                    ValueNode* element;
-                    if (elements_kind == HOLEY_DOUBLE_ELEMENTS) {
-                      RETURN_IF_ABORT(
-                          AbortIfInvalidFixedArrayIndex<FixedDoubleArray>(
-                              index));
-                      GET_VALUE_OR_ABORT(
-                          element, AddNewNode<LoadHoleyFixedDoubleArrayElement>(
-                                       {elements, index}));
-                    } else if (elements_kind == PACKED_DOUBLE_ELEMENTS) {
-                      GET_VALUE_OR_ABORT(
-                          element,
-                          BuildLoadFixedDoubleArrayElement(elements, index));
-                    } else {
-                      LoadType type = elements_kind == PACKED_SMI_ELEMENTS
-                                          ? LoadType::kSmi
-                                          : LoadType::kUnknown;
-                      if (auto constant = TryGetInt32Constant(index)) {
-                        std::optional<ValueNode*> maybe_element;
-                        GET_OPTVALUE_OR_ABORT(
-                            maybe_element,
-                            TryBuildLoadFixedArrayElementConstantIndex(
-                                elements, constant.value(), type));
-                        if (maybe_element) {
-                          element = *maybe_element;
-                        } else {
-                          GET_VALUE_OR_ABORT(element,
-                                             AddNewNode<LoadFixedArrayElement>(
-                                                 {elements, index}, type));
-                        }
-                      } else {
-                        GET_VALUE_OR_ABORT(element,
-                                           AddNewNode<LoadFixedArrayElement>(
-                                               {elements, index}, type));
-                      }
-                    }
-                    if (IsHoleyElementsKind(elements_kind)) {
-                      GET_VALUE_OR_ABORT(
-                          element,
-                          AddNewNode<ConvertHoleToUndefined>({element}));
-                    }
-
-                    return element;
-                  },
-                  [&]() -> ReduceResult {
-                    return GetRootConstant(RootIndex::kUndefinedValue);
-                  });
+            [&] {
+              return BuildWithFastArrayElements(receiver, kinds, load_element);
             },
             [&]() -> ReduceResult {
               return GetRootConstant(RootIndex::kUndefinedValue);
             });
+      },
+      [&]() -> ReduceResult {
+        return GetRootConstant(RootIndex::kUndefinedValue);
       });
 }
 
@@ -1817,7 +1866,7 @@ std::optional<int32_t> MaglevReducer<BaseT>::TryGetInt32Constant(
       return FastD2I(double_value);
     }
     case Opcode::kHoleyFloat64Constant: {
-      Float64 float64_value = value->Cast<HoleyFloat64Constant>()->value();
+      i::Float64 float64_value = value->Cast<HoleyFloat64Constant>()->value();
       if (float64_value.is_undefined_or_hole_nan()) return {};
       double double_value = float64_value.get_scalar();
       if (!IsInt32Double(double_value)) return {};
@@ -1859,7 +1908,7 @@ std::optional<uint32_t> MaglevReducer<BaseT>::TryGetUint32Constant(
       return FastD2UI(double_value);
     }
     case Opcode::kHoleyFloat64Constant: {
-      Float64 float64_value = value->Cast<HoleyFloat64Constant>()->value();
+      i::Float64 float64_value = value->Cast<HoleyFloat64Constant>()->value();
       if (float64_value.is_undefined_or_hole_nan()) return {};
       double double_value = float64_value.get_scalar();
       if (!IsUint32Double(double_value)) return {};
@@ -2236,7 +2285,7 @@ ReduceResult MaglevReducer<BaseT>::EnsureInt32(ValueNode* value,
 
 template <typename BaseT>
 template <UseRepresentation kUseRepr>
-std::optional<Float64> MaglevReducer<BaseT>::TryGetFloatConstantImpl(
+std::optional<i::Float64> MaglevReducer<BaseT>::TryGetFloatConstantImpl(
     ValueNode* value, NodeType assumed_input_type) {
   static_assert(kUseRepr == UseRepresentation::kFloat64 ||
                 kUseRepr == UseRepresentation::kHoleyFloat64);
@@ -2246,25 +2295,25 @@ std::optional<Float64> MaglevReducer<BaseT>::TryGetFloatConstantImpl(
       if (object.IsHeapNumber()) {
         double cst = object.AsHeapNumber().value();
         if (std::isnan(cst)) {
-          return Float64::quiet_nan();
+          return i::Float64::quiet_nan();
         }
-        return Float64{cst};
+        return i::Float64{cst};
       }
       // Oddballs should be RootConstants.
       DCHECK(!IsOddball(*object.object()));
       return {};
     }
     case Opcode::kInt32Constant:
-      return Float64{
+      return i::Float64{
           static_cast<double>(value->Cast<Int32Constant>()->value())};
     case Opcode::kUint32Constant:
-      return Float64{
+      return i::Float64{
           static_cast<double>(value->Cast<Uint32Constant>()->value())};
     case Opcode::kSmiConstant:
-      return Float64{
+      return i::Float64{
           static_cast<double>(value->Cast<SmiConstant>()->value().value())};
     case Opcode::kFloat64Constant: {
-      Float64 cst = value->Cast<Float64Constant>()->value();
+      i::Float64 cst = value->Cast<Float64Constant>()->value();
       if constexpr (kUseRepr == UseRepresentation::kHoleyFloat64) {
         // A number must not start meaning the hole or undefined, so silence it
         // like ChangeFloat64ToHoleyFloat64 does.
@@ -2284,34 +2333,34 @@ std::optional<Float64> MaglevReducer<BaseT>::TryGetFloatConstantImpl(
           broker()->local_isolate()->root(value->Cast<RootConstant>()->index());
       if (NodeTypeCanBe(assumed_input_type, NodeType::kBoolean) &&
           IsBoolean(root_object)) {
-        return Float64{Cast<Oddball>(root_object)->to_number_raw()};
+        return i::Float64{Cast<Oddball>(root_object)->to_number_raw()};
       }
       if (NodeTypeCanBe(assumed_input_type, NodeType::kUndefined) &&
           IsUndefined(root_object)) {
 #ifdef V8_ENABLE_UNDEFINED_DOUBLE
         // We use the undefined nan and silence it to produce the same result
         // as a computation from non-constants would.
-        auto ud = Float64::undefined_nan();
+        auto ud = i::Float64::undefined_nan();
         if constexpr (kUseRepr != UseRepresentation::kHoleyFloat64) {
           ud = ud.to_quiet_nan();
         }
         return ud;
 #else
-        return Float64::FromBits(base::double_to_uint64(
+        return i::Float64::FromBits(base::double_to_uint64(
             Cast<Oddball>(root_object)->to_number_raw()));
 #endif
       }
       if (NodeTypeCanBe(assumed_input_type, NodeType::kNull) &&
           IsNull(root_object)) {
-        return Float64::FromBits(base::double_to_uint64(
+        return i::Float64::FromBits(base::double_to_uint64(
             Cast<Oddball>(root_object)->to_number_raw()));
       }
       if (IsHeapNumber(root_object)) {
         double cst = Cast<HeapNumber>(root_object)->value();
         if (std::isnan(cst)) {
-          return Float64::quiet_nan();
+          return i::Float64::quiet_nan();
         }
-        return Float64{cst};
+        return i::Float64{cst};
       }
       return {};
     }
@@ -2397,8 +2446,8 @@ bool MaglevReducer<BaseT>::CanInlineCall(
     TRACE_CANNOT_INLINE("direct recursion");
     return false;
   }
-  SharedFunctionInfo::Inlineability inlineability =
-      shared.GetInlineability(CodeKind::MAGLEV, broker());
+  SharedFunctionInfo::Inlineability inlineability = shared.GetInlineability(
+      is_turbolev() ? CodeKind::TURBOFAN_JS : CodeKind::MAGLEV, broker());
   if (inlineability != SharedFunctionInfo::Inlineability::kIsInlineable) {
     TRACE_CANNOT_INLINE(inlineability);
     return false;
@@ -3128,10 +3177,7 @@ MaybeReduceResult MaglevReducer<BaseT>::TryBuildFastInstanceOf(
       callable_node = GetConstant(callable);
     }
 
-    // If we reach this point, then we've passed the
-    // ReducerBaseCanBuildCall<BaseT> check, which only holds for the
-    // GraphBuilder, for which CanEagerDeopt is true, which means that we can
-    // emit a CheckMaps.
+    // Emitting CheckMaps requires a valid eager deopt frame.
     DCHECK(CanEagerDeopt());
     RETURN_IF_ABORT(BuildCheckMaps(
         callable_node, base::VectorOf(access_info.lookup_start_object_maps())));
@@ -4362,12 +4408,28 @@ MaglevReducer<BaseT>::TryFoldFloat64BinaryOperationForToNumber(
       }
       return left;
     }
-    if (kOperation == Operation::kExponentiate && cst_right == 2.0) {
-      return AddNewNode<Float64Multiply>({left, left});
-    }
     // TODO(dmercadier): Consider more strength reductions like x * 2 ==> x + x.
     // See REDUCE(FloatBinop) in machine-optimization-reducer.h.
-    return {};
+    switch (kOperation) {
+      case Operation::kExponentiate:
+        if (cst_right == 2.0) {
+          return AddNewNode<Float64Multiply>({left, left});
+        }
+        return {};
+      case Operation::kDivide: {
+        if (!std::isnormal(cst_right) ||
+            !base::bits::IsPowerOfTwo(base::Double(cst_right).Significand())) {
+          return {};
+        }
+        const double reciprocal = 1.0 / cst_right;
+        // A subnormal reciprocal could be flushed to zero.
+        if (!std::isnormal(reciprocal)) return {};
+        return AddNewNode<Float64Multiply>(
+            {left, GetFloat64Constant(reciprocal)});
+      }
+      default:
+        return {};
+    }
   }
   const double left_scalar = cst_left->get_scalar();
   switch (kOperation) {
@@ -4436,10 +4498,10 @@ MaybeReduceResult MaglevReducer<BaseT>::TryFoldFloat64Min(ValueNode* lhs,
     return lhs;
   }
 
-  std::optional<Float64> lhs_const =
+  std::optional<i::Float64> lhs_const =
       TryGetFloat64Constant(lhs, NodeType::kNumberOrOddball);
   if (!lhs_const) return {};
-  std::optional<Float64> rhs_const =
+  std::optional<i::Float64> rhs_const =
       TryGetFloat64Constant(rhs, NodeType::kNumberOrOddball);
   if (!rhs_const) return {};
 
@@ -4474,11 +4536,11 @@ MaybeReduceResult MaglevReducer<BaseT>::TryFoldFloat64Max(ValueNode* lhs,
     return lhs;
   }
 
-  std::optional<Float64> lhs_const =
+  std::optional<i::Float64> lhs_const =
       TryGetFloat64Constant(lhs, NodeType::kNumberOrOddball);
   if (!lhs_const) return {};
 
-  std::optional<Float64> rhs_const =
+  std::optional<i::Float64> rhs_const =
       TryGetFloat64Constant(rhs, NodeType::kNumberOrOddball);
   if (!rhs_const) return {};
 
@@ -5398,7 +5460,8 @@ ReduceResult MaglevReducer<BaseT>::BuildTaggedNumberPredicate(
           ValueNode* f64;
           GET_VALUE_OR_ABORT(
               f64, AddNewNodeNoInputConversion<LoadFloat64>(
-                       {arg}, static_cast<int>(offsetof(HeapNumber, value_))));
+                       {arg}, static_cast<int>(offsetof(HeapNumber, value_)),
+                       PropertyConstness::kMutable));
           return heap_number_predicate(f64);
         },
         [&]() -> ReduceResult { return GetBooleanConstant(false); });
@@ -5416,7 +5479,7 @@ ReduceResult MaglevReducer<BaseT>::BuildTaggedNumberPredicate(
 template <typename BaseT>
 MaybeReduceResult MaglevReducer<BaseT>::TryReduceNumberPredicate(
     CallArguments& args, bool int_result,
-    base::FunctionRef<bool(Float64)> fold_constant,
+    base::FunctionRef<bool(i::Float64)> fold_constant,
     base::FunctionRef<ReduceResult(ValueNode*)> float64_predicate,
     base::FunctionRef<ReduceResult(ValueNode*)> holey_float64_predicate) {
   if (args.count() == 0) {
@@ -5454,7 +5517,7 @@ MaybeReduceResult MaglevReducer<BaseT>::TryReduceNumberPredicate(
   // disabled, TryGetHoleyFloat64Constant with kNumberOrUndefined turns
   // RootConstant(undefined) into a quiet NaN indistinguishable from numeric
   // NaN.
-  if (std::optional<Float64> cst =
+  if (std::optional<i::Float64> cst =
           TryGetHoleyFloat64Constant(arg, NodeType::kNumber)) {
     return GetBooleanConstant(fold_constant(*cst));
   }
@@ -5490,7 +5553,7 @@ MaybeReduceResult MaglevReducer<BaseT>::TryReduceNumberIsFinite(
     ValueNode* context, compiler::JSFunctionRef target, CallArguments& args) {
   return TryReduceNumberPredicate(
       args, /*int_result=*/true,
-      [](Float64 cst) {
+      [](i::Float64 cst) {
         return !cst.is_nan() && std::isfinite(cst.get_scalar());
       },
       [&](ValueNode* f64) -> ReduceResult { return BuildFloat64IsFinite(f64); },
@@ -5513,7 +5576,7 @@ MaybeReduceResult MaglevReducer<BaseT>::TryReduceNumberIsNaN(
     ValueNode* context, compiler::JSFunctionRef target, CallArguments& args) {
   return TryReduceNumberPredicate(
       args, /*int_result=*/false,
-      [](Float64 cst) {
+      [](i::Float64 cst) {
         return !cst.is_undefined_or_hole_nan() && cst.is_nan();
       },
       [&](ValueNode* f64) -> ReduceResult {
@@ -5554,7 +5617,7 @@ MaybeReduceResult MaglevReducer<BaseT>::TryReduceNumberIsNaN(
 template <typename BaseT>
 MaybeReduceResult MaglevReducer<BaseT>::TryReduceGlobalNumberPredicate(
     CallArguments& args, bool finite_result,
-    base::FunctionRef<bool(Float64)> fold_constant,
+    base::FunctionRef<bool(i::Float64)> fold_constant,
     base::FunctionRef<ReduceResult(ValueNode*)> float64_predicate) {
   if (args.count() == 0) {
     // Missing argument is undefined; ToNumber(undefined) is NaN.
@@ -5591,7 +5654,7 @@ MaybeReduceResult MaglevReducer<BaseT>::TryReduceGlobalNumberPredicate(
     }
   }
 
-  if (std::optional<Float64> cst =
+  if (std::optional<i::Float64> cst =
           TryGetHoleyFloat64Constant(arg, NodeType::kNumberOrOddball)) {
     return GetBooleanConstant(fold_constant(*cst));
   }
@@ -5641,7 +5704,7 @@ MaybeReduceResult MaglevReducer<BaseT>::TryReduceGlobalIsFinite(
     ValueNode* context, compiler::JSFunctionRef target, CallArguments& args) {
   return TryReduceGlobalNumberPredicate(
       args, /*finite_result=*/true,
-      [](Float64 cst) {
+      [](i::Float64 cst) {
         return !cst.is_nan() && std::isfinite(cst.get_scalar());
       },
       [&](ValueNode* f64) -> ReduceResult {
@@ -5653,7 +5716,8 @@ template <typename BaseT>
 MaybeReduceResult MaglevReducer<BaseT>::TryReduceGlobalIsNaN(
     ValueNode* context, compiler::JSFunctionRef target, CallArguments& args) {
   return TryReduceGlobalNumberPredicate(
-      args, /*finite_result=*/false, [](Float64 cst) { return cst.is_nan(); },
+      args, /*finite_result=*/false,
+      [](i::Float64 cst) { return cst.is_nan(); },
       [&](ValueNode* f64) -> ReduceResult {
         return BuildFloat64IsNan(f64, /*flip=*/false);
       });
@@ -5687,7 +5751,7 @@ MaybeReduceResult MaglevReducer<BaseT>::TryReduceNumberIsInteger(
     }
   }
 
-  if (std::optional<Float64> cst =
+  if (std::optional<i::Float64> cst =
           TryGetHoleyFloat64Constant(arg, NodeType::kNumberOrUndefined)) {
     if (cst->is_nan()) return GetBooleanConstant(false);
     double value = cst->get_scalar();
@@ -5758,7 +5822,8 @@ MaybeReduceResult MaglevReducer<BaseT>::TryReduceNumberIsInteger(
               GET_VALUE_OR_ABORT(
                   f64,
                   AddNewNodeNoInputConversion<LoadFloat64>(
-                      {arg}, static_cast<int>(offsetof(HeapNumber, value_))));
+                      {arg}, static_cast<int>(offsetof(HeapNumber, value_)),
+                      PropertyConstness::kMutable));
               return build_float64_is_integer(f64);
             },
             [&]() -> ReduceResult { return GetBooleanConstant(false); });
@@ -6611,7 +6676,8 @@ MaybeReduceResult MaglevReducer<BaseT>::TryReduceDatePrototypeGetTime(
   ValueNode* receiver = args.receiver();
   DCHECK_NOT_NULL(receiver);
   return AddNewNode<LoadFloat64>({receiver},
-                                 static_cast<int>(offsetof(JSDate, value_)));
+                                 static_cast<int>(offsetof(JSDate, value_)),
+                                 PropertyConstness::kMutable);
 }
 
 template <typename BaseT>
@@ -6828,7 +6894,7 @@ VirtualObject* MaglevReducer<BaseT>::CreateUninitializedHeapNumber() {
   VirtualObject* vobj = NodeBase::New<VirtualObject>(
       zone(), 0, NewObjectId(), zone(), &Shape::kObjectLayout, map, slot_count);
   vobj->set(offsetof(HeapObject, map_), GetConstant(map));
-  vobj->set(offsetof(HeapNumber, value_), GetFloat64Constant(Float64(0.0)));
+  vobj->set(offsetof(HeapNumber, value_), GetFloat64Constant(i::Float64(0.0)));
   return vobj;
 }
 
@@ -7116,10 +7182,10 @@ VirtualObject* MaglevReducer<BaseT>::CreateContext(
   using Shape = ContextShape;
   SBXCHECK_GE(length, Context::MIN_CONTEXT_SLOTS);
   DCHECK_EQ(Context::SizeFor(length) % FieldSizeOf(Shape::kBodyFieldType), 0);
-  DCHECK_EQ(Shape::header_slot_count + length,
+  int slot_count =
+      Shape::header_slot_count + (length - Context::MIN_CONTEXT_SLOTS);
+  DCHECK_EQ(slot_count,
             Context::SizeFor(length) / FieldSizeOf(Shape::kBodyFieldType));
-
-  int slot_count = Shape::header_slot_count + length;
   VirtualObject* vobj = NodeBase::New<VirtualObject>(
       zone(), 0, NewObjectId(), zone(), &Shape::kObjectLayout, map, slot_count);
 
@@ -8612,14 +8678,7 @@ MaybeReduceResult MaglevReducer<BaseT>::TryReduceBuiltin(
 
   const compiler::FeedbackSource saved_feedback = current_speculation_feedback_;
   const SpeculationMode saved_mode = current_speculation_mode_;
-  SpeculationMode mode = SpeculationMode::kDisallowSpeculation;
-  if (feedback_source.IsValid()) {
-    compiler::ProcessedFeedback const& processed_feedback =
-        broker_->GetFeedbackForCall(feedback_source);
-    if (!processed_feedback.IsInsufficient()) {
-      mode = processed_feedback.AsCall().speculation_mode();
-    }
-  }
+  SpeculationMode mode = broker_->GetSpeculationModeForCall(feedback_source);
   if (mode != SpeculationMode::kDisallowSpeculation) {
     current_speculation_feedback_ = feedback_source;
     current_speculation_mode_ = mode;

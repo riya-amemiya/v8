@@ -163,23 +163,11 @@
   # Begin Temporal test expectations
   # Temporal work is tracked in b/42201538
 
-  # DateTimeFormat doesn't respect hourCycle for Temporal
-  # b/468559222
-  'intl402/Temporal/Instant/prototype/toLocaleString/hourcycle': [FAIL],
-  'intl402/Temporal/PlainDateTime/prototype/toLocaleString/hourcycle': [FAIL],
-  'intl402/Temporal/PlainTime/prototype/toLocaleString/hourcycle': [FAIL],
-  'intl402/Temporal/ZonedDateTime/prototype/toLocaleString/hourcycle': [FAIL],
-
   # ICU4X and ICU4C do not implement the same algorithm for Chinese
   # b/434224293
   'intl402/DateTimeFormat/prototype/formatToParts/compare-to-temporal-lunisolar': [FAIL],
 
-  # https://crbug.com/594760142 - TZDB 2026d+ split CST6CDT/EST5EDT/MST7MDT/PST8PDT
-  # into primary zones, but upstream test262 links.js still expects them as links.
-  'intl402/Temporal/ZonedDateTime/links': [FAIL],
-
   # https://crbug.com/494306044
-  'built-ins/Temporal/Duration/from/argument-duration-out-of-range': [FAIL],
   'built-ins/Temporal/Duration/from/argument-string-invalid': [FAIL],
   'built-ins/Temporal/Instant/from/argument-string-invalid': [FAIL],
   'built-ins/Temporal/PlainDate/from/argument-string-invalid': [FAIL],
@@ -312,6 +300,11 @@
   'intl402/Locale/prototype/firstDayOfWeek/valid-options': [FAIL],
   'intl402/Locale/prototype/numberingSystem/canonicalize-case': [FAIL],
 
+  # https://crbug.com/599326758
+  'intl402/PluralRules/prototype/select/bigint': [FAIL],
+  'intl402/PluralRules/prototype/select/string-rounding-mode': [FAIL],
+  'intl402/PluralRules/prototype/selectRange/bigint': [FAIL],
+
   ######################## NEEDS INVESTIGATION ###########################
 
   # https://bugs.chromium.org/p/v8/issues/detail?id=7833
@@ -319,9 +312,6 @@
   'built-ins/Atomics/wait/undefined-index-defaults-to-zero': [SKIP],
 
   ##################### DELIBERATE INCOMPATIBILITIES #####################
-
-  # https://github.com/tc39/ecma262/pull/889
-  'annexB/language/function-code/block-decl-func-skip-arguments': [FAIL],
 
   # https://tc39.es/ecma262/#sec-web-compat-blockdeclarationinstantiation
   'annexB/language/function-code/block-decl-nested-blocks-with-fun-decl': [FAIL],
@@ -359,11 +349,6 @@
 
   # https://github.com/tc39/test262/pull/3987
   'language/module-code/import-attributes/allow-nlt-before-with': [FAIL],
-
-  # https://crbug.com/517575874: Outdated expectations for \A, \z, \Z in
-  # Unicode mode (valid assertions per proposal-regexp-buffer-boundaries).
-  'built-ins/RegExp/unicode_restricted_identity_escape_alpha': [FAIL],
-  'staging/sm/RegExp/unicode-disallow-extended': [FAIL],
 
   ############################ SKIPPED TESTS #############################
 

@@ -10,6 +10,7 @@
 
 #include "include/cppgc/allocation.h"
 #include "include/cppgc/visitor.h"
+#include "include/v8-context.h"
 #include "include/v8-cppgc.h"
 #include "src/api/api-inl.h"
 #include "src/base/logging.h"
@@ -36,6 +37,8 @@ const size_t MicrotaskQueue::kSizeOffset = OFFSET_OF(MicrotaskQueue, size_);
 const size_t MicrotaskQueue::kStartOffset = OFFSET_OF(MicrotaskQueue, start_);
 const size_t MicrotaskQueue::kFinishedMicrotaskCountOffset =
     OFFSET_OF(MicrotaskQueue, finished_microtask_count_);
+const size_t MicrotaskQueue::kIsRunningMicrotasksOffset =
+    OFFSET_OF(MicrotaskQueue, is_running_microtasks_);
 
 const intptr_t MicrotaskQueue::kMinimumCapacity = 8;
 
@@ -277,6 +280,11 @@ int MicrotaskQueue::RunMicrotasks(Isolate* isolate) {
 
   int processed_microtask_count;
   {
+    // Microtasks run asynchronously after the JS call stack or embedder scope
+    // that triggers the checkpoint, so establish an empty-context barrier to
+    // prevent outer JS frames and enclosing BackupIncumbentScopes from bleeding
+    // into GetIncumbentContext() during microtask execution.
+    v8::Context::BackupIncumbentScope incumbent_barrier(isolate, {});
     HandleScopeImplementer::EnteredContextRewindScope rewind_scope(
         isolate->handle_scope_implementer());
     TRACE_EVENT_BEGIN("v8.execute", "RunMicrotasks");

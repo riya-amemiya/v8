@@ -2,6 +2,8 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
+#include <iterator>
+
 #include "src/base/overflowing-math.h"
 #include "src/codegen/assembler-inl.h"
 #include "src/codegen/callable.h"
@@ -2003,11 +2005,7 @@ CodeGenerator::CodeGenResult CodeGenerator::AssembleArchInstruction(
       break;
     }
     case kIA32F64x2PromoteLowF32x4: {
-      if (HasAddressingMode(instr)) {
-        __ Cvtps2pd(i.OutputSimd128Register(), i.MemoryOperand());
-      } else {
-        __ Cvtps2pd(i.OutputSimd128Register(), i.InputSimd128Register(0));
-      }
+      __ Cvtps2pd(i.OutputSimd128Register(), i.InputSimd128Register(0));
       break;
     }
     case kIA32F32x4DemoteF64x2Zero: {
@@ -3478,13 +3476,15 @@ CodeGenerator::CodeGenResult CodeGenerator::AssembleArchInstruction(
     case kSSES8x16TransposeLow: {
       XMMRegister dst = i.OutputSimd128Register();
       DCHECK_EQ(dst, i.InputSimd128Register(0));
-      __ psllw(dst, 8);
       if (instr->InputCount() == 1) {
+        __ psllw(dst, 8);
         __ movups(kScratchDoubleReg, dst);
       } else {
         DCHECK_EQ(2, instr->InputCount());
+        // Read input 1 before shifting dst, since they may alias.
         __ movups(kScratchDoubleReg, i.InputOperand(1));
         __ psllw(kScratchDoubleReg, 8);
+        __ psllw(dst, 8);
       }
       __ psrlw(dst, 8);
       __ orps(dst, kScratchDoubleReg);
@@ -3508,13 +3508,15 @@ CodeGenerator::CodeGenResult CodeGenerator::AssembleArchInstruction(
     case kSSES8x16TransposeHigh: {
       XMMRegister dst = i.OutputSimd128Register();
       DCHECK_EQ(dst, i.InputSimd128Register(0));
-      __ psrlw(dst, 8);
       if (instr->InputCount() == 1) {
+        __ psrlw(dst, 8);
         __ movups(kScratchDoubleReg, dst);
       } else {
         DCHECK_EQ(2, instr->InputCount());
+        // Read input 1 before shifting dst, since they may alias.
         __ movups(kScratchDoubleReg, i.InputOperand(1));
         __ psrlw(kScratchDoubleReg, 8);
+        __ psrlw(dst, 8);
       }
       __ psllw(kScratchDoubleReg, 8);
       __ orps(dst, kScratchDoubleReg);
@@ -4275,8 +4277,8 @@ void CodeGenerator::AssembleConstructFrame() {
       for (Register reg : base::Reversed(regs_to_save)) {
         __ push(reg);
       }
-      __ sub(esp, Immediate(arraysize(wasm::kFpParamRegisters) * kSimd128Size));
-      for (size_t i = 0; i < arraysize(wasm::kFpParamRegisters); i++) {
+      __ sub(esp, Immediate(std::size(wasm::kFpParamRegisters) * kSimd128Size));
+      for (size_t i = 0; i < std::size(wasm::kFpParamRegisters); i++) {
         __ Movdqu(Operand(esp, kSimd128Size * i), wasm::kFpParamRegisters[i]);
       }
       __ mov(WasmHandleStackOverflowDescriptor::GapRegister(),
@@ -4301,10 +4303,10 @@ void CodeGenerator::AssembleConstructFrame() {
       // So either way, we can just ignore any references and record an empty
       // safepoint here.
       RecordSafepointWithoutTaggedSlots();
-      for (size_t i = 0; i < arraysize(wasm::kFpParamRegisters); i++) {
+      for (size_t i = 0; i < std::size(wasm::kFpParamRegisters); i++) {
         __ Movdqu(wasm::kFpParamRegisters[i], Operand(esp, kSimd128Size * i));
       }
-      __ add(esp, Immediate(arraysize(wasm::kFpParamRegisters) * kSimd128Size));
+      __ add(esp, Immediate(std::size(wasm::kFpParamRegisters) * kSimd128Size));
       for (Register reg : regs_to_save) {
         __ pop(reg);
       }

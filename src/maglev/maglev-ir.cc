@@ -50,7 +50,6 @@
 #include "src/maglev/maglev-regalloc-data.h"
 #endif
 #include "src/maglev/maglev-compilation-unit.h"
-#include "src/maglev/maglev-graph-builder.h"
 #include "src/maglev/maglev-graph-labeller.h"
 #include "src/maglev/maglev-graph-processor.h"
 #include "src/maglev/maglev-ir-inl.h"
@@ -643,6 +642,8 @@ bool ValueNode::MayBeHoleOrUndefinedNan() const {
 
     case Opcode::kFloat64Constant:
       return Cast<Float64Constant>()->value().is_signalling_nan();
+    case Opcode::kTurboshaftFloat64Constant:
+      return Cast<TurboshaftFloat64Constant>()->value().is_signalling_nan();
     case Opcode::kHoleyFloat64Constant:
       return Cast<HoleyFloat64Constant>()->value().is_signalling_nan();
 
@@ -1661,7 +1662,7 @@ void AllocateElementsArray::GenerateCode(MaglevAssembler* masm,
     if (IsDoubleElementsKind(elements_kind_)) {
       MaglevAssembler::TemporaryRegisterScope double_temps(masm);
       DoubleRegister double_hole = double_temps.AcquireDouble();
-      __ Move(double_hole, Float64::hole_nan());
+      __ Move(double_hole, i::Float64::hole_nan());
       __ bind(&loop);
       __ DecrementInt32(length);
       __ StoreFixedDoubleArrayElement(elements, length, double_hole);
@@ -2063,17 +2064,30 @@ void CheckedInt32ToUint32::GenerateCode(MaglevAssembler* masm,
 void CheckedIntPtrToUint32::SetValueLocationConstraints() {
   UseRegister(ValueInput());
   DefineSameAsFirst(this);
+#ifdef V8_TARGET_ARCH_64_BIT
   set_temporaries_needed(1);
+#endif
 }
 
 void CheckedIntPtrToUint32::GenerateCode(MaglevAssembler* masm,
                                          const ProcessingState& state) {
+  Register value = ToRegister(ValueInput());
+  DCHECK_EQ(value, ToRegister(result()));
+#ifdef V8_TARGET_ARCH_64_BIT
   MaglevAssembler::TemporaryRegisterScope temps(masm);
   Register scratch = temps.Acquire();
-  __ Move(scratch, std::numeric_limits<uint32_t>::max());
+  __ Move(scratch, static_cast<intptr_t>(std::numeric_limits<uint32_t>::max()));
   __ CompareIntPtrAndJumpIf(
-      ToRegister(ValueInput()), scratch, kUnsignedGreaterThan,
+      value, scratch, kUnsignedGreaterThan,
       __ GetDeoptLabel(this, DeoptimizeReason::kNotUint32));
+  if constexpr (!IsZeroExtendedRepresentation(ValueRepresentation::kUint32)) {
+    __ SignExtend32To64Bits(value, value);
+  }
+#else
+  __ CompareInt32AndJumpIf(
+      value, 0, kLessThan,
+      __ GetDeoptLabel(this, DeoptimizeReason::kNotUint32));
+#endif
 }
 
 void UnsafeInt32ToUint32::SetValueLocationConstraints() {
@@ -2336,7 +2350,7 @@ void JumpToFailIfNotHeapNumberOrOddball(MaglevAssembler* masm, Register value,
     Label done;
     __ LoadMap(map, value);
     __ CompareRoot(map, RootIndex::kHeapNumberMap);
-    __ JumpIf(kEqual, &done);
+    __ JumpIf(kEqual, &done, Label::kNear);
     __ CompareRoot(map, RootIndex::kBooleanMap);
     if (fail) {
       __ JumpIf(kNotEqual, fail);
@@ -2353,7 +2367,7 @@ void JumpToFailIfNotHeapNumberOrOddball(MaglevAssembler* masm, Register value,
     Label done;
     __ LoadMap(map, value);
     __ CompareRoot(map, RootIndex::kHeapNumberMap);
-    __ JumpIf(kEqual, &done);
+    __ JumpIf(kEqual, &done, Label::kNear);
     __ CompareRoot(map, RootIndex::kUndefinedMap);
     if (fail) {
       __ JumpIf(kNotEqual, fail);
@@ -2384,7 +2398,8 @@ void TryUnboxNumberOrOddball(MaglevAssembler* masm, DoubleRegister dst,
   // If Smi, convert to Float64.
   __ SmiToInt32(clobbered_src);
   __ Int32ToDouble(dst, clobbered_src);
-  __ Jump(&done);
+  __ Jump(&done,
+          v8_flags.debug_code ? Label::Distance::kFar : Label::Distance::kNear);
   __ bind(&is_not_smi);
   JumpToFailIfNotHeapNumberOrOddball(masm, clobbered_src, assumed_input_type,
                                      fail);
@@ -2434,7 +2449,8 @@ void CheckedNumberOrOddballToHoleyFloat64::GenerateCode(
   // If Smi, convert to Float64.
   __ SmiToInt32(src);
   __ Int32ToDouble(dst, src);
-  __ Jump(&done);
+  __ Jump(&done,
+          v8_flags.debug_code ? Label::Distance::kFar : Label::Distance::kNear);
   __ bind(&is_not_smi);
   JumpToFailIfNotHeapNumberOrOddball(masm, src, assumed_input_type(), fail);
   __ LoadHeapNumberOrOddballValue(dst, src);
@@ -2481,7 +2497,8 @@ void UnsafeNumberOrOddballToHoleyFloat64::GenerateCode(
   // If Smi, convert to Float64.
   __ SmiToInt32(src);
   __ Int32ToDouble(dst, src);
-  __ Jump(&done);
+  __ Jump(&done,
+          v8_flags.debug_code ? Label::Distance::kFar : Label::Distance::kNear);
   __ bind(&is_not_smi);
   JumpToFailIfNotHeapNumberOrOddball(masm, src, assumed_input_type(), nullptr);
   __ LoadHeapNumberOrOddballValue(dst, src);
@@ -2506,7 +2523,8 @@ void CheckedNumberToInt32::GenerateCode(MaglevAssembler* masm,
   // Check if Smi.
   __ JumpIfNotSmi(value, &is_not_smi, Label::kNear);
   __ SmiToInt32(ToRegister(result()), value);
-  __ Jump(&done);
+  __ Jump(&done,
+          v8_flags.debug_code ? Label::Distance::kFar : Label::Distance::kNear);
   __ bind(&is_not_smi);
   // Check if Number.
   JumpToFailIfNotHeapNumberOrOddball(masm, value, NodeType::kNumber,
@@ -3254,7 +3272,7 @@ void GenerateWord32Compare(MaglevAssembler* masm, Input left, Input right,
   // TODO(leszeks): Investigate loading existing materialisations of roots here,
   // if available.
   __ LoadRoot(result, RootIndex::kFalseValue);
-  __ Jump(&end);
+  __ Jump(&end, Label::kNear);
   {
     __ bind(&is_true);
     __ LoadRoot(result, RootIndex::kTrueValue);
@@ -3301,7 +3319,7 @@ void Int32ToBoolean::GenerateCode(MaglevAssembler* masm,
   // TODO(leszeks): Investigate loading existing materialisations of roots here,
   // if available.
   __ LoadRoot(result, flip() ? RootIndex::kTrueValue : RootIndex::kFalseValue);
-  __ Jump(&end);
+  __ Jump(&end, Label::kNear);
   {
     __ bind(&is_true);
     __ LoadRoot(result,
@@ -3324,7 +3342,7 @@ void IntPtrToBoolean::GenerateCode(MaglevAssembler* masm,
   // TODO(leszeks): Investigate loading existing materialisations of roots here,
   // if available.
   __ LoadRoot(result, flip() ? RootIndex::kTrueValue : RootIndex::kFalseValue);
-  __ Jump(&end);
+  __ Jump(&end, Label::kNear);
   {
     __ bind(&is_true);
     __ LoadRoot(result,
@@ -3351,7 +3369,7 @@ void Float64Compare::GenerateCode(MaglevAssembler* masm,
   // TODO(leszeks): Investigate loading existing materialisations of roots here,
   // if available.
   __ LoadRoot(result, RootIndex::kTrueValue);
-  __ Jump(&end);
+  __ Jump(&end, Label::kNear);
   {
     __ bind(&is_false);
     __ LoadRoot(result, RootIndex::kFalseValue);
@@ -3375,23 +3393,25 @@ void Float64SameValue::GenerateCode(MaglevAssembler* masm,
   DoubleRegister right = ToDoubleRegister(RightInput());
   Register result = ToRegister(this->result());
   Label is_true, is_false, maybe_nan, end;
-  __ CompareFloat64AndJumpIf(left, right, kNotEqual, &is_false, &maybe_nan);
+  __ CompareFloat64AndJumpIf(left, right, kNotEqual, &is_false, &maybe_nan,
+                             Label::kNear);
   // Two doubles that compare equal have the same bits, except for +0 and -0.
   // Those differ in their sign bit, so comparing the high words is enough.
   __ Float64ExtractHighWord32(left_bits, left);
   __ Float64ExtractHighWord32(right_bits, right);
-  __ CompareInt32AndJumpIf(left_bits, right_bits, kNotEqual, &is_false);
-  __ Jump(&is_true);
+  __ CompareInt32AndJumpIf(left_bits, right_bits, kNotEqual, &is_false,
+                           Label::kNear);
+  __ Jump(&is_true, Label::kNear);
   {
     // The comparison above was unordered, so at least one side is a NaN. NaN is
     // same-value as itself, but not as any other value.
     __ bind(&maybe_nan);
-    __ JumpIfNotNan(left, &is_false);
-    __ JumpIfNotNan(right, &is_false);
+    __ JumpIfNotNan(left, &is_false, Label::kNear);
+    __ JumpIfNotNan(right, &is_false, Label::kNear);
   }
   __ bind(&is_true);
   __ LoadRoot(result, RootIndex::kTrueValue);
-  __ Jump(&end);
+  __ Jump(&end, Label::kNear);
   {
     __ bind(&is_false);
     __ LoadRoot(result, RootIndex::kFalseValue);
@@ -3436,7 +3456,7 @@ void Float64ToBoolean::GenerateCode(MaglevAssembler* masm,
                              Label::Distance::kNear);
 
   __ LoadRoot(result, flip() ? RootIndex::kFalseValue : RootIndex::kTrueValue);
-  __ Jump(&end);
+  __ Jump(&end, Label::kNear);
   {
     __ bind(&is_false);
     __ LoadRoot(result,
@@ -3729,7 +3749,7 @@ void LoadTaggedFieldByFieldIndex::GenerateCode(MaglevAssembler* masm,
                   result_reg, object, field_index, scale,
                   JSObject::kHeaderSize -
                       (kIsDoubleBit << (kTaggedSizeLog2 - 1)));
-              __ Jump(&loaded_field);
+              __ Jump(&loaded_field, Label::kNear);
             }
 
             __ bind(&if_outofobject);
@@ -3749,7 +3769,6 @@ void LoadTaggedFieldByFieldIndex::GenerateCode(MaglevAssembler* masm,
                   result_reg, property_array, field_index, scale,
                   OFFSET_OF_DATA_START(FixedArray) -
                       ((2 - kIsDoubleBit) << (kTaggedSizeLog2 - 1)));
-              __ Jump(&loaded_field);
             }
 
             __ bind(&loaded_field);
@@ -3899,7 +3918,7 @@ void StoreFixedDoubleArrayElementT<Derived, value_input_rep>::GenerateCode(
     MaglevAssembler::TemporaryRegisterScope temps(masm);
     Register scratch = temps.Acquire();
     Label done;
-    __ JumpIfNotHoleNan(value, scratch, &done);
+    __ JumpIfNotHoleNan(value, scratch, &done, Label::kNear);
     __ Move(value, UndefinedNan());
     __ bind(&done);
 #endif  // V8_ENABLE_UNDEFINED_DOUBLE
@@ -3931,7 +3950,7 @@ void StoreFixedDoubleArrayHole::GenerateCode(MaglevAssembler* masm,
   }
   MaglevAssembler::TemporaryRegisterScope temps(masm);
   DoubleRegister hole = temps.AcquireDouble();
-  __ Move(hole, Float64::hole_nan());
+  __ Move(hole, i::Float64::hole_nan());
   __ StoreFixedDoubleArrayElement(elements, index, hole);
 }
 
@@ -4261,7 +4280,7 @@ void LoadDoubleDataViewElement::GenerateCode(MaglevAssembler* masm,
     __ LoadFloatDataViewElement(result_reg, data_pointer, index,
                                 external_array_type(),
                                 /*reverse_byte_order=*/false);
-    __ Jump(&done);
+    __ Jump(&done, Label::kNear);
     // We should swap the bytes if big endian.
     __ bind(*reverse_byte_order);
     __ LoadFloatDataViewElement(result_reg, data_pointer, index,
@@ -4319,7 +4338,7 @@ void StoreDoubleDataViewElement::GenerateCode(MaglevAssembler* masm,
     __ StoreFloatDataViewElement(value, data_pointer, index,
                                  external_array_type(),
                                  /*reverse_byte_order=*/false);
-    __ Jump(&done);
+    __ Jump(&done, Label::kNear);
     // We should swap the bytes if big endian.
     __ bind(*reverse_byte_order);
     __ StoreFloatDataViewElement(value, data_pointer, index,
@@ -4551,7 +4570,7 @@ void CheckCacheIndicesNotCleared::GenerateCode(MaglevAssembler* masm,
   Label done;
   // If the cache length is zero, we don't have any indices, so we know this is
   // ok even though the indices are the empty array.
-  __ CompareInt32AndJumpIf(length, 0, kEqual, &done);
+  __ CompareInt32AndJumpIf(length, 0, kEqual, &done, Label::kNear);
   // Otherwise, an empty array with non-zero required length is not valid.
   __ JumpIfRoot(indices, RootIndex::kEmptyFixedArray,
                 __ GetDeoptLabel(this, DeoptimizeReason::kWrongEnumIndices));
@@ -4754,7 +4773,9 @@ void CheckStringOrStringWrapper::GenerateCode(MaglevAssembler* masm,
   MaglevAssembler::TemporaryRegisterScope temps(masm);
   Register scratch = temps.Acquire();
 
-  __ JumpIfString(object, &done);
+  __ JumpIfString(
+      object, &done,
+      v8_flags.debug_code ? Label::Distance::kFar : Label::Distance::kNear);
   __ JumpIfNotObjectType(object, InstanceType::JS_PRIMITIVE_WRAPPER_TYPE,
                          deopt);
   __ LoadMap(scratch, object);
@@ -4766,7 +4787,6 @@ void CheckStringOrStringWrapper::GenerateCode(MaglevAssembler* masm,
                            deopt);
   __ CompareInt32AndJumpIf(scratch, SLOW_STRING_WRAPPER_ELEMENTS, kGreaterThan,
                            deopt);
-  __ Jump(&done);
   __ bind(&done);
 }
 
@@ -4784,7 +4804,9 @@ void CheckStringOrOddball::GenerateCode(MaglevAssembler* masm,
   }
 
   Label done;
-  __ JumpIfObjectType(object, InstanceType::ODDBALL_TYPE, &done);
+  __ JumpIfObjectType(
+      object, InstanceType::ODDBALL_TYPE, &done,
+      v8_flags.debug_code ? Label::Distance::kFar : Label::Distance::kNear);
   __ JumpIfNotString(
       object, __ GetDeoptLabel(this, DeoptimizeReason::kNotAStringOrOddball));
 
@@ -4834,7 +4856,6 @@ void CheckJSReceiverOrNullOrUndefined::GenerateCode(
       object, FIRST_JS_RECEIVER_TYPE, LAST_JS_RECEIVER_TYPE,
       __ GetDeoptLabel(
           this, DeoptimizeReason::kNotAJavaScriptObjectOrNullOrUndefined));
-  __ Jump(&done);
   __ bind(&done);
 }
 
@@ -4881,7 +4902,8 @@ void ConvertHoleToUndefined::GenerateCode(MaglevAssembler* masm,
                                           const ProcessingState& state) {
   Label done;
   DCHECK_EQ(ToRegister(ObjectInput()), ToRegister(result()));
-  __ JumpIfNotRoot(ToRegister(ObjectInput()), RootIndex::kTheHoleValue, &done);
+  __ JumpIfNotRoot(ToRegister(ObjectInput()), RootIndex::kTheHoleValue, &done,
+                   Label::kNear);
   __ LoadRoot(ToRegister(result()), RootIndex::kUndefinedValue);
   __ bind(&done);
 }
@@ -4907,7 +4929,9 @@ void ConvertReceiver::GenerateCode(MaglevAssembler* masm,
   // If {receiver} is not primitive, no need to move it to {result}, since
   // they share the same register.
   DCHECK_EQ(receiver, ToRegister(result()));
-  __ JumpIfJSAnyIsNotPrimitive(receiver, &done);
+  __ JumpIfJSAnyIsNotPrimitive(
+      receiver, &done,
+      v8_flags.debug_code ? Label::Distance::kFar : Label::Distance::kNear);
 
   compiler::JSHeapBroker* broker = masm->compilation_info()->broker();
   if (mode_ != ConvertReceiverMode::kNotNullOrUndefined) {
@@ -4921,7 +4945,8 @@ void ConvertReceiver::GenerateCode(MaglevAssembler* masm,
     // Patch receiver to global proxy.
     __ Move(ToRegister(result()),
             native_context_.global_proxy_object(broker).object());
-    __ Jump(&done);
+    __ Jump(&done, v8_flags.debug_code ? Label::Distance::kFar
+                                       : Label::Distance::kNear);
   }
 
   __ bind(&convert_to_object);
@@ -5398,7 +5423,7 @@ void LogicalNot::GenerateCode(MaglevAssembler* masm,
   __ JumpIf(__ IsRootConstant(ValueInput(), RootIndex::kTrueValue),
             &return_false);
   __ LoadRoot(ToRegister(result()), RootIndex::kTrueValue);
-  __ Jump(&done);
+  __ Jump(&done, Label::kNear);
 
   __ bind(&return_false);
   __ LoadRoot(ToRegister(result()), RootIndex::kFalseValue);
@@ -6132,7 +6157,7 @@ void GenerateHoleyFloat64ToHeapNumberOrUndefined(
           result, done));
 #ifdef V8_ENABLE_UNDEFINED_DOUBLE
   Label not_undefined;
-  __ JumpIfNotUndefinedNan(value, result, &not_undefined);
+  __ JumpIfNotUndefinedNan(value, result, &not_undefined, Label::kNear);
   __ LoadRoot(result, RootIndex::kUndefinedValue);
   __ Jump(*done, Label::kNear);
   __ bind(&not_undefined);
@@ -6550,11 +6575,12 @@ void StringSlice::GenerateCode(MaglevAssembler* masm,
         if (index != length) __ Move(index, length);
       } else if (*constant > 0) {
         DCHECK_EQ(ToRegister(input(input_index)), index);
-        __ CompareInt32AndJumpIf(index, length, kLessThan, &done);
+        __ CompareInt32AndJumpIf(index, length, kLessThan, &done, Label::kNear);
         __ Move(index, length);
       } else if (*constant < 0) {
         __ AddInt32(index, length, *constant);
-        __ CompareInt32AndJumpIf(index, 0, kGreaterThanEqual, &done);
+        __ CompareInt32AndJumpIf(index, 0, kGreaterThanEqual, &done,
+                                 Label::kNear);
         __ Move(index, 0);
       } else {
         DCHECK_EQ(ToRegister(input(input_index)), index);
@@ -6564,17 +6590,17 @@ void StringSlice::GenerateCode(MaglevAssembler* masm,
     }
 
     Label is_neg;
-    __ CompareInt32AndJumpIf(index, 0, kLessThan, &is_neg);
+    __ CompareInt32AndJumpIf(index, 0, kLessThan, &is_neg, Label::kNear);
 
     // index >= 0
-    __ CompareInt32AndJumpIf(index, length, kLessThan, &done);
+    __ CompareInt32AndJumpIf(index, length, kLessThan, &done, Label::kNear);
     __ Move(index, length);
-    __ Jump(&done);
+    __ Jump(&done, Label::kNear);
 
     __ bind(&is_neg);
     // index < 0
     __ AddInt32(index, length);
-    __ CompareInt32AndJumpIf(index, 0, kGreaterThanEqual, &done);
+    __ CompareInt32AndJumpIf(index, 0, kGreaterThanEqual, &done, Label::kNear);
     __ Move(index, 0);
 
     __ bind(&done);
@@ -6583,12 +6609,14 @@ void StringSlice::GenerateCode(MaglevAssembler* masm,
   clamp(end, kEndIndexIndex);
 
   Label empty_string;
-  __ CompareInt32AndJumpIf(end, start, kLessThanEqual, &empty_string);
+  __ CompareInt32AndJumpIf(
+      end, start, kLessThanEqual, &empty_string,
+      v8_flags.debug_code ? Label::Distance::kFar : Label::Distance::kNear);
 
   __ CallBuiltin<Builtin::kStringSubstring>(string, start, end);
 
   Label done_all;
-  __ Jump(&done_all);
+  __ Jump(&done_all, Label::kNear);
 
   __ bind(&empty_string);
   __ LoadRoot(kReturnRegister0, RootIndex::kempty_string);
@@ -6813,8 +6841,12 @@ void StringEqual::GenerateCode(MaglevAssembler* masm,
     // This code is only used for strict equality. If either left or right is
     // not a string, then they must be non-equal (they cannot be the same
     // oddball, since that was checked above).
-    __ JumpIfNotString(left, &if_not_equal);
-    __ JumpIfNotString(right, &if_not_equal);
+    __ JumpIfNotString(
+        left, &if_not_equal,
+        v8_flags.debug_code ? Label::Distance::kFar : Label::Distance::kNear);
+    __ JumpIfNotString(
+        right, &if_not_equal,
+        v8_flags.debug_code ? Label::Distance::kFar : Label::Distance::kNear);
   }
   __ StringLength(left_length, left);
   __ StringLength(right_length, right);
@@ -6895,7 +6927,7 @@ void TaggedEqual::GenerateCode(MaglevAssembler* masm,
     __ JumpIf(kEqual, &if_equal, Label::Distance::kNear);
   }
   __ LoadRoot(ToRegister(result()), RootIndex::kFalseValue);
-  __ Jump(&done);
+  __ Jump(&done, Label::kNear);
   __ bind(&if_equal);
   __ LoadRoot(ToRegister(result()), RootIndex::kTrueValue);
   __ bind(&done);
@@ -6916,7 +6948,7 @@ void TaggedNotEqual::GenerateCode(MaglevAssembler* masm,
     __ JumpIf(kEqual, &if_equal, Label::Distance::kNear);
   }
   __ LoadRoot(ToRegister(result()), RootIndex::kTrueValue);
-  __ Jump(&done);
+  __ Jump(&done, Label::kNear);
   __ bind(&if_equal);
   __ LoadRoot(ToRegister(result()), RootIndex::kFalseValue);
   __ bind(&done);
@@ -6988,7 +7020,7 @@ void ToBoolean::GenerateCode(MaglevAssembler* masm,
   __ ToBoolean(object, check_type(), object_is_true, object_is_false, true);
   __ bind(*object_is_true);
   __ LoadRoot(return_value, RootIndex::kTrueValue);
-  __ Jump(&done);
+  __ Jump(&done, Label::kNear);
   __ bind(*object_is_false);
   __ LoadRoot(return_value, RootIndex::kFalseValue);
   __ bind(&done);
@@ -7007,7 +7039,7 @@ void ToBooleanLogicalNot::GenerateCode(MaglevAssembler* masm,
   __ ToBoolean(object, check_type(), object_is_true, object_is_false, true);
   __ bind(*object_is_true);
   __ LoadRoot(return_value, RootIndex::kFalseValue);
-  __ Jump(&done);
+  __ Jump(&done, Label::kNear);
   __ bind(*object_is_false);
   __ LoadRoot(return_value, RootIndex::kTrueValue);
   __ bind(&done);
@@ -7528,8 +7560,8 @@ void Int32ToUint8Clamped::GenerateCode(MaglevAssembler* masm,
   Register result_reg = ToRegister(result());
   DCHECK_EQ(value, result_reg);
   Label min, done;
-  __ CompareInt32AndJumpIf(value, 0, kLessThanEqual, &min);
-  __ CompareInt32AndJumpIf(value, 255, kLessThanEqual, &done);
+  __ CompareInt32AndJumpIf(value, 0, kLessThanEqual, &min, Label::kNear);
+  __ CompareInt32AndJumpIf(value, 255, kLessThanEqual, &done, Label::kNear);
   __ Move(result_reg, 255);
   __ Jump(&done, Label::Distance::kNear);
   __ bind(&min);
@@ -7666,7 +7698,7 @@ void CheckedNumberOrOddballToUint8Clamped::GenerateCode(
   DoubleRegister double_value = temps.AcquireDouble();
   Label is_not_smi, min, max, done;
   // Check if Smi.
-  __ JumpIfNotSmi(value, &is_not_smi);
+  __ JumpIfNotSmi(value, &is_not_smi, Label::kNear);
   // If Smi, convert to Int32.
   __ SmiToInt32(value);
   // Clamp.
@@ -9161,7 +9193,7 @@ void HoleyFloat64IsUndefinedOrHole::GenerateCode(MaglevAssembler* masm,
   __ JumpIfUndefinedNan(value, scratch, *if_undefined_or_hole, Label::kNear);
   __ JumpIfHoleNan(value, scratch, *if_undefined_or_hole, Label::kNear);
   __ LoadRoot(ToRegister(result()), RootIndex::kFalseValue);
-  __ Jump(&done);
+  __ Jump(&done, Label::kNear);
   __ bind(*if_undefined_or_hole);
   __ LoadRoot(ToRegister(result()), RootIndex::kTrueValue);
   __ bind(&done);
@@ -9182,7 +9214,7 @@ void HoleyFloat64IsHole::GenerateCode(MaglevAssembler* masm,
   Label done, if_not_hole;
   __ JumpIfNotHoleNan(value, scratch, &if_not_hole, Label::kNear);
   __ LoadRoot(ToRegister(result()), RootIndex::kTrueValue);
-  __ Jump(&done);
+  __ Jump(&done, Label::kNear);
   __ bind(&if_not_hole);
   __ LoadRoot(ToRegister(result()), RootIndex::kFalseValue);
   __ bind(&done);
@@ -9476,6 +9508,10 @@ void Int32Constant::PrintParams(std::ostream& os) const {
   os << "(" << value() << ")";
 }
 
+void TurboshaftInt32Constant::PrintParams(std::ostream& os) const {
+  os << "(" << value() << ")";
+}
+
 void Uint32Constant::PrintParams(std::ostream& os) const {
   os << "(" << value() << ")";
 }
@@ -9486,7 +9522,7 @@ void IntPtrConstant::PrintParams(std::ostream& os) const {
 
 namespace {
 
-void PrintFloat64(std::ostream& os, Float64 value) {
+void PrintFloat64(std::ostream& os, i::Float64 value) {
   if (value.is_nan()) {
     os << "(NaN [0x" << std::hex << value.get_bits() << std::dec << "]";
     if (value.is_hole_nan()) {
@@ -9514,6 +9550,10 @@ void Float64Constant::PrintParams(std::ostream& os) const {
 }
 
 void HoleyFloat64Constant::PrintParams(std::ostream& os) const {
+  PrintFloat64(os, value());
+}
+
+void TurboshaftFloat64Constant::PrintParams(std::ostream& os) const {
   PrintFloat64(os, value());
 }
 
@@ -9773,11 +9813,19 @@ void LoadContextSlot::PrintParams(std::ostream& os) const {
 }
 
 void LoadFloat64::PrintParams(std::ostream& os) const {
-  os << "(0x" << std::hex << offset() << std::dec << ")";
+  os << "(0x" << std::hex << offset() << std::dec;
+  if (is_const()) {
+    os << ", is_const";
+  }
+  os << ")";
 }
 
 void LoadInt32::PrintParams(std::ostream& os) const {
-  os << "(0x" << std::hex << offset() << std::dec << ")";
+  os << "(0x" << std::hex << offset() << std::dec;
+  if (is_const()) {
+    os << ", is_const";
+  }
+  os << ")";
 }
 
 void LoadUint32::PrintParams(std::ostream& os) const {

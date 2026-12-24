@@ -4,6 +4,7 @@
 
 #include "src/compiler/backend/instruction-selector.h"
 
+#include <iterator>
 #include <limits>
 #include <optional>
 
@@ -227,7 +228,7 @@ Instruction* InstructionSelector::Emit(InstructionCode opcode,
                                        InstructionOperand* temps) {
   size_t output_count = output.IsInvalid() ? 0 : 1;
   InstructionOperand inputs[] = {a, b};
-  size_t input_count = arraysize(inputs);
+  size_t input_count = std::size(inputs);
   return Emit(opcode, output_count, &output, input_count, inputs, temp_count,
               temps);
 }
@@ -240,7 +241,7 @@ Instruction* InstructionSelector::Emit(InstructionCode opcode,
                                        InstructionOperand* temps) {
   size_t output_count = output.IsInvalid() ? 0 : 1;
   InstructionOperand inputs[] = {a, b, c};
-  size_t input_count = arraysize(inputs);
+  size_t input_count = std::size(inputs);
   return Emit(opcode, output_count, &output, input_count, inputs, temp_count,
               temps);
 }
@@ -251,7 +252,7 @@ Instruction* InstructionSelector::Emit(
     size_t temp_count, InstructionOperand* temps) {
   size_t output_count = output.IsInvalid() ? 0 : 1;
   InstructionOperand inputs[] = {a, b, c, d};
-  size_t input_count = arraysize(inputs);
+  size_t input_count = std::size(inputs);
   return Emit(opcode, output_count, &output, input_count, inputs, temp_count,
               temps);
 }
@@ -262,7 +263,7 @@ Instruction* InstructionSelector::Emit(
     InstructionOperand e, size_t temp_count, InstructionOperand* temps) {
   size_t output_count = output.IsInvalid() ? 0 : 1;
   InstructionOperand inputs[] = {a, b, c, d, e};
-  size_t input_count = arraysize(inputs);
+  size_t input_count = std::size(inputs);
   return Emit(opcode, output_count, &output, input_count, inputs, temp_count,
               temps);
 }
@@ -274,7 +275,7 @@ Instruction* InstructionSelector::Emit(
     InstructionOperand* temps) {
   size_t output_count = output.IsInvalid() ? 0 : 1;
   InstructionOperand inputs[] = {a, b, c, d, e, f};
-  size_t input_count = arraysize(inputs);
+  size_t input_count = std::size(inputs);
   return Emit(opcode, output_count, &output, input_count, inputs, temp_count,
               temps);
 }
@@ -286,7 +287,7 @@ Instruction* InstructionSelector::Emit(
     InstructionOperand h, size_t temp_count, InstructionOperand* temps) {
   size_t output_count = output.IsInvalid() ? 0 : 1;
   InstructionOperand inputs[] = {a, b, c, d, e, f, g, h};
-  size_t input_count = arraysize(inputs);
+  size_t input_count = std::size(inputs);
   return Emit(opcode, output_count, &output, input_count, inputs, temp_count,
               temps);
 }
@@ -1030,7 +1031,7 @@ Instruction* InstructionSelector::EmitWithContinuation(
     InstructionCode opcode, InstructionOperand a, InstructionOperand b,
     FlagsContinuation* cont) {
   InstructionOperand inputs[] = {a, b};
-  return EmitWithContinuation(opcode, 0, nullptr, arraysize(inputs), inputs,
+  return EmitWithContinuation(opcode, 0, nullptr, std::size(inputs), inputs,
                               cont);
 }
 
@@ -1038,7 +1039,7 @@ Instruction* InstructionSelector::EmitWithContinuation(
     InstructionCode opcode, InstructionOperand a, InstructionOperand b,
     InstructionOperand c, FlagsContinuation* cont) {
   InstructionOperand inputs[] = {a, b, c};
-  return EmitWithContinuation(opcode, 0, nullptr, arraysize(inputs), inputs,
+  return EmitWithContinuation(opcode, 0, nullptr, std::size(inputs), inputs,
                               cont);
 }
 
@@ -1623,23 +1624,7 @@ void InstructionSelector::VisitBlock(const Block* block) {
     if (!node.valid()) return true;
     if (!source_positions_) return true;
 
-    SourcePosition source_position;
-#if V8_ENABLE_SIMD128 && V8_TARGET_ARCH_X64
-    if (const Simd128UnaryOp* op =
-            TryCast<Opmask::kSimd128F64x2PromoteLowF32x4>(node);
-        V8_UNLIKELY(op)) {
-      // On x64 there exists an optimization that folds
-      // `kF64x2PromoteLowF32x4` and `kS128Load64Zero` together into a single
-      // instruction. If the instruction causes an out-of-bounds memory
-      // access exception, then the stack trace has to show the source
-      // position of the `kS128Load64Zero` and not of the
-      // `kF64x2PromoteLowF32x4`.
-      if (CanOptimizeF64x2PromoteLowF32x4(node)) {
-        node = op->input();
-      }
-    }
-#endif  // V8_ENABLE_SIMD128 && V8_TARGET_ARCH_X64
-    source_position = (*source_positions_)[node];
+    SourcePosition source_position = (*source_positions_)[node];
     if (source_position.IsKnown() && IsSourcePositionUsed(node)) {
       // {instructions_} is in reverse execution order here. Skip leading
       // kArchNop instructions (e.g., constant definitions emitted before a
@@ -1956,7 +1941,7 @@ void InstructionSelector::VisitLoadTrustedPointer(OpIndex node) {
                                  g.UseImmediate(op.tag_range.last)};
   InstructionOperand outputs[] = {g.DefineAsRegister(node)};
   InstructionOperand temps[] = {g.TempRegister()};
-  Emit(code, 1, outputs, arraysize(inputs), inputs, 1, temps);
+  Emit(code, 1, outputs, std::size(inputs), inputs, 1, temps);
 }
 #endif
 
@@ -4025,6 +4010,8 @@ void InstructionSelector::VisitNode(OpIndex node) {
       }
       UNREACHABLE();
     }
+    case Opcode::kStorePair:
+      return VisitStorePair(node);
     case Opcode::kTaggedBitcast: {
       const TaggedBitcastOp& cast = op.Cast<TaggedBitcastOp>();
       switch (multi(cast.from, cast.to)) {
@@ -4071,6 +4058,14 @@ void InstructionSelector::VisitNode(OpIndex node) {
           UNIMPLEMENTED();
       }
     }
+#ifdef V8_ENABLE_SANDBOX
+    case Opcode::kDecompressTagged: {
+      const DecompressTaggedOp& decompress = op.Cast<DecompressTaggedOp>();
+      MarkAsRepresentation(decompress.rep, node);
+      OperandGenerator g(this);
+      return EmitDecompressTaggedValue(node, g.UseRegister(decompress.input()));
+    }
+#endif  // V8_ENABLE_SANDBOX
     case Opcode::kPhi:
       MarkAsRepresentation(op.Cast<PhiOp>().rep, node);
       return VisitPhi(node);

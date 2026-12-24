@@ -1770,14 +1770,8 @@ CodeGenerator::CodeGenResult CodeGenerator::AssembleArchInstruction(
     case kArm64Xar: {
       DCHECK(CpuFeatures::IsSupported(SHA3));
       CpuFeatureScope scope(masm(), SHA3);
-      if (instr->InputAt(1)->IsImmediate() && i.InputInt32(1) == 0) {
-        // Use the pre-assigned fp_zero register for a rotate.
-        __ Xar(i.OutputSimd128Register().V2D(), i.InputSimd128Register(0).V2D(),
-               fp_zero.V2D(), i.InputInt6(2));
-      } else {
-        __ Xar(i.OutputSimd128Register().V2D(), i.InputSimd128Register(0).V2D(),
-               i.InputSimd128Register(1).V2D(), i.InputInt6(2));
-      }
+      __ Xar(i.OutputSimd128Register().V2D(), i.InputSimd128Register(0).V2D(),
+             i.InputSimd128Register(1).V2D(), i.InputInt6(2));
       break;
     }
     case kArm64Sadalp: {
@@ -4348,6 +4342,11 @@ void CodeGenerator::AssembleArchTableSwitch(Instruction* instr) {
   __ B(fallthrough, hs);
 
   Label* const jump_table = AddJumpTable(cases);
+  // Prevent constant or veneer pool emission inside the dispatch sequence so
+  // the generated code validator can match it contiguously.
+  MacroAssembler::BlockPoolsScope no_pool_inbetween(
+      masm(), (PatchingAssembler::kAdrFarPatchableNInstrs + 3) * kInstrSize);
+  // LINT.IfChange(TableSwitch)
   Register addr = scope.AcquireX();
   __ Adr(addr, jump_table, MacroAssembler::kAdrFar);
   Register offset = scope.AcquireX();
@@ -4357,6 +4356,10 @@ void CodeGenerator::AssembleArchTableSwitch(Instruction* instr) {
   // to 'addr' to reconstruct the absolute address.
   __ Add(addr, addr, offset);
   __ Br(addr);
+  // clang-format off
+  // LINT.ThenChange(
+  //   /src/sandbox/generated-code-validator-arm64.cc:TryMatchJumpTable)
+  // clang-format on
 }
 
 void CodeGenerator::AssembleJumpTable(base::Vector<Label*> targets) {
@@ -5082,14 +5085,15 @@ void CodeGenerator::AssembleSwap(InstructionOperand* source,
       if (source->IsRegister()) {
         __ Swap(g.ToRegister(source), g.ToRegister(destination));
       } else {
-        VRegister src = g.ToDoubleRegister(source);
-        VRegister dst = g.ToDoubleRegister(destination);
-        if (source->IsFloatRegister() || source->IsDoubleRegister()) {
-          __ Swap(src, dst);
-        } else {
-          DCHECK(source->IsSimd128Register());
-          __ Swap(src.Q(), dst.Q());
-        }
+        DCHECK(source->IsSimd128Register() || source->IsFloatRegister() ||
+               source->IsDoubleRegister());
+        // Always swap the full Q register (matching AssembleMove) so
+        // Assembler::mov emits `mov vD.16b, vN.16b` instead of `mov vD.8b,
+        // vN.8b`; the 128-bit form is eligible for move elimination on ARM64
+        // cores such as Apple Silicon, whereas `.8b` clears the upper 64 bits
+        // and executes on an FP/SIMD pipe.
+        __ Swap(g.ToDoubleRegister(source).Q(),
+                g.ToDoubleRegister(destination).Q());
       }
       return;
     case MoveType::kRegisterToStack: {
@@ -5106,7 +5110,7 @@ void CodeGenerator::AssembleSwap(InstructionOperand* source,
         VRegister src = g.ToDoubleRegister(source);
         if (source->IsFloatRegister() || source->IsDoubleRegister()) {
           VRegister temp = scope.AcquireD();
-          __ Mov(temp, src);
+          __ Mov(temp.Q(), src.Q());
           __ Ldr(src, dst);
           __ Str(temp, dst);
         } else {

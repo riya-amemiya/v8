@@ -1787,13 +1787,39 @@ class FastZoneVector {
   explicit FastZoneVector(int initial_size, Zone* zone) {
     Grow(initial_size, zone);
   }
+  // Reuses an existing uninitialized buffer [begin, capacity_end) allocated
+  // from {zone} (e.g., returned by {ReleaseBuffer}), or falls back to
+  // allocating {initial_size} elements from {zone} if {begin == nullptr}.
+  FastZoneVector(T* begin, T* capacity_end, int initial_size, Zone* zone) {
+    if (begin != nullptr) {
+      DCHECK_LT(begin, capacity_end);
+      begin_ = begin;
+      end_ = begin;
+      capacity_end_ = capacity_end;
+    } else {
+      Grow(initial_size, zone);
+    }
+  }
 
 #ifdef DEBUG
   ~FastZoneVector() {
-    // Check that {Reset} was called on this vector.
+    // Check that {Reset} or {ReleaseBuffer} was called on this vector.
     DCHECK_NULL(begin_);
   }
 #endif
+
+  void ReleaseBuffer(T** begin_out, T** capacity_end_out) {
+    if constexpr (!std::is_trivially_destructible_v<T>) {
+      for (T* ptr = begin_; ptr != end_; ++ptr) {
+        ptr->~T();
+      }
+    }
+    *begin_out = begin_;
+    *capacity_end_out = capacity_end_;
+    begin_ = nullptr;
+    end_ = nullptr;
+    capacity_end_ = nullptr;
+  }
 
   void Reset(Zone* zone) {
     if (begin_ == nullptr) return;
@@ -1860,6 +1886,11 @@ class FastZoneVector {
   V8_INLINE void EnsureMoreCapacity(int slots_needed, Zone* zone) {
     if (V8_LIKELY(capacity_end_ - end_ >= slots_needed)) return;
     Grow(slots_needed, zone);
+  }
+
+  V8_INLINE void EnsureOneMoreSlot(Zone* zone) {
+    DCHECK_LE(end_, capacity_end_);
+    if (V8_UNLIKELY(end_ == capacity_end_)) Grow(1, zone);
   }
 
  private:
@@ -3191,6 +3222,34 @@ class WasmFullDecoder : public WasmDecoder<ValidationTag, decoding_mode> {
         stack_(16, zone),
         control_(16, zone) {}
 
+  struct ScratchBuffers {
+    Value* stack_begin = nullptr;
+    Value* stack_capacity_end = nullptr;
+    Control* control_begin = nullptr;
+    Control* control_capacity_end = nullptr;
+  };
+
+  template <typename... InterfaceArgs>
+  WasmFullDecoder(const ScratchBuffers& scratch, Zone* zone,
+                  const WasmModule* module, WasmEnabledFeatures enabled,
+                  WasmDetectedFeatures* detected, const FunctionBody& body,
+                  InterfaceArgs&&... interface_args)
+      : WasmDecoder<ValidationTag, decoding_mode>(
+            zone, module, enabled, detected, body.sig, body.start, body.end,
+            body.offset),
+        interface_(std::forward<InterfaceArgs>(interface_args)...),
+        stack_(scratch.stack_begin, scratch.stack_capacity_end, 16, zone),
+        control_(scratch.control_begin, scratch.control_capacity_end, 16,
+                 zone) {}
+
+  ScratchBuffers ReleaseBuffers() {
+    ScratchBuffers buffers;
+    stack_.ReleaseBuffer(&buffers.stack_begin, &buffers.stack_capacity_end);
+    control_.ReleaseBuffer(&buffers.control_begin,
+                           &buffers.control_capacity_end);
+    return buffers;
+  }
+
   ~WasmFullDecoder() {
     control_.Reset(this->zone_);
     stack_.Reset(this->zone_);
@@ -3367,7 +3426,7 @@ class WasmFullDecoder : public WasmDecoder<ValidationTag, decoding_mode> {
       DCHECK(control_.empty());
       constexpr uint32_t kStackDepth = 0;
       constexpr uint32_t kInitStackDepth = 0;
-      control_.EnsureMoreCapacity(1, this->zone_);
+      control_.EnsureOneMoreSlot(this->zone_);
       control_.emplace_back(this->zone_, kControlBlock, kStackDepth,
                             kInitStackDepth, this->pc_, kReachable);
       Control* c = &control_.back();
@@ -3389,29 +3448,26 @@ class WasmFullDecoder : public WasmDecoder<ValidationTag, decoding_mode> {
     }
 
     // Decode the function body.
-    while (this->pc_ < this->end_) {
-      // Most operations only grow the stack by at least one element (unary
-      // and binary operations, local.get, constants, ...). Thus check that
-      // there is enough space for those operations centrally, and avoid any
-      // bounds checks in those operations.
-      stack_.EnsureMoreCapacity(1, this->zone_);
-      uint8_t first_byte = *this->pc_;
-      WasmOpcode opcode = static_cast<WasmOpcode>(first_byte);
-      CALL_INTERFACE_IF_OK_AND_REACHABLE(NextInstruction, opcode);
-      int len;
-      // Allowing two of the most common decoding functions to get inlined
-      // appears to be the sweet spot.
-      // Handling _all_ opcodes via a giant switch-statement has been tried
-      // and found to be slower than calling through the handler table.
-      if (opcode == kExprLocalGet) {
-        len = WasmFullDecoder::DecodeLocalGet(this, opcode);
-      } else if (opcode == kExprI32Const) {
-        len = WasmFullDecoder::DecodeI32Const(this, opcode);
-      } else {
-        OpcodeHandler handler = GetOpcodeHandler(first_byte);
-        len = (*handler)(this, opcode);
+    // Interfaces can implement a const {NeedsNextInstruction()} method to
+    // signal whether {NextInstruction} needs to be called at all. It is
+    // queried once after {StartFunctionBody} (so the result must remain
+    // invariant for the function body). Keep the two loops separate so the
+    // fast loop skips {NextInstruction} (and its per-instruction reachability
+    // check) without a runtime branch inside the loop.
+    bool call_next_instruction = true;
+    if constexpr (requires(const Interface& iface) {
+                    iface.NeedsNextInstruction();
+                  }) {
+      call_next_instruction = interface_.NeedsNextInstruction();
+    }
+    if (V8_LIKELY(!call_next_instruction)) {
+      while (this->pc_ < this->end_) DecodeInstruction();
+    } else {
+      while (this->pc_ < this->end_) {
+        CALL_INTERFACE_IF_OK_AND_REACHABLE(NextInstruction,
+                                           static_cast<WasmOpcode>(*this->pc_));
+        DecodeInstruction();
       }
-      this->pc_ += len;
     }
 
     // Even without validation, compilation could fail because of bailouts,
@@ -3465,6 +3521,30 @@ class WasmFullDecoder : public WasmDecoder<ValidationTag, decoding_mode> {
 
   // Depth of the current try block.
   int32_t current_catch_ = -1;
+
+  V8_INLINE void DecodeInstruction() {
+    // Most operations only grow the stack by at most one element (unary
+    // and binary operations, local.get, constants, ...). Thus check that
+    // there is enough space for those operations centrally, and avoid any
+    // bounds checks in those operations.
+    stack_.EnsureOneMoreSlot(this->zone_);
+    uint8_t first_byte = *this->pc_;
+    WasmOpcode opcode = static_cast<WasmOpcode>(first_byte);
+    int len;
+    // Allowing two of the most common decoding functions to get inlined
+    // appears to be the sweet spot.
+    // Handling _all_ opcodes via a giant switch-statement has been tried
+    // and found to be slower than calling through the handler table.
+    if (opcode == kExprLocalGet) {
+      len = WasmFullDecoder::DecodeLocalGet(this, opcode);
+    } else if (opcode == kExprI32Const) {
+      len = WasmFullDecoder::DecodeI32Const(this, opcode);
+    } else {
+      OpcodeHandler handler = GetOpcodeHandler(first_byte);
+      len = (*handler)(this, opcode);
+    }
+    this->pc_ += len;
+  }
 
   static Value UnreachableValue(const uint8_t* pc) {
     return Value{pc, kWasmBottom};
@@ -3889,7 +3969,7 @@ class WasmFullDecoder : public WasmDecoder<ValidationTag, decoding_mode> {
         push_count += sig->parameter_count();
       }
       if (catch_case.kind == kCatchRef || catch_case.kind == kCatchAllRef) {
-        stack_.EnsureMoreCapacity(1, this->zone_);
+        stack_.EnsureOneMoreSlot(this->zone_);
         Push(ValueType::Ref(kWasmExnRef));
         push_count += 1;
       }
@@ -4136,7 +4216,7 @@ class WasmFullDecoder : public WasmDecoder<ValidationTag, decoding_mode> {
             push_count = sig->parameter_count();
           }
           if (catch_case.kind == kCatchRef || catch_case.kind == kCatchAllRef) {
-            stack_.EnsureMoreCapacity(1, this->zone_);
+            stack_.EnsureOneMoreSlot(this->zone_);
             Push(ValueType::Ref(kWasmExnRef));
             push_count += 1;
           }
@@ -4273,8 +4353,8 @@ class WasmFullDecoder : public WasmDecoder<ValidationTag, decoding_mode> {
 
     // Cache the branch targets during the iteration, so that we can set
     // all branch targets as reachable after the {CALL_INTERFACE} call.
-    SmallZoneVector<bool, 32> br_targets(control_.size(), this->zone());
-    std::uninitialized_fill(br_targets.begin(), br_targets.end(), false);
+    const uint32_t depth = control_depth();
+    BitVector br_targets(static_cast<int>(depth), this->zone());
 
     uint32_t arity = 0;
 
@@ -4282,18 +4362,19 @@ class WasmFullDecoder : public WasmDecoder<ValidationTag, decoding_mode> {
       const uint32_t index = br_table_iterator.cur_index();
       const uint8_t* pos = br_table_iterator.pc();
       const uint32_t target = br_table_iterator.next();
-      if (!VALIDATE(target < control_depth())) {
+      if (!VALIDATE(target < depth)) {
         this->DecodeError(pos, "invalid branch depth: %u", target);
         return 0;
       }
       // Avoid redundant branch target checks.
-      if (br_targets[target]) continue;
-      br_targets[target] = true;
+      if (br_targets.Contains(target)) continue;
+      br_targets.Add(target);
 
-      if (ValidationTag::validate) {
+      if constexpr (ValidationTag::validate) {
+        Control* target_ctrl = control_at(target);
         if (index == 0) {
-          arity = control_at(target)->br_merge()->arity;
-        } else if (!VALIDATE(control_at(target)->br_merge()->arity == arity)) {
+          arity = target_ctrl->br_merge()->arity;
+        } else if (!VALIDATE(target_ctrl->br_merge()->arity == arity)) {
           this->DecodeError(
               pos, "br_table: label arity inconsistent with previous arity %d",
               arity);
@@ -4301,7 +4382,7 @@ class WasmFullDecoder : public WasmDecoder<ValidationTag, decoding_mode> {
         }
         if (!VALIDATE(
                 (TypeCheckBranch<PushBranchValues::kNo, RewriteStackTypes::kNo>(
-                    control_at(target))))) {
+                    target_ctrl)))) {
           return 0;
         }
       }
@@ -4311,8 +4392,8 @@ class WasmFullDecoder : public WasmDecoder<ValidationTag, decoding_mode> {
     if (V8_LIKELY(current_code_reachable_and_ok_)) {
       CALL_INTERFACE(BrTable, imm, key);
 
-      for (uint32_t i = 0; i < control_depth(); ++i) {
-        control_at(i)->br_merge()->reached |= br_targets[i];
+      for (int target : br_targets) {
+        control_at(target)->br_merge()->reached = true;
       }
     }
     EndControl();
@@ -4329,7 +4410,7 @@ class WasmFullDecoder : public WasmDecoder<ValidationTag, decoding_mode> {
     return 1;
   }
 
-  DECODE(I32Const) {
+  V8_INLINE DECODE(I32Const) {
     ImmI32Immediate imm(this, this->pc_ + 1, validate);
     Value* value = Push(kWasmI32);
     CALL_INTERFACE_IF_OK_AND_REACHABLE(I32Const, value, imm.value);
@@ -5467,7 +5548,7 @@ class WasmFullDecoder : public WasmDecoder<ValidationTag, decoding_mode> {
 
     uint32_t init_stack_depth = this->locals_initialization_stack_depth();
     Reachability reachability = control_.back().innerReachability();
-    control_.EnsureMoreCapacity(1, this->zone_);
+    control_.EnsureOneMoreSlot(this->zone_);
     control_.emplace_back(this->zone_, kind, inner_stack_depth,
                           init_stack_depth, this->pc_, reachability);
     Control* new_block = &control_.back();
@@ -8037,9 +8118,9 @@ class WasmFullDecoder : public WasmDecoder<ValidationTag, decoding_mode> {
 
   V8_INLINE Value* Push(Value value) {
     DCHECK_IMPLIES(this->ok(), value.type != kWasmVoid);
-    // {stack_.EnsureMoreCapacity} should have been called before, either in the
-    // central decoding loop, or individually if more than one element is
-    // pushed.
+    // Capacity should have been reserved before, either via
+    // {stack_.EnsureOneMoreSlot} in the central decoding loop, or via
+    // {stack_.EnsureMoreCapacity} if more than one element is pushed.
     stack_.push(value);
     return &stack_.back();
   }
@@ -8052,7 +8133,7 @@ class WasmFullDecoder : public WasmDecoder<ValidationTag, decoding_mode> {
     DCHECK(merge == &c->start_merge || merge == &c->end_merge);
     stack_.shrink_to(c->stack_depth);
     if (merge->arity == 1) {
-      // {stack_.EnsureMoreCapacity} should have been called before in the
+      // {stack_.EnsureOneMoreSlot} should have been called before in the
       // central decoding loop.
       Push(merge->vals.first);
     } else {

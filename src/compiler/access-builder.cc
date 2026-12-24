@@ -159,10 +159,10 @@ FieldAccess AccessBuilder::ForJSObjectPropertiesOrHash() {
 // static
 FieldAccess AccessBuilder::ForJSObjectPropertiesOrHashKnownPointer() {
   FieldAccess access = {
-      kTaggedBase,         offsetof(JSObject, properties_or_hash_),
-      MaybeHandle<Name>(), OptionalMapRef(),
-      Type::Any(),         MachineType::AnyTagged(),
-      kFullWriteBarrier,   "JSObjectPropertiesOrHashKnownPointer"};
+      kTaggedBase,          offsetof(JSObject, properties_or_hash_),
+      MaybeHandle<Name>(),  OptionalMapRef(),
+      Type::Any(),          MachineType::TaggedPointer(),
+      kPointerWriteBarrier, "JSObjectPropertiesOrHashKnownPointer"};
   return access;
 }
 
@@ -716,6 +716,16 @@ FieldAccess AccessBuilder::ForJSPrimitiveWrapperValue() {
       MaybeHandle<Name>(), OptionalMapRef(),
       Type::NonInternal(), MachineType::AnyTagged(),
       kFullWriteBarrier,   "JSPrimitiveWrapperValue"};
+  return access;
+}
+
+// static
+FieldAccess AccessBuilder::ForJSStringWrapperValue() {
+  FieldAccess access = {
+      kTaggedBase,          offsetof(JSPrimitiveWrapper, value_),
+      MaybeHandle<Name>(),  OptionalMapRef(),
+      Type::String(),       MachineType::TaggedPointer(),
+      kPointerWriteBarrier, "JSStringWrapperValue"};
   return access;
 }
 
